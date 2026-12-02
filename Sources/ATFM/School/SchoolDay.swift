@@ -97,6 +97,12 @@ struct SchoolDayConfig: Equatable {
     var frequency: Frequency = .normal
 }
 
+/// One thing the menu bar can say, and the picture that goes in front of it.
+struct SchoolLine: Equatable {
+    var text: String
+    var icon: TickerIcon
+}
+
 /// One school day cut into stretches that do not overlap — lessons, the breaks and lunch between them,
 /// the wait before the first one and after the last — plus what the menu bar says at any moment and
 /// when it should say something next. Plain values only: no clock, no AppKit, so it can be probed.
@@ -237,13 +243,19 @@ struct SchoolTimeline {
 
     func index(at now: Date) -> Int? { segments.firstIndex { $0.start <= now && now < $0.end } }
 
-    /// The lines that fit this moment, most useful first, and a key that changes when the situation does
-    /// (another stretch of the day, or its last minutes) so the rotation can start over.
-    func messages(at now: Date) -> (phase: String, texts: [String]) {
+    /// The lines that fit this moment, most useful first — each with the picture that goes in front of it — and
+    /// a key that changes when the situation does (another stretch of the day, or its last minutes) so the
+    /// rotation can start over.
+    ///
+    /// The pictures follow one rule: time left in what is going on is a clock; something coming up is the picture
+    /// of that thing (book = lesson, cup = break, fork and knife = lunch, school = going home); something that
+    /// begins this minute rings the bell.
+    func messages(at now: Date) -> (phase: String, lines: [SchoolLine]) {
         guard now >= windowStart, now < windowEnd else { return ("", []) }
         let words = Wording(language: config.language)
         var phase = ""
-        var texts: [String] = []
+        var lines: [SchoolLine] = []
+        func say(_ text: String, _ icon: TickerIcon) { lines.append(SchoolLine(text: text, icon: icon)) }
         // Whole minutes left, with a second of slack so a timer that fires a hair late still says "5분".
         func minutes(to date: Date) -> Int { max(1, Int(((date.timeIntervalSince(now) - 1) / 60).rounded(.up))) }
 
@@ -254,40 +266,41 @@ struct SchoolTimeline {
             let justBegan = now.timeIntervalSince(segment.start) < 50 && total >= 5
             let after = following(index)
             /// "수학 후 점심": what the stretch after the next lesson is.
-            func afterNextLesson() -> String? {
-                guard index + 1 < segments.count, segments[index + 1].kind == .lesson else { return nil }
-                return words.then(shortName(segments[index + 1].title, words), short(following(index + 1), words))
+            func afterNextLesson() {
+                guard index + 1 < segments.count, segments[index + 1].kind == .lesson else { return }
+                let then = following(index + 1)
+                say(words.then(shortName(segments[index + 1].title, words), short(then, words)), icon(then))
             }
             /// "5분 후 Science · B310" — the room joins in for the last five minutes, when it is time to walk there.
-            func countdown() -> String {
-                if after == .dismissal { return words.dismissal(in: remaining) }
+            func countdown() {
+                if after == .dismissal { return say(words.dismissal(in: remaining), .school) }
                 var line = words.upcoming(short(after, words), in: remaining)
                 if remaining <= 5, case .lesson(_, let room?) = after { line += " · " + room }
-                return line
+                say(line, icon(after))
             }
             /// "다음 Science 10:00": the lesson waiting behind the break that is about to begin.
-            func lessonAfterBreak() -> String? {
-                guard index + 2 < segments.count, !segments[index + 1].isBlock, segments[index + 2].kind == .lesson else { return nil }
+            func lessonAfterBreak() {
+                guard index + 2 < segments.count, !segments[index + 1].isBlock, segments[index + 2].kind == .lesson else { return }
                 let next = segments[index + 2]
-                return words.next(words.at(Self.clip(next.title), Self.clock(next.start)))
+                say(words.next(words.at(Self.clip(next.title), Self.clock(next.start))), .book)
             }
             switch segment.kind {
             case .lesson:
                 let name = Self.clip(segment.title)
                 if justBegan {
                     phase = "\(index)-start"
-                    texts = [words.started(name, total)]
+                    say(words.started(name, total), .bell)
                 } else if remaining > 5 {
                     phase = "\(index)-mid"
-                    texts = [words.ends(name, in: remaining),
-                             after == .dismissal ? words.lastLesson(remaining) : words.next(long(after, words))]
+                    say(words.ends(name, in: remaining), .clock)
+                    if after == .dismissal { say(words.lastLesson(remaining), .school) } else { say(words.next(long(after, words)), icon(after)) }
                     if remaining > 15, after != .dismissal, schoolEnd.timeIntervalSince(segment.end) > 60 {
-                        texts.append(words.dismissal(in: minutes(to: schoolEnd)))
+                        say(words.dismissal(in: minutes(to: schoolEnd)), .school)
                     }
                 } else {
                     phase = "\(index)-end"
-                    texts = [countdown()]
-                    if let line = lessonAfterBreak() { texts.append(line) }
+                    countdown()
+                    lessonAfterBreak()
                 }
             case .lunch, .breakTime, .free:
                 let label: String
@@ -298,45 +311,46 @@ struct SchoolTimeline {
                 }
                 if justBegan {
                     phase = "\(index)-start"
-                    texts = [words.underway(label, total)]
+                    say(words.underway(label, total), segment.kind == .lunch ? .meal : .cup)
                 } else if segment.kind != .breakTime, remaining > 10 {
                     phase = "\(index)-mid"
-                    texts = [words.left(label, remaining), words.next(long(after, words, at: segment.end))]
+                    say(words.left(label, remaining), .clock)
+                    say(words.next(long(after, words, at: segment.end)), icon(after))
                 } else {
                     phase = remaining > 5 ? "\(index)-end" : "\(index)-soon"
-                    texts = [countdown()]
-                    if remaining <= 5, let line = afterNextLesson() { texts.append(line) }
+                    countdown()
+                    if remaining <= 5 { afterNextLesson() }
                 }
             case .beforeSchool:
                 phase = remaining > 5 ? "\(index)-mid" : "\(index)-soon"
                 if remaining > 60 {
-                    texts = [words.next(long(after, words, at: segment.end))]
+                    say(words.next(long(after, words, at: segment.end)), icon(after))
                 } else {
-                    texts = [countdown()]
-                    if remaining <= 5, let line = afterNextLesson() { texts.append(line) }
+                    countdown()
+                    if remaining <= 5 { afterNextLesson() }
                 }
             case .tail, .plain:
                 phase = "\(index)-mid"
-                texts = [words.dismissal(in: remaining)]
+                say(words.dismissal(in: remaining), .school)
             }
         } else if let last = segments.last, now >= last.end, now.timeIntervalSince(last.end) < 50 {
             phase = "out"
-            texts = [words.schoolOut]
+            say(words.schoolOut, .bell)
         }
 
         // Start-only events: counted down to during the half hour before, first in line for the last ten minutes.
         for point in points {
             let name = Self.clip(point.title)
             if now >= point.start {
-                if now.timeIntervalSince(point.start) < 50 { texts.insert(words.rightNow(name), at: 0); phase += "+now" }
+                if now.timeIntervalSince(point.start) < 50 { lines.insert(SchoolLine(text: words.rightNow(name), icon: .bell), at: 0); phase += "+now" }
                 continue
             }
             let wait = minutes(to: point.start)
             guard wait <= 30 else { continue }
-            if wait <= 10 { texts.insert(words.upcoming(name, in: wait), at: 0); phase += "+soon" }
-            else { texts.append(words.upcoming(name, in: wait)) }
+            let line = SchoolLine(text: words.upcoming(name, in: wait), icon: .clock)
+            if wait <= 10 { lines.insert(line, at: 0); phase += "+soon" } else { lines.append(line) }
         }
-        return (phase, texts)
+        return (phase, lines)
     }
 
     /// Which line gets this turn: the first one every other time, the rest taking the turns in between.
@@ -383,6 +397,16 @@ struct SchoolTimeline {
         case .free: return .free(length)
         case .tail: return length > 15 ? .free(length) : .dismissal
         case .plain, .beforeSchool: return .dismissal
+        }
+    }
+
+    /// The picture for what is coming.
+    private func icon(_ following: Following) -> TickerIcon {
+        switch following {
+        case .lesson: return .book
+        case .lunch: return .meal
+        case .breakTime, .free: return .cup
+        case .dismissal: return .school
         }
     }
 

@@ -37,8 +37,8 @@ final class SchoolTicker {
     @ObservationIgnored var dates: DateStore?
     @ObservationIgnored var external: ExternalCalendarSource?
     @ObservationIgnored var holidays: HolidayStore?
-    /// Shows a line in the menu bar and calls back once the star is back. false = it cannot show right now.
-    @ObservationIgnored var present: ((String, @escaping () -> Void) -> Bool)?
+    /// Shows a line (with its picture) in the menu bar and calls back once the star is back. false = it cannot show right now.
+    @ObservationIgnored var present: ((SchoolLine, @escaping () -> Void) -> Bool)?
     /// Gets the bubble out of the way before "지금 보여주기".
     @ObservationIgnored var prepareDemo: (() -> Void)?
 
@@ -205,12 +205,12 @@ final class SchoolTicker {
     private func turnDue() {
         timer = nil
         let moment = now
-        let (phase, texts) = today(moment).timeline.messages(at: moment)
-        guard !texts.isEmpty, let present else { return schedule() }
+        let (phase, lines) = today(moment).timeline.messages(at: moment)
+        guard !lines.isEmpty, let present else { return schedule() }
         if phase == lastPhase { turn += 1 } else { turn = 0; lastPhase = phase }
-        let text = texts[SchoolTimeline.pick(count: texts.count, turn: turn)]
+        let line = lines[SchoolTimeline.pick(count: lines.count, turn: turn)]
         isPresenting = true
-        let shown = present(text) { [weak self] in
+        let shown = present(line) { [weak self] in
             self?.isPresenting = false
             self?.schedule()
         }
@@ -291,6 +291,8 @@ final class SchoolTicker {
     struct Status: Equatable {
         /// What the menu bar would say right now (nil = nothing).
         var line: String?
+        /// The picture that goes with it.
+        var icon: TickerIcon?
         var sources: Sources
         /// Why there is nothing to say: day off, outside the window…
         var idleReason: String?
@@ -304,14 +306,15 @@ final class SchoolTicker {
         _ = revision
         let moment = now
         let (timeline, sources) = today(moment)
-        let line = timeline.messages(at: moment).texts.first
+        let first = timeline.messages(at: moment).lines.first
+        let line = first?.text
         var reason: String?
         if line == nil {
             if let off = sources.dayOff { reason = "오늘은 쉬는 날이에요 (\(off))" }
             else if moment < timeline.windowStart { reason = "\(SchoolTimeline.clock(timeline.windowStart))부터 알려줘요" }
             else { reason = "오늘 학교 시간이 끝났어요" }
         }
-        return Status(line: line, sources: sources, idleReason: reason, segments: timeline.segments, currentIndex: timeline.index(at: moment))
+        return Status(line: line, icon: first?.icon, sources: sources, idleReason: reason, segments: timeline.segments, currentIndex: timeline.index(at: moment))
     }
 
     /// A lesson whose menu-bar name can be changed.
@@ -357,7 +360,9 @@ final class SchoolTicker {
 
     /// "지금 보여주기": runs the animation once with the current line (or an example outside school hours).
     func demo() {
-        let line = status().line ?? Wording(language: language).upcoming("Science", in: 12)
+        let current = status()
+        let line = current.line.map { SchoolLine(text: $0, icon: current.icon ?? .clock) }
+            ?? SchoolLine(text: Wording(language: language).upcoming("Science", in: 12), icon: .book)
         prepareDemo?()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             MainActor.assumeIsolated {

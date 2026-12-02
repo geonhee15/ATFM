@@ -87,10 +87,16 @@ struct SchoolTickerCard: View {
 
     @ViewBuilder
     private func statusRows(_ status: SchoolTicker.Status) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Image(systemName: status.line == nil ? "moon.zzz" : "sparkles")
-                .font(.system(size: 10))
-                .foregroundStyle(status.line == nil ? Color.secondary : Theme.accent)
+        HStack(alignment: .center, spacing: 6) {
+            if let icon = status.icon, status.line != nil {
+                // The same picture the menu bar puts in front of this line.
+                TickerIconView(icon: icon, size: 13)
+                    .foregroundStyle(Theme.accent)
+            } else {
+                Image(systemName: "moon.zzz")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
             if let line = status.line {
                 (Text("지금  ").foregroundStyle(.secondary) + Text(line).fontWeight(.semibold))
                     .font(.system(size: 12))
@@ -144,6 +150,8 @@ struct SchoolTickerCard: View {
                     Text("\(SchoolTimeline.clock(segment.start))–\(SchoolTimeline.clock(segment.end))")
                         .font(.system(size: 10.5, design: .monospaced))
                         .foregroundStyle(.secondary)
+                    TickerIconView(icon: segment.kind == .lesson ? .book : segment.kind == .lunch ? .meal : .cup, size: 11)
+                        .foregroundStyle(segment.isBlock ? AnyShapeStyle(.primary) : AnyShapeStyle(.tertiary))
                     Text(name(of: segment, words))
                         .font(.system(size: 11.5, weight: segment.isBlock ? .medium : .regular))
                         .foregroundStyle(segment.isBlock ? .primary : .secondary)
@@ -267,6 +275,28 @@ struct SchoolTickerCard: View {
         case .rarely: rhythm = "10분마다, 그리고 바뀌기 5분 전과 바뀌는 순간에 알려줘요."
         }
         return rhythm + " 화면이 꺼졌거나 메뉴 막대가 안 보이면 건너뛰고, 저전력 모드에서는 한 단계 덜 자주 알려줘요."
+    }
+}
+
+/// A ticker picture at rest, in whatever foreground style the view has.
+struct TickerIconView: View {
+    let icon: TickerIcon
+    var size: CGFloat = 12
+
+    var body: some View {
+        Rectangle()
+            .mask {
+                Canvas { context, canvas in
+                    context.withCGContext { cg in
+                        // Canvas counts y downwards; the pictures are drawn y up.
+                        cg.translateBy(x: 0, y: canvas.height)
+                        cg.scaleBy(x: canvas.width / TickerIcon.size, y: -canvas.height / TickerIcon.size)
+                        icon.draw(in: cg, origin: .zero, color: CGColor(gray: 0, alpha: 1))
+                    }
+                }
+            }
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
     }
 }
 

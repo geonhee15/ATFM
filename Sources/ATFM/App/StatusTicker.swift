@@ -1,11 +1,12 @@
 import AppKit
 import QuartzCore
 
-/// Turns the menu-bar star into a line of text and back ("12분 후 수학").
+/// Turns the menu-bar star into a line of text — with a small picture in front — and back ("⏱ 12분 후 수학").
 ///
 /// Cheap by construction: nothing is installed in the status button while idle; a display link runs only
-/// for the half second the item is changing width (capped at 60 fps), the five seconds in between are a
-/// still picture, and a turn is skipped outright when the menu bar cannot be seen.
+/// while something moves — the half second the item changes width (capped at 60 fps), then at 30 fps for
+/// the second and a half the little picture plays, redrawing just its own square — the rest of the five
+/// seconds is a still picture, and a turn is skipped outright when the menu bar cannot be seen.
 @MainActor
 final class StatusTicker: NSObject {
     private enum Stage { case idle, opening, holding, closing }
@@ -22,6 +23,9 @@ final class StatusTicker: NSObject {
     private var stageDuration: CFTimeInterval = 0
     private var hold: TimeInterval = 5
     private var completion: (() -> Void)?
+    private var showStart: CFTimeInterval = 0
+    /// The picture plays its animation this time (not under Reduce Motion or Low Power Mode).
+    private var animatesIcon = false
     /// Debug: called with the stage name as the animation moves along.
     var trace: ((String) -> Void)?
     /// Debug: how many frames the display link has asked for since the last `show`.
@@ -29,6 +33,10 @@ final class StatusTicker: NSObject {
 
     static let font = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .medium)
     fileprivate static let inset: CGFloat = 8
+    /// Between the picture and the text.
+    fileprivate static let iconGap: CGFloat = 5
+    /// The picture starts moving once it has faded in far enough to be seen.
+    private static let iconDelay: CFTimeInterval = 0.3
     fileprivate static let maxTextWidth: CGFloat = 260
 
     init(statusItem: NSStatusItem) {
@@ -51,7 +59,7 @@ final class StatusTicker: NSObject {
 
     /// Star → text, a pause, text → star. Returns false (and does nothing) when it cannot show right now.
     @discardableResult
-    func show(_ text: String, hold: TimeInterval = 5, completion: @escaping () -> Void) -> Bool {
+    func show(_ text: String, icon: TickerIcon? = nil, hold: TimeInterval = 5, completion: @escaping () -> Void) -> Bool {
         guard canShow, let button = statusItem.button, !text.isEmpty else { return false }
         let bounds = button.bounds
         guard bounds.width > 4, bounds.height > 4 else { return false }
@@ -62,15 +70,19 @@ final class StatusTicker: NSObject {
         let line = NSAttributedString(string: text, attributes: [.font: Self.font, .foregroundColor: ink])
         let textWidth = min(ceil(line.size().width), Self.maxTextWidth)
 
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         baseWidth = bounds.width
-        wideWidth = max(baseWidth, textWidth + Self.inset * 2)
+        wideWidth = max(baseWidth, Self.lead(icon) + textWidth + Self.inset * 2)
         self.hold = hold
         self.completion = completion
         frameCount = 0
+        showStart = CACurrentMediaTime()
+        animatesIcon = icon != nil && !reduceMotion && !ProcessInfo.processInfo.isLowPowerModeEnabled
 
-        overlay.configure(star: sprite, line: line, baseWidth: baseWidth, textWidth: textWidth, inset: Self.inset,
-                          reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        overlay.configure(star: sprite, line: line, icon: icon, ink: ink, baseWidth: baseWidth, textWidth: textWidth,
+                          inset: Self.inset, lead: Self.lead(icon), reduceMotion: reduceMotion)
         overlay.progress = 0
+        overlay.iconTime = animatesIcon ? 0 : TickerIcon.duration
         savedImage = button.image
         // A number instead of "square", so the width can be animated. AppKit lays a fixed-length button out
         // differently (shorter, and not quite on the same centre line), so the drawing is lifted by however far
@@ -89,6 +101,9 @@ final class StatusTicker: NSObject {
         return true
     }
 
+    /// The room the picture takes in front of the text.
+    fileprivate static func lead(_ icon: TickerIcon?) -> CGFloat { icon == nil ? 0 : TickerIcon.size + iconGap }
+
     /// Puts the star back at once (the user clicked, or a timer wants the menu bar).
     func cancel() {
         guard stage != .idle else { return }
@@ -102,6 +117,7 @@ final class StatusTicker: NSObject {
         stageStart = CACurrentMediaTime()
         stageDuration = duration
         trace?(next == .opening ? "opening" : "closing")
+        stopLink()
         guard let button = statusItem.button else { return finish() }
         let link = button.displayLink(target: self, selector: #selector(step(_:)))
         link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
@@ -110,17 +126,32 @@ final class StatusTicker: NSObject {
     }
 
     @objc private func step(_ link: CADisplayLink) {
-        guard stage == .opening || stage == .closing else { return stopLink() }
-        let elapsed = max(0, CACurrentMediaTime() - stageStart)
-        let t = min(1, elapsed / max(0.01, stageDuration))
+        let now = CACurrentMediaTime()
+        let t = min(1, max(0, now - stageStart) / max(0.01, stageDuration))
         frameCount += 1
-        if stage == .opening {
+        switch stage {
+        case .opening:
+            overlay.iconTime = iconTime(now)
             apply(progress: CGFloat(t), width: Self.easeOutQuart(CGFloat(t)))
             if t >= 1 { opened() }
-        } else {
+        case .holding:
+            // Only the little picture is still moving: redraw its square and nothing else.
+            let time = iconTime(now)
+            overlay.iconTime = time
+            overlay.setNeedsDisplay(overlay.iconRect)
+            if time >= TickerIcon.duration { stopLink() }
+        case .closing:
+            overlay.iconTime = TickerIcon.duration
             apply(progress: CGFloat(1 - t), width: 1 - Self.easeInOutCubic(CGFloat(t)))
             if t >= 1 { finish() }
+        case .idle:
+            stopLink()
         }
+    }
+
+    /// Seconds into the picture's animation (its resting pose when it does not play).
+    private func iconTime(_ now: CFTimeInterval) -> CFTimeInterval {
+        animatesIcon ? min(TickerIcon.duration, max(0, now - showStart - Self.iconDelay)) : TickerIcon.duration
     }
 
     /// `progress` drives what is drawn (0 = star, 1 = text); `width` how far the item has opened.
@@ -131,9 +162,14 @@ final class StatusTicker: NSObject {
     }
 
     private func opened() {
-        stopLink()
         stage = .holding
         trace?("holding")
+        // The width is settled. The link stays only while the picture is still playing, and at half the rate.
+        if animatesIcon, iconTime(CACurrentMediaTime()) < TickerIcon.duration {
+            link?.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 30, preferred: 30)
+        } else {
+            stopLink()
+        }
         let timer = Timer(timeInterval: hold, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.stage == .holding else { return }
@@ -212,22 +248,45 @@ final class StatusTicker: NSObject {
 final class TickerOverlayView: NSView {
     private var star: NSImage?
     private var line = NSAttributedString()
+    private var icon: TickerIcon?
+    private var ink: NSColor = .labelColor
     private var baseWidth: CGFloat = 22
     private var textWidth: CGFloat = 0
     private var inset: CGFloat = 8
+    /// Room in front of the text for the picture and its gap.
+    private var lead: CGFloat = 0
     private(set) var reduceMotion = false
+    /// Seconds into the picture's own animation.
+    var iconTime: CFTimeInterval = TickerIcon.duration
     /// 0 = only the star, 1 = only the text.
     var progress: CGFloat = 0
     /// How far above this view's own middle the star and the text sit (see `StatusTicker.show`).
     var lift: CGFloat = 0
 
-    func configure(star: NSImage, line: NSAttributedString, baseWidth: CGFloat, textWidth: CGFloat, inset: CGFloat, reduceMotion: Bool) {
+    func configure(star: NSImage, line: NSAttributedString, icon: TickerIcon?, ink: NSColor, baseWidth: CGFloat, textWidth: CGFloat,
+                   inset: CGFloat, lead: CGFloat, reduceMotion: Bool) {
         self.star = star
         self.line = line
+        self.icon = icon
+        self.ink = ink
         self.baseWidth = baseWidth
         self.textWidth = textWidth
         self.inset = inset
+        self.lead = lead
         self.reduceMotion = reduceMotion
+    }
+
+    private var pixel: CGFloat { max(1, window?.backingScaleFactor ?? 2) }
+
+    /// Where the picture sits once the text has settled, on whole pixels.
+    private var iconOrigin: CGPoint {
+        let middle = bounds.height / 2 + lift + Self.textNudge
+        return CGPoint(x: inset, y: ((middle - TickerIcon.size / 2) * pixel).rounded() / pixel)
+    }
+
+    /// The patch to redraw while only the picture moves (a little generous: the bell swings past its square).
+    var iconRect: NSRect {
+        NSRect(origin: iconOrigin, size: NSSize(width: TickerIcon.size, height: TickerIcon.size)).insetBy(dx: -3, dy: -2)
     }
 
     override var isOpaque: Bool { false }
@@ -253,13 +312,23 @@ final class TickerOverlayView: NSView {
             let font = (line.length > 0 ? line.attribute(.font, at: 0, effectiveRange: nil) as? NSFont : nil) ?? StatusTicker.font
             let slide = reduceMotion ? 0 : (1 - Self.smooth(0.1, 1, p)) * 12
             // Without a line-fragment origin the rect's origin is the baseline itself, whatever fonts the line falls back to.
-            let pixel = max(1, window?.backingScaleFactor ?? 2)
             let baseline = ((bounds.height / 2 + lift - font.capHeight / 2 + Self.textNudge) * pixel).rounded() / pixel
             context.saveGState()
-            context.clip(to: NSRect(x: 0, y: 0, width: min(bounds.width, inset + textWidth + inset), height: bounds.height))
+            context.clip(to: NSRect(x: 0, y: 0, width: min(bounds.width, inset + lead + textWidth + inset), height: bounds.height))
             context.setAlpha(textAlpha)
             context.beginTransparencyLayer(auxiliaryInfo: nil)
-            line.draw(with: NSRect(x: inset + slide, y: baseline, width: 0, height: 0), options: [])
+            if let icon {
+                // The picture arrives with the text, growing the last bit into place.
+                let origin = iconOrigin
+                let grow = reduceMotion ? 1 : 0.7 + 0.3 * Self.smooth(0.25, 0.9, p)
+                let half = TickerIcon.size / 2
+                context.saveGState()
+                context.translateBy(x: origin.x + slide + half, y: origin.y + half)
+                context.scaleBy(x: grow, y: grow)
+                icon.draw(in: context, origin: CGPoint(x: -half, y: -half), color: ink.cgColor, time: iconTime)
+                context.restoreGState()
+            }
+            line.draw(with: NSRect(x: inset + lead + slide, y: baseline, width: 0, height: 0), options: [])
             context.endTransparencyLayer()
             context.restoreGState()
         }
@@ -288,7 +357,7 @@ extension StatusTicker {
     /// ATFM_DEBUG_TICKER_DEMO="12분 후 수학": runs the swap once. With a directory it also keeps pictures:
     /// `frames.png` (the drawing at six points of the animation, rendered offscreen) and `live-*.png`
     /// (the real status button while it runs, drawn into a bitmap — no screen capture involved).
-    func debugDemo(_ text: String, directory: String?) {
+    func debugDemo(_ text: String, icon: TickerIcon? = nil, directory: String?) {
         guard let button = statusItem.button else { return NSLog("ATFM ticker: no status button") }
         let dark = button.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         NSLog("ATFM ticker: button %.1f×%.1f dark=%d visible=%d locked=%d canShow=%d", button.bounds.width, button.bounds.height,
@@ -296,7 +365,11 @@ extension StatusTicker {
         let folder = directory.map { URL(fileURLWithPath: $0, isDirectory: true) }
         if let folder {
             try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            Self.writeFrames(button: button, text: text, to: folder.appendingPathComponent("frames.png"))
+            Self.writeFrames(button: button, text: text, icon: icon, to: folder.appendingPathComponent("frames.png"))
+            // …and the same line behind every picture, to look them all over at menu-bar size.
+            for other in TickerIcon.allCases where other != icon {
+                Self.writeFrames(button: button, text: text, icon: other, to: folder.appendingPathComponent("frames-\(other.rawValue).png"))
+            }
         }
         let began = CACurrentMediaTime()
         var frames = 0
@@ -309,7 +382,7 @@ extension StatusTicker {
         }
         trace?("before")
         NSLog("ATFM ticker: star ink %@", inkSpan())
-        let shown = show(text, hold: 2) {
+        let shown = show(text, icon: icon, hold: 2.4) {
             NSLog("ATFM ticker: done after %.2fs, %d frames drawn, %d live pictures", CACurrentMediaTime() - began, self.frameCount, frames)
             NSLog("ATFM ticker: star ink afterwards %@", self.inkSpan())
             // What AppKit itself does with the same words as a status-item title, to line the drawing up with it.
@@ -337,7 +410,7 @@ extension StatusTicker {
         guard shown, let folder else { return }
         NSLog("ATFM ticker: star ink at the start %@ lift %.2f", inkSpan(), overlay.lift)
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { MainActor.assumeIsolated { NSLog("ATFM ticker: text ink %@", self.inkSpan()) } }
-        for delay in [0.05, 0.15, 0.3, 0.7, 2.7, 2.85, 3.3] {
+        for delay in [0.05, 0.15, 0.3, 0.6, 0.9, 1.2, 1.5, 2.2, 3.1, 3.25] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
                 MainActor.assumeIsolated {
                     guard let button = self.statusItem.button, button.bounds.width > 1,
@@ -370,14 +443,17 @@ extension StatusTicker {
                       frame.minX + CGFloat(left) / scale, frame.minX + CGFloat(right + 1) / scale)
     }
 
-    /// Six moments of the swap, stacked and right-aligned the way the menu bar grows, on a backdrop that suits the ink.
-    static func writeFrames(button: NSStatusBarButton, text: String, to url: URL) {
+    /// Six moments of the swap and four of the picture's own animation, stacked and right-aligned the way the menu
+    /// bar grows, on a backdrop that suits the ink.
+    static func writeFrames(button: NSStatusBarButton, text: String, icon: TickerIcon? = nil, to url: URL) {
         let (sprite, ink) = capture(button)
         let line = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: ink])
         let textWidth = min(ceil(line.size().width), maxTextWidth)
         let base = button.bounds.width, height = button.bounds.height
-        let wide = max(base, textWidth + inset * 2)
-        let steps: [CGFloat] = [0, 0.2, 0.4, 0.6, 0.8, 1]
+        let wide = max(base, lead(icon) + textWidth + inset * 2)
+        // (how far the swap is, seconds into the picture's animation)
+        var steps: [(CGFloat, CFTimeInterval)] = [(0, 0), (0.2, 0), (0.4, 0), (0.6, 0.05), (0.8, 0.15), (1, 0.25)]
+        if icon != nil { steps += [(1, 0.5), (1, 0.8), (1, 1.1), (1, TickerIcon.duration)] }
         let scale = 2
         guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(wide + 16) * scale, pixelsHigh: Int(height + 6) * steps.count * scale,
                                          bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
@@ -392,11 +468,13 @@ extension StatusTicker {
         (bright ? NSColor(white: 0.16, alpha: 1) : NSColor(white: 0.9, alpha: 1)).setFill()
         NSRect(origin: .zero, size: rep.size).fill()
         let overlay = TickerOverlayView()
-        overlay.configure(star: sprite, line: line, baseWidth: base, textWidth: textWidth, inset: inset, reduceMotion: false)
-        for (row, step) in steps.enumerated() {
+        overlay.configure(star: sprite, line: line, icon: icon, ink: ink, baseWidth: base, textWidth: textWidth, inset: inset,
+                          lead: lead(icon), reduceMotion: false)
+        for (row, (step, time)) in steps.enumerated() {
             let width = base + (wide - base) * easeOutQuart(step)
             overlay.frame = NSRect(x: 0, y: 0, width: width, height: height)
             overlay.progress = step
+            overlay.iconTime = time
             let transform = NSAffineTransform()
             transform.translateX(by: 8 + wide - width, yBy: CGFloat(steps.count - 1 - row) * (height + 6) + 3)
             NSGraphicsContext.saveGraphicsState()

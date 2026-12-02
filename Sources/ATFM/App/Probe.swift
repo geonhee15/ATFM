@@ -5,6 +5,38 @@ import Translation
 
 /// `ATFM --probe` prints what the system/network samplers can see on this Mac. Debug aid only.
 enum Probe {
+    /// ATFM_PROBE_ICONS=<file.png>: every ticker icon — at menu-bar size first, then enlarged at nine moments of its animation.
+    static func probeIcons(to path: String) {
+        let times: [CFTimeInterval] = [0, 0.1, 0.3, 0.5, 0.7, 0.9, 1.1, 1.3, 1.6]
+        let zoom: CGFloat = 5
+        let cell = TickerIcon.size * zoom + 16
+        let width = Int(70 + cell * CGFloat(times.count)), height = Int(cell * CGFloat(TickerIcon.allCases.count))
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return print("icons: no context") }
+        context.setFillColor(CGColor(srgbRed: 0.16, green: 0.16, blue: 0.17, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let ink = CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.92)
+        for (row, icon) in TickerIcon.allCases.enumerated() {
+            let y = CGFloat(height) - cell * CGFloat(row + 1) + 8
+            context.saveGState()
+            context.translateBy(x: 20, y: y + 22)
+            context.scaleBy(x: 2, y: 2)                         // what a Retina menu bar shows
+            icon.draw(in: context, origin: .zero, color: ink)
+            context.restoreGState()
+            for (column, time) in times.enumerated() {
+                context.saveGState()
+                context.translateBy(x: 70 + cell * CGFloat(column) + 8, y: y)
+                context.scaleBy(x: zoom, y: zoom)
+                icon.draw(in: context, origin: .zero, color: ink, time: time)
+                context.restoreGState()
+            }
+        }
+        guard let image = context.makeImage(), let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else { return }
+        try? data.write(to: URL(fileURLWithPath: path))
+        print("icons: \(TickerIcon.allCases.map(\.rawValue).joined(separator: ", ")) × \(times.count) moments → \(path)")
+    }
+
     /// ATFM_PROBE_SCHOOL: what the menu bar would say through made-up school days, and when it would speak.
     static func probeSchool(_ mode: String) {
         let calendar = Calendar.current
@@ -26,19 +58,20 @@ enum Probe {
         }
         func say(_ timeline: SchoolTimeline, _ clocks: [String]) {
             for clock in clocks {
-                let (phase, texts) = timeline.messages(at: at(clock))
-                print("    \(clock)  [\(phase)]  \(texts.isEmpty ? "—" : texts.joined(separator: "  |  "))")
+                let (phase, lines) = timeline.messages(at: at(clock))
+                print("    \(clock)  [\(phase)]  \(lines.isEmpty ? "—" : lines.map { "‹\($0.icon.rawValue)› \($0.text)" }.joined(separator: "  |  "))")
             }
         }
         /// Walks the whole day the way the ticker does: next turn, pick a line, wait out the six seconds it is on screen.
         func walk(_ timeline: SchoolTimeline, _ frequency: SchoolDayConfig.Frequency, print lines: Bool) -> Int {
             var now = at("07:30"), turns = 0, lastPhase = "", turn = 0
             while let fire = timeline.nextShow(after: now, frequency: frequency) {
-                let (phase, texts) = timeline.messages(at: fire)
-                if !texts.isEmpty {
+                let (phase, said) = timeline.messages(at: fire)
+                if !said.isEmpty {
                     if phase == lastPhase { turn += 1 } else { turn = 0; lastPhase = phase }
                     turns += 1
-                    if lines { print("    \(SchoolTimeline.clock(fire))  \(texts[SchoolTimeline.pick(count: texts.count, turn: turn)])") }
+                    let line = said[SchoolTimeline.pick(count: said.count, turn: turn)]
+                    if lines { print("    \(SchoolTimeline.clock(fire))  ‹\(line.icon.rawValue)› \(line.text)") }
                 }
                 now = fire.addingTimeInterval(6)
             }
@@ -70,9 +103,12 @@ enum Probe {
             print("school probe: 보통 빈도, 2번째 수업 끝 → 점심 → 3번째 수업 시작")
             var now = at("10:59"), lastPhase = "", turn = 0
             while let fire = school.nextShow(after: now, frequency: .normal), fire <= at("12:06") {
-                let (phase, texts) = school.messages(at: fire)
+                let (phase, said) = school.messages(at: fire)
                 if phase == lastPhase { turn += 1 } else { turn = 0; lastPhase = phase }
-                if !texts.isEmpty { print("    \(SchoolTimeline.clock(fire))  \(texts[SchoolTimeline.pick(count: texts.count, turn: turn)])") }
+                if !said.isEmpty {
+                    let line = said[SchoolTimeline.pick(count: said.count, turn: turn)]
+                    print("    \(SchoolTimeline.clock(fire))  ‹\(line.icon.rawValue)› \(line.text)")
+                }
                 now = fire.addingTimeInterval(6)
             }
         }
@@ -143,6 +179,10 @@ enum Probe {
 
     @MainActor
     static func run() {
+        if let path = ProcessInfo.processInfo.environment["ATFM_PROBE_ICONS"] {
+            probeIcons(to: path)
+            return
+        }
         if let mode = ProcessInfo.processInfo.environment["ATFM_PROBE_SCHOOL"] {   // "1" · "en" · "trace" (every turn of the day) — the 학교 시간 알림 engine on made-up days, nothing else
             probeSchool(mode)
             return

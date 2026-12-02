@@ -182,11 +182,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         observeMenuBarText()
         let statusTicker = StatusTicker(statusItem: item)
         self.statusTicker = statusTicker
-        school.present = { [weak self, weak bubble] text, done in
+        school.present = { [weak self, weak bubble] line, done in
             // The bubble hangs from the star and a running timer writes next to it: both come first.
             guard let self, bubble?.isVisible != true, self.timers.menuBarText == nil else { return false }
-            let shown = statusTicker.show(text, completion: done)
-            if env["ATFM_DEBUG_SCHOOL_RUN"] == "1" { NSLog("ATFM school: \"%@\" shown=%d", text, shown ? 1 : 0) }
+            let shown = statusTicker.show(line.text, icon: line.icon, completion: done)
+            if env["ATFM_DEBUG_SCHOOL_RUN"] == "1" { NSLog("ATFM school: [%@] \"%@\" shown=%d", line.icon.rawValue, line.text, shown ? 1 : 0) }
             return shown
         }
         school.prepareDemo = { [weak bubble] in bubble?.hide() }
@@ -194,7 +194,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if env["ATFM_DEBUG_DATA_DIR"] == nil || env["ATFM_DEBUG_SCHOOL_RUN"] == "1" { school.start() }
         if let text = env["ATFM_DEBUG_TICKER_DEMO"] {       // run the star → text swap once; ATFM_DEBUG_TICKER_DIR keeps pictures of it
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                MainActor.assumeIsolated { statusTicker.debugDemo(text, directory: env["ATFM_DEBUG_TICKER_DIR"]) }
+                MainActor.assumeIsolated {
+                    statusTicker.debugDemo(text, icon: TickerIcon(rawValue: env["ATFM_DEBUG_TICKER_ICON"] ?? ""), directory: env["ATFM_DEBUG_TICKER_DIR"])
+                }
             }
         }
         mark("bubble + HUD wiring")
