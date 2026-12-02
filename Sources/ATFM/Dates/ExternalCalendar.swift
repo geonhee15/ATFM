@@ -86,6 +86,8 @@ final class ExternalCalendarSource {
     @ObservationIgnored var mirroredEventIDs: () -> Set<String> = { [] }
     /// Debug stand-in (ATFM_DEBUG_MIRROR_SAMPLE): fake calendars, nothing reaches EventKit.
     private(set) var sample: SampleMirrorBackend?
+    /// The Calendar database changed (a sync, an edit in the Calendar app): the school ticker rebuilds its day.
+    @ObservationIgnored var onStoreChanged: (() -> Void)?
 
     private static let enabledKey = "externalCalendarEnabled"
     private static let selectedKey = "externalCalendarIDs"
@@ -99,7 +101,10 @@ final class ExternalCalendarSource {
         mirrorCalendarID = UserDefaults.standard.string(forKey: Self.mirrorCalendarKey)
         authorization = EKEventStore.authorizationStatus(for: .event)
         observer = NotificationCenter.default.addObserver(forName: .EKEventStoreChanged, object: store, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.reload() }
+            MainActor.assumeIsolated {
+                self?.reload()
+                self?.onStoreChanged?()
+            }
         }
         if hasAccess, isEnabled || mirrorByDefault { loadCalendars() }
     }
@@ -240,6 +245,29 @@ final class ExternalCalendarSource {
         guard isEnabled else { return [] }
         let start = Calendar.current.startOfDay(for: day)
         return events.filter { $0.covers(start) }
+    }
+
+    /// The chosen calendars' events of one day, asked from the Calendar database directly — the list above only
+    /// covers the month the 날짜 tab last showed. Empty while the overlay is off or without access; never prompts.
+    func events(onDay day: Date) -> [ExternalEvent] {
+        guard isEnabled, sample == nil else { return [] }
+        // Only when it really changed: this is read while views draw, and every write wakes whoever watches it.
+        let status = EKEventStore.authorizationStatus(for: .event)
+        if status != authorization { authorization = status }
+        guard hasAccess else { return [] }
+        let calendar = Calendar.current
+        let start = calendar.startOfDay(for: day)
+        guard let end = calendar.date(byAdding: .day, value: 1, to: start) else { return [] }
+        let chosen = store.calendars(for: .event).filter { selectedIDs.contains($0.calendarIdentifier) }
+        guard !chosen.isEmpty else { return [] }
+        let mirrored = mirroredEventIDs()
+        return store.events(matching: store.predicateForEvents(withStart: start, end: end, calendars: chosen)).compactMap { event in
+            // Copies ATFM wrote itself come in through the ATFM entries already.
+            if mirrored.contains(event.eventIdentifier ?? "") || mirrored.contains(event.calendarItemExternalIdentifier ?? "") { return nil }
+            return ExternalEvent(id: event.eventIdentifier ?? UUID().uuidString, title: event.title ?? "", start: event.startDate, end: event.endDate,
+                                 isAllDay: event.isAllDay, calendarTitle: event.calendar.title,
+                                 calendarID: event.calendar.calendarIdentifier, color: .gray, location: event.location)
+        }
     }
 
     func openInCalendarApp(_ event: ExternalEvent) {

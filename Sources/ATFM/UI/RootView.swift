@@ -98,6 +98,7 @@ struct RootView: View {
     var dates: DateStore
     var externalCalendar: ExternalCalendarSource
     var holidays: HolidayStore
+    var school: SchoolTicker
     var dictionary: DictionaryHub
     var calculator: CalculatorModel
     var translator: TranslatorModel
@@ -142,7 +143,7 @@ struct RootView: View {
                 case .notes:
                     MemoView(notes: notes, storyboards: storyboards)
                 case .dates:
-                    DatesView(store: dates, external: externalCalendar, holidays: holidays)
+                    DatesView(store: dates, external: externalCalendar, holidays: holidays, school: school)
                 case .dictionary:
                     DictionaryView(hub: dictionary)
                 case .calculator:

@@ -4,6 +4,7 @@ struct DatesView: View {
     @Bindable var store: DateStore
     @Bindable var external: ExternalCalendarSource
     @Bindable var holidays: HolidayStore
+    var school: SchoolTicker
     @Environment(\.colorScheme) private var scheme
     @State private var editing: DateEntry?
     @State private var showEditor = false
@@ -35,6 +36,7 @@ struct DatesView: View {
                 ddayCard
                 holidayCard
                 schoolCard
+                SchoolTickerCard(ticker: school)
                 mirrorCard
             }
             .padding(.bottom, 6)

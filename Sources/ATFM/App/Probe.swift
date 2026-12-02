@@ -5,6 +5,104 @@ import Translation
 
 /// `ATFM --probe` prints what the system/network samplers can see on this Mac. Debug aid only.
 enum Probe {
+    /// ATFM_PROBE_SCHOOL: what the menu bar would say through made-up school days, and when it would speak.
+    static func probeSchool(_ mode: String) {
+        let calendar = Calendar.current
+        let day = calendar.date(from: DateComponents(year: 2026, month: 12, day: 2))!        // a Wednesday
+        func at(_ clock: String) -> Date {
+            let parts = clock.split(separator: ":").compactMap { Int($0) }
+            return calendar.date(bySettingHour: parts[0], minute: parts[1], second: parts.count > 2 ? parts[2] : 0, of: day)!
+        }
+        func block(_ title: String, _ from: String, _ to: String? = nil, place: String? = nil) -> SchoolBlock {
+            SchoolBlock(title: SchoolNames.short(title), start: at(from), end: to.map(at), place: place, source: title)
+        }
+        var config = SchoolDayConfig()
+        if mode.contains("en") { config.language = .english }
+        func describe(_ timeline: SchoolTimeline) {
+            for segment in timeline.segments {
+                print("    \(SchoolTimeline.clock(segment.start))–\(SchoolTimeline.clock(segment.end)) \(segment.kind)\(segment.title.isEmpty ? "" : " \(segment.title)")\(segment.isBlock ? "" : " (빈 시간)")")
+            }
+            for point in timeline.points { print("    \(SchoolTimeline.clock(point.start)) point \(point.title)") }
+        }
+        func say(_ timeline: SchoolTimeline, _ clocks: [String]) {
+            for clock in clocks {
+                let (phase, texts) = timeline.messages(at: at(clock))
+                print("    \(clock)  [\(phase)]  \(texts.isEmpty ? "—" : texts.joined(separator: "  |  "))")
+            }
+        }
+        /// Walks the whole day the way the ticker does: next turn, pick a line, wait out the six seconds it is on screen.
+        func walk(_ timeline: SchoolTimeline, _ frequency: SchoolDayConfig.Frequency, print lines: Bool) -> Int {
+            var now = at("07:30"), turns = 0, lastPhase = "", turn = 0
+            while let fire = timeline.nextShow(after: now, frequency: frequency) {
+                let (phase, texts) = timeline.messages(at: fire)
+                if !texts.isEmpty {
+                    if phase == lastPhase { turn += 1 } else { turn = 0; lastPhase = phase }
+                    turns += 1
+                    if lines { print("    \(SchoolTimeline.clock(fire))  \(texts[SchoolTimeline.pick(count: texts.count, turn: turn)])") }
+                }
+                now = fire.addingTimeInterval(6)
+            }
+            return turns
+        }
+
+        print("school probe: 수업 이름 줄이기 (캘린더 이름 → 과목 → 메뉴 막대)")
+        for title in ["Individuals and Societies 8 Block 2 - MS", "Science 8 Block 4 - MS", "English Language & Literature 8 Block 1 - MS",
+                      "Physical & Health Education 8 Block 3 - MS", "Grade 8 Study Hall Community Time", "Korean Language Acquisition 9 Block 5 - HS",
+                      "Mathematics 8 Block 6 - MS", "Design 8 Block 8 - MS", "Algebra 2", "MS Assembly", "Advisory 8 - MS", "수학", "2학년 체육 3교시", "Block Party"] {
+            print("    \(title) → \(SchoolNames.course(title)) → \(SchoolNames.short(title))")
+        }
+        print("    교실: \(["B204", "GYM", " B310 ", "Main Campus, 45 Art Center-daero", "Middle School Library", ""].map { "\"\($0)\"→\(SchoolNames.place($0) ?? "nil")" }.joined(separator: ", "))")
+
+        let week = SchoolBlock.sampleDay(day)
+        let school = SchoolTimeline(day: day, blocks: week, config: config)
+        print("school probe: 학교 캘린더에서 온 하루 (수업 \(week.count)개)")
+        describe(school)
+        say(school, ["07:59", "08:00", "08:20", "08:25", "08:28", "08:30", "08:31", "09:00", "09:30", "09:33", "09:35", "09:45", "09:55", "09:58",
+                     "10:00", "11:06", "11:10", "11:30", "11:52", "11:57", "12:00", "13:07", "13:10", "13:27", "14:36", "14:40", "14:42", "14:45",
+                     "15:10", "15:31", "15:35", "15:36", "17:00"])
+        for frequency in SchoolDayConfig.Frequency.allCases {
+            print("school probe: 하루 동안 \(frequency.title) = \(walk(school, frequency, print: false))번")
+        }
+        if mode.contains("trace") {
+            print("school probe: 보통 빈도로 하루 전체")
+            _ = walk(school, .normal, print: true)
+        } else {
+            print("school probe: 보통 빈도, 2번째 수업 끝 → 점심 → 3번째 수업 시작")
+            var now = at("10:59"), lastPhase = "", turn = 0
+            while let fire = school.nextShow(after: now, frequency: .normal), fire <= at("12:06") {
+                let (phase, texts) = school.messages(at: fire)
+                if phase == lastPhase { turn += 1 } else { turn = 0; lastPhase = phase }
+                if !texts.isEmpty { print("    \(SchoolTimeline.clock(fire))  \(texts[SchoolTimeline.pick(count: texts.count, turn: turn)])") }
+                now = fire.addingTimeInterval(6)
+            }
+        }
+
+        print("school probe: 캘린더에 일정이 없는 날")
+        let plain = SchoolTimeline(day: day, blocks: [], config: config)
+        describe(plain)
+        say(plain, ["08:00", "10:00", "14:40", "15:30", "15:35", "16:00"])
+        print("    하루 동안 보통 = \(walk(plain, .normal, print: false))번")
+
+        print("school probe: 방과 후 일정만 있는 날 (동아리 16:00–17:00, 학원 17:30 시작)")
+        let late = SchoolTimeline(day: day, blocks: [block("동아리", "16:00", "17:00"), block("학원", "17:30")], config: config)
+        describe(late)
+        say(late, ["15:20", "15:35", "15:50", "15:58", "16:00", "16:30", "16:57", "17:00", "17:10", "17:22", "17:30", "17:40"])
+
+        print("school probe: 겹치는 일정 · 같은 수업이 두 곳에서 · 점심 칸 · 긴 이름 · 공강")
+        let mixed = SchoolTimeline(day: day, blocks: [
+            block("AP Computer Science A", "08:00", "09:20"), block("ap computer science a", "08:00", "09:20"),
+            block("Advisory", "08:30", "08:45"),
+            block("Chemistry", "09:25", "10:45"), block("Lunch", "10:50", "11:30"),
+            block("English", "11:30", "12:50"), block("Orchestra", "14:15", "15:35"),
+        ], config: config)
+        describe(mixed)
+        say(mixed, ["08:10", "08:30", "08:44", "08:50", "09:17", "09:22", "10:41", "10:50", "11:10", "11:26", "12:46", "12:50", "13:30", "14:11", "15:31"])
+
+        print("school probe: 쉬는 날 → 구간 \(SchoolTimeline(day: day, blocks: week, config: config, isSchoolDay: false).segments.count)개, 다음 알림 \(String(describing: SchoolTimeline(day: day, blocks: week, config: config, isSchoolDay: false).nextShow(after: at("09:00"), frequency: .normal)))")
+        print("school probe: 쉬는 날 낱말 — \(["겨울방학", "No School - PD Day", "Winter Break", "개교기념일 휴업", "Breakfast meeting", "Holiday Concert", "수학 시험"].map { "\($0)=\(SchoolTimeline.meansDayOff($0))" }.joined(separator: ", "))")
+        print("school probe: 시각 읽기 — \(["840", "0840", "8:40", "15.35", "8", "25:00", "abc"].map { "\($0)→\(SchoolClock.parse($0).map(SchoolClock.text) ?? "nil")" }.joined(separator: ", "))")
+    }
+
     /// ATFM_PROBE_CONVERT=<dir> converts test.png / test.mp4 / test.wav found in <dir> through every engine path.
     static func probeConversions(in dir: URL) {
         let ffmpeg = FFmpegConverter.locate()
@@ -45,6 +143,10 @@ enum Probe {
 
     @MainActor
     static func run() {
+        if let mode = ProcessInfo.processInfo.environment["ATFM_PROBE_SCHOOL"] {   // "1" · "en" · "trace" (every turn of the day) — the 학교 시간 알림 engine on made-up days, nothing else
+            probeSchool(mode)
+            return
+        }
         print("chip: \(CPUProbe.chipName), cores: \(CPUProbe.coreCount)")
         let thermal = ThermalProbe()
         print("thermal available: \(thermal.isAvailable)")

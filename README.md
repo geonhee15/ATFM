@@ -160,6 +160,16 @@
   - **학교 스케줄 보이기**: 이 Mac의 캘린더 앱(EventKit)에 연결된 계정 — 학교 구글 계정처럼 Google API가 막힌 경우도 캘린더 앱 동기화만
     돼 있으면 됨 — 의 일정을 달력에 링 모양 점과 읽기 전용 행으로 겹쳐 표시. 가져올 캘린더를 계정별로 고르고(처음엔 Google/Exchange
     계정 캘린더가 자동 선택), 우클릭으로 캘린더 앱에서 열기. 켤 때 macOS 캘린더 접근 권한을 한 번 물어봄
+  - **학교 시간 알림**: 학교에 있는 시간(기본 08:00–15:35, 알림은 18:00까지) 동안 메뉴 막대의 ✦가 부드럽게 글자로 바뀌었다가
+    5초 뒤 다시 ✦로 돌아옴 — "5분 후 Science · B310", "Science · 23분 후 끝남", "3분 후 점심", "점심시간 · 30분 남음", "4분 후 하교".
+    시간표를 따로 넣지 않고 **"학교 스케줄 보이기"의 캘린더에서 그날 일정을 자동으로** 읽음(블록 스케줄처럼 날마다 달라도 됨, 시간이 있는
+    ATFM 일정도 함께). 수업 사이 빈 시간은 쉬는시간(30분 이하) · 점심(정오 무렵 30분 이상) · 공강으로 나누고, 상황에 따라 말을 바꿈:
+    수업 중엔 끝나기까지 남은 시간과 다음 순서, 끝나기 5분 전엔 "N분 후 쉬는시간/점심/하교", 쉬는시간 끝 5분 전엔 다음 수업과 교실 +
+    "수업 후 점심", 마지막 수업엔 "마지막 수업 · N분 남음". 캘린더 이름은 알아서 줄임("Individuals and Societies 8 Block 2 - MS" → "I&S",
+    카드의 "수업 이름 줄이기"에서 직접 지정 가능). 한국어/English("Science in 5 minutes"), 빈도(자주 · 보통 · 가끔), 주말 · 공휴일 · 방학
+    (종일 일정 "No School" · "방학" 등)은 쉼. 하루 일정은 한 번만 계산해 두고 다음 차례에 맞춘 타이머 하나만 걸며(폴링 없음), 애니메이션은
+    폭이 바뀌는 0.5초 동안만 화면 주사율로 그림. 화면이 꺼졌거나 잠겼거나 메뉴 막대가 가려져 있으면 건너뛰고, 저전력 모드에선 덜 자주,
+    "동작 줄이기"가 켜져 있으면 페이드만. 말풍선이 열려 있거나 타이머가 메뉴 막대에 표시 중이면 양보
 - **계산기** 탭: 식을 그대로 입력하는 계산기. `12*3+4^2`, `sqrt(2)`, `sin(30)`(도/라디안 전환), `5!`, `15%`, `2π`, `3(4+1)`,
   `7 mod 3`, `1,234+1`, `log(100)`, `max(1,5,3)`, `ans`(직전 결과). 입력하는 대로 결과가 보이고 Enter로 기록(20개, 클릭하면 재사용), 키패드, 결과 복사
 - **번역** 탭: macOS 내장 **Apple 번역**(오프라인 · macOS 15+, 언어 파일은 시스템 설정 › 일반 › 언어 및 지역 › 번역 언어에서 내려받아야 하며
@@ -332,6 +342,8 @@ Xcode가 있다면 `Package.swift` 를 열어서 빌드해도 됩니다.
 | `ATFM_DEBUG_CALC=식` · `ATFM_DEBUG_TRANSLATE=글` (+`_RUN=1`) · `ATFM_DEBUG_TIMER=stopwatch\|timer` | 계산기 입력 채우기 · 번역 원문 채우기(바로 번역) · 스탑워치/타이머 샘플 실행 (스냅샷용); `ATFM_PROBE_CALC="식;식" ATFM --probe`는 계산 결과 출력 |
 | `ATFM_DEBUG_DATES_EDITOR=1\|time` | 날짜 탭 위에 일정 편집 폼을 인라인으로 띄웁니다 — `time`은 시작~끝 시간이 있는 일정으로 (스냅샷용) |
 | `ATFM_DEBUG_DATES_BULK=1\|run` | 날짜 탭의 "구글 캘린더에 올리기" 카드를 "모두 올리기…"가 펼쳐진 채(`run`은 올린 뒤 결과가 보이는 채) 시작합니다 — `ATFM_DEBUG_MIRROR_SAMPLE=1`과 함께 (스냅샷용) |
+| `ATFM_DEBUG_SCHOOL_SAMPLE=1` | "학교 시간 알림"을 캘린더 대신 가짜 블록 스케줄 하루로 돌립니다 (캘린더 권한 없이, 스냅샷용). `ATFM_DEBUG_SCHOOL_NOW="09:56"`(또는 `"2026-12-03 09:56"`)로 시계를 그 시각에 맞추고, `ATFM_DEBUG_SCHOOL_OPEN=today,names,settings`로 카드의 접힌 부분을 펼치고, `ATFM_DEBUG_SCHOOL_RUN=1`로 `ATFM_DEBUG_DATA_DIR` 실행에서도 실제 알림을 돌리며 차례마다 로그를 남깁니다. `ATFM_PROBE_SCHOOL=1\|en\|trace ATFM --probe`는 이름 줄이기 · 하루 구간 · 시각별 문구 · 하루 알림 횟수를 출력 |
+| `ATFM_DEBUG_TICKER_DEMO="12분 후 수학"` | 메뉴 막대의 ✦ → 글자 애니메이션을 한 번 돌리고 단계별 시간 · 프레임 수 · 글자 위치를 로그로 남깁니다. `ATFM_DEBUG_TICKER_DIR=<폴더>`를 주면 여섯 단계 그림(`frames.png`)과 실제 버튼 그림(`live-*.png`)도 저장 (화면 캡처 없이 뷰를 직접 그림) |
 | `ATFM_SNAPSHOT_OFFSCREEN=1` (+`ATFM_SNAPSHOT=<경로>`) | 창 캡처 대신 뷰를 직접 그려 저장합니다 — 화면이 잠겨 있어도 찍힘 (배경 재질은 평평하게 나오고 배치·글자는 그대로) |
 | `ATFM_DEBUG_MIRROR_SAMPLE=1` | "구글 캘린더에도 추가"를 가짜 계정 캘린더와 메모리 백엔드로 돌립니다 — EventKit·캘린더 권한·설정 저장 없이 (스냅샷용); `ATFM_PROBE_MIRROR=1 ATFM --probe`는 추가·수정·복제·캘린더 이동·끄기·실패 후 재시도·삭제 · 모두 올리기/되돌리기 시나리오와 일정 → 이벤트 변환 결과(시간 범위 포함)를 출력 |
 | `ATFM_DEBUG_DICT="english\|korean\|periodic|검색어"` | 사전 탭을 해당 섹션·검색어로 열어 둡니다 (스냅샷용); `ATFM_PROBE_DICT=단어 ATFM --probe`는 사전 조회를 출력 |
@@ -365,7 +377,7 @@ Scripts/dev-run.sh network
 
 ```
 Sources/ATFM
-├── App/         진입점, 메뉴 막대 아이템, 말풍선 패널(NSPanel + NSVisualEffectView)
+├── App/         진입점, 메뉴 막대 아이템(StatusTicker: ✦ ↔ 글자 애니메이션), 말풍선 패널(NSPanel + NSVisualEffectView)
 ├── Clipboard/   모델, SQLite 저장소, 페이스트보드 감시, 뷰모델
 ├── Checklist/   체크리스트 저장소 (JSON)
 ├── Awake/       절전 방지 (IOPMAssertion, pmset disablesleep)
@@ -385,6 +397,7 @@ Sources/ATFM
 ├── Translate/   번역 (Apple Translation 세션 호스트, Gemini 단발 호출)
 ├── Timers/      타이머 (스탑워치·카운트다운, 메뉴 막대 표시, 알림)
 ├── Dates/       날짜 (DateStore: 일정·D-day 모델, 반복 계산, dates.json · ExternalCalendar: EventKit 읽기 + 계정 캘린더에 사본 쓰기 · CalendarMirror: 사본 링크/변환 규칙 · HolidayStore: 공휴일 피드)
+├── School/      학교 시간 알림 (SchoolDay: 하루를 수업·쉬는시간·점심으로 나누고 시각별 문구와 다음 차례를 정하는 순수 엔진 + 이름 줄이기 · SchoolTicker: 캘린더에서 그날 일정 읽기, 타이머 하나로 차례 예약)
 ├── Dictionary/  사전 (DictionaryServices 래퍼, 온라인 영영, 주기율표 데이터 Resources/elements.json)
 ├── Tools/       빠른 툴 (영역 선택 오버레이 → Vision OCR, 스포이드 HEX, 상단 HUD, 전역 단축키)
 ├── AutoClick/   오토클릭 (AutoClicker: 전용 큐 클릭 루프 + ClickRun 공유 상태, CGEvent 마우스 이벤트, Esc 모니터, 고정 위치 캡처)

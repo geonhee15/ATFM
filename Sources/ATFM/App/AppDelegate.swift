@@ -20,6 +20,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var storyboards: StoryboardStore?
     private var dates: DateStore?
     private var holidays: HolidayStore?
+    private var school: SchoolTicker?
+    private var statusTicker: StatusTicker?
     private var cleaner: AppCleaner?
     private let keepAwake = KeepAwake()
     private var gemini: GeminiChat?
@@ -122,6 +124,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         externalCalendar.mirroredEventIDs = { [weak dates] in dates?.mirroredEventIDs ?? [] }
         let holidays = HolidayStore(directory: store.directory)
         self.holidays = holidays
+        // "학교 시간 알림": the menu-bar star turns into "12분 후 수학" now and then during school hours.
+        let school = SchoolTicker()
+        self.school = school
+        school.dates = dates
+        school.external = externalCalendar
+        school.holidays = holidays
+        externalCalendar.onStoreChanged = { [weak school] in school?.calendarChanged() }
+        if ProcessInfo.processInfo.environment["ATFM_DEBUG_SCHOOL_SAMPLE"] == "1" { school.enableSample() }
+        if let pretend = ProcessInfo.processInfo.environment["ATFM_DEBUG_SCHOOL_NOW"] { school.pretend(now: pretend) }
         mark("dates + holidays")
         let gemini = GeminiChat(directory: store.directory)
         gemini.copyToPasteboard = { [weak monitor] text in
@@ -138,7 +149,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let root = RootView(appState: appState, viewModel: vm, systemMonitor: systemMonitor,
                             networkMonitor: networkMonitor, speedTester: speedTester,
-                            quickActions: quickActions, cleaner: cleaner, checklist: checklist, notes: notes, storyboards: storyboards, dates: dates, externalCalendar: externalCalendar, holidays: holidays, dictionary: dictionary,
+                            quickActions: quickActions, cleaner: cleaner, checklist: checklist, notes: notes, storyboards: storyboards, dates: dates, externalCalendar: externalCalendar, holidays: holidays, school: school, dictionary: dictionary,
                             calculator: calculator, translator: translator, timers: timers,
                             keepAwake: keepAwake, gemini: gemini, converter: converter, downloader: downloader, audioEditor: audioEditor, screenTools: screenTools, autoScroller: autoScroller, autoClicker: autoClicker, chatPrivacy: chatPrivacy, cctv: cctv, bridge: bridge,
                             nowPlaying: nowPlaying, miniPlayer: miniPlayer, sound: soundPanel,
@@ -149,7 +160,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             size: NSSize(width: BubblePanelController.defaultSize.width, height: heightOverride ?? BubblePanelController.defaultSize.height),
             useStoredSize: heightOverride == nil,
             content: root,
-            anchorProvider: { [weak self] in self?.statusItemScreenRect() }
+            anchorProvider: { [weak self] in
+                self?.statusTicker?.cancel()        // the bubble hangs from the star, not from a passing line of text
+                return self?.statusItemScreenRect()
+            }
         )
         bubble.onVisibilityChanged = { [weak self] visible in
             self?.statusItem?.button?.highlight(visible)
@@ -166,6 +180,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         UNUserNotificationCenter.current().delegate = self
         observeMenuBarText()
+        let statusTicker = StatusTicker(statusItem: item)
+        self.statusTicker = statusTicker
+        school.present = { [weak self, weak bubble] text, done in
+            // The bubble hangs from the star and a running timer writes next to it: both come first.
+            guard let self, bubble?.isVisible != true, self.timers.menuBarText == nil else { return false }
+            let shown = statusTicker.show(text, completion: done)
+            if env["ATFM_DEBUG_SCHOOL_RUN"] == "1" { NSLog("ATFM school: \"%@\" shown=%d", text, shown ? 1 : 0) }
+            return shown
+        }
+        school.prepareDemo = { [weak bubble] in bubble?.hide() }
+        // Screenshot runs on scratch data keep the menu bar still unless the ticker itself is being looked at.
+        if env["ATFM_DEBUG_DATA_DIR"] == nil || env["ATFM_DEBUG_SCHOOL_RUN"] == "1" { school.start() }
+        if let text = env["ATFM_DEBUG_TICKER_DEMO"] {       // run the star → text swap once; ATFM_DEBUG_TICKER_DIR keeps pictures of it
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                MainActor.assumeIsolated { statusTicker.debugDemo(text, directory: env["ATFM_DEBUG_TICKER_DIR"]) }
+            }
+        }
         mark("bubble + HUD wiring")
         screenTools.hotkeys.handlers = [
             .captureText: { [weak self] in self?.screenTools.captureText() },
@@ -435,6 +466,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func applyMenuBarText() {
         guard let statusItem, let button = statusItem.button else { return }
+        if timers.menuBarText != nil { statusTicker?.cancel() }     // the timer read-out takes the menu bar over
         if let text = timers.menuBarText {
             button.attributedTitle = NSAttributedString(string: " " + text, attributes: [
                 .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium),
@@ -505,7 +537,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func statusItemClicked(_ sender: Any?) {
-        if let event = NSApp.currentEvent, event.type == .rightMouseUp {
+        let isRightClick = NSApp.currentEvent?.type == .rightMouseUp
+        if statusTicker?.isShowing == true {
+            // Put the star back first, so the bubble hangs from the icon and not from the wide text.
+            statusTicker?.cancel()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                MainActor.assumeIsolated { self?.handleStatusClick(isRightClick: isRightClick) }
+            }
+            return
+        }
+        handleStatusClick(isRightClick: isRightClick)
+    }
+
+    private func handleStatusClick(isRightClick: Bool) {
+        if isRightClick {
             showContextMenu()
         } else {
             bubble?.toggle()
