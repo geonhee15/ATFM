@@ -40,6 +40,25 @@ enum AudioProcesses {
         }
     }
 
+    /// The Core Audio process object of a pid (ATFM's own one keeps its output out of a global tap).
+    static func processObject(for pid: pid_t) -> AudioObjectID? {
+        var translate = address(kAudioHardwarePropertyTranslatePIDToProcessObject)
+        var pid = pid
+        var object = AudioObjectID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        let status = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &translate,
+                                                UInt32(MemoryLayout<pid_t>.size), &pid, &size, &object)
+        return status == noErr && object != kAudioObjectUnknown ? object : nil
+    }
+
+    static func sampleRate(of device: AudioObjectID) -> Double? {
+        var rate: Float64 = 0
+        var size = UInt32(MemoryLayout<Float64>.size)
+        var rateAddress = address(kAudioDevicePropertyNominalSampleRate)
+        guard AudioObjectGetPropertyData(device, &rateAddress, 0, nil, &size, &rate) == noErr, rate > 0 else { return nil }
+        return rate
+    }
+
     static func defaultOutputDevice() -> (id: AudioObjectID, uid: String, name: String)? {
         var id = AudioObjectID(kAudioObjectUnknown)
         var size = UInt32(MemoryLayout<AudioObjectID>.size)

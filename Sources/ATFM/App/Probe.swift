@@ -179,6 +179,10 @@ enum Probe {
 
     @MainActor
     static func run() {
+        if let mode = ProcessInfo.processInfo.environment["ATFM_PROBE_FILTER"] {   // "1" · "stress" — the sound filter's effects on numbers alone (nothing is played)
+            probeFilter(mode)
+            return
+        }
         if let path = ProcessInfo.processInfo.environment["ATFM_PROBE_ICONS"] {
             probeIcons(to: path)
             return

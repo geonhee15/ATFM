@@ -11,6 +11,7 @@ struct SoundView: View {
                 header
                 masterCard
                 channelsCard
+                SoundFilterCard(panel: panel)
                 appsCard
             }
             .padding(.bottom, 6)

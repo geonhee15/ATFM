@@ -5,14 +5,19 @@ import os
 
 /// Per-app volume: tap one process (muted at the speakers while tapped) and play its audio back
 /// through the default output device at the chosen gain. Removing the route restores the normal path.
+///
+/// The sound filter uses the same route twice over: one route that taps everything except the given
+/// processes, and — so that an app with its own volume is filtered too — a `chain` on that app's route.
 final class ProcessTapRoute: @unchecked Sendable {
     let key: String
+    /// The tapped processes; for the route that taps everything, the ones left out.
     let objectIDs: [AudioObjectID]
     private(set) var tapID = AudioObjectID(kAudioObjectUnknown)
     private(set) var aggregateID = AudioObjectID(kAudioObjectUnknown)
     private var ioProcID: AudioDeviceIOProcID?
     private var gainLock = os_unfair_lock()
     private var gainValue: Float
+    private var chainValue: SoundFilterChain?
 
     struct RouteError: LocalizedError {
         let message: String
@@ -24,14 +29,39 @@ final class ProcessTapRoute: @unchecked Sendable {
         set { os_unfair_lock_lock(&gainLock); gainValue = newValue; os_unfair_lock_unlock(&gainLock) }
     }
 
+    /// Effects applied after the gain; nil plays the tap as it is. The caller keeps a replaced chain alive
+    /// for a moment, so that the audio thread is never the one to free it.
+    var chain: SoundFilterChain? {
+        get { os_unfair_lock_lock(&gainLock); defer { os_unfair_lock_unlock(&gainLock) }; return chainValue }
+        set { os_unfair_lock_lock(&gainLock); chainValue = newValue; os_unfair_lock_unlock(&gainLock) }
+    }
+
+    /// One app (all of its processes).
     @available(macOS 14.2, *)
-    init(key: String, objectIDs: [AudioObjectID], outputUID: String, gain: Float) throws {
+    convenience init(key: String, objectIDs: [AudioObjectID], outputUID: String, gain: Float, chain: SoundFilterChain? = nil) throws {
+        let description = CATapDescription(stereoMixdownOfProcesses: objectIDs)
+        description.name = "ATFM 앱 볼륨 \(key)"
+        try self.init(key: key, objectIDs: objectIDs, description: description, label: "ATFM App Volume \(key)",
+                      outputUID: outputUID, gain: gain, chain: chain)
+    }
+
+    /// Everything the Mac plays, except the given processes (ATFM itself, and apps that have a route of their own).
+    @available(macOS 14.2, *)
+    convenience init(everythingExcept excluded: [AudioObjectID], outputUID: String, chain: SoundFilterChain) throws {
+        let description = CATapDescription(stereoGlobalTapButExcludeProcesses: excluded)
+        description.name = "ATFM 사운드 필터"
+        try self.init(key: "filter", objectIDs: excluded, description: description, label: "ATFM Sound Filter",
+                      outputUID: outputUID, gain: 1, chain: chain)
+    }
+
+    @available(macOS 14.2, *)
+    private init(key: String, objectIDs: [AudioObjectID], description: CATapDescription, label: String,
+                 outputUID: String, gain: Float, chain: SoundFilterChain?) throws {
         self.key = key
         self.objectIDs = objectIDs
         gainValue = gain
-        let description = CATapDescription(stereoMixdownOfProcesses: objectIDs)
+        chainValue = chain
         description.uuid = UUID()
-        description.name = "ATFM 앱 볼륨 \(key)"
         description.muteBehavior = .mutedWhenTapped
         description.isPrivate = true
         var tap = AudioObjectID(kAudioObjectUnknown)
@@ -40,7 +70,7 @@ final class ProcessTapRoute: @unchecked Sendable {
         tapID = tap
 
         let aggregate: [String: Any] = [
-            "name": "ATFM App Volume \(key)",
+            "name": label,
             "uid": "com.geonhee.atfm.appvolume.\(UUID().uuidString)",
             "master": outputUID,
             "private": true,
@@ -59,7 +89,15 @@ final class ProcessTapRoute: @unchecked Sendable {
 
         var procID: AudioDeviceIOProcID?
         status = AudioDeviceCreateIOProcIDWithBlock(&procID, aggregateID, nil) { [self] _, inputData, _, outputData, _ in
-            Self.render(from: inputData, to: outputData, gain: self.gain)
+            os_unfair_lock_lock(&gainLock)
+            let gain = gainValue
+            let chain = chainValue
+            os_unfair_lock_unlock(&gainLock)
+            if let chain {
+                chain.process(input: inputData, output: outputData, gain: gain)
+            } else {
+                Self.render(from: inputData, to: outputData, gain: gain)
+            }
         }
         guard status == noErr, let procID else {
             teardown()
