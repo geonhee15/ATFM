@@ -45,6 +45,8 @@ final class MiniPlayerController {
     private(set) var liveVisualizer: Bool
     private(set) var isPlaylistExpanded = false
     let audio = AudioLevelMonitor()
+    /// The visualizer around the notch listens through the same tap as the player's own bars.
+    @ObservationIgnored lazy var notch = NotchVisualizer(audio: audio)
     let playlist = PlaylistAnalyzer()
     /// Core Audio HAL is only touched once the volume slider is actually shown (mini player or 사운드 tab).
     @ObservationIgnored lazy var systemVolume = SystemVolume()
@@ -284,10 +286,11 @@ final class MiniPlayerController {
         syncAudio()
     }
 
-    /// The tap only runs while the panel is visible and something is actually playing.
+    /// The tap only runs while the panel is visible and something is actually playing — and never in a
+    /// debug run with sample data or a snapshot (those must not listen to what the Mac is playing).
     private func syncAudio() {
-        let wanted = liveVisualizer && isVisible && (monitor.track?.isPlaying ?? false)
-        if wanted { audio.start() } else { audio.stop() }
+        let wanted = liveVisualizer && isVisible && (monitor.track?.isPlaying ?? false) && !SoundPanel.simulated
+        audio.setWanted(wanted, for: AudioLevelMonitor.miniClient)
     }
 
     private func show() {

@@ -177,7 +177,7 @@ struct RootView: View {
                 case .player:
                     NowPlayingTabView(monitor: nowPlaying, controller: miniPlayer)
                 case .sound:
-                    SoundView(panel: sound, master: miniPlayer.systemVolume)
+                    SoundView(panel: sound, master: miniPlayer.systemVolume, notch: miniPlayer.notch)
                 case .ai:
                     GeminiChatView(chat: gemini)
                 case .settings:

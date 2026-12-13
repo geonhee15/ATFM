@@ -40,6 +40,28 @@ enum AudioProcesses {
         }
     }
 
+    /// Whether any process other than this one is sending audio to an output device right now
+    /// (one property per process; the pid is only read for those that are).
+    static func someoneElseIsPlaying() -> Bool {
+        var listAddress = address(kAudioHardwarePropertyProcessObjectList)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &listAddress, 0, nil, &size) == noErr, size > 0 else { return false }
+        var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &listAddress, 0, nil, &size, &ids) == noErr else { return false }
+        let me = ProcessInfo.processInfo.processIdentifier
+        for id in ids {
+            var running: UInt32 = 0
+            var runningSize = UInt32(MemoryLayout<UInt32>.size)
+            var runningAddress = address(kAudioProcessPropertyIsRunningOutput)
+            guard AudioObjectGetPropertyData(id, &runningAddress, 0, nil, &runningSize, &running) == noErr, running != 0 else { continue }
+            var pid: pid_t = 0
+            var pidSize = UInt32(MemoryLayout<pid_t>.size)
+            var pidAddress = address(kAudioProcessPropertyPID)
+            if AudioObjectGetPropertyData(id, &pidAddress, 0, nil, &pidSize, &pid) == noErr, pid != me { return true }
+        }
+        return false
+    }
+
     /// The Core Audio process object of a pid (ATFM's own one keeps its output out of a global tap).
     static func processObject(for pid: pid_t) -> AudioObjectID? {
         var translate = address(kAudioHardwarePropertyTranslatePIDToProcessObject)

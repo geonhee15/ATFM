@@ -144,6 +144,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.gemini = gemini
         let miniPlayer = MiniPlayerController(monitor: nowPlaying)
         self.miniPlayer = miniPlayer
+        miniPlayer.notch.start()
         mark("gemini + mini player")
         nowPlaying.start()
 
@@ -295,6 +296,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 } else {
                     dictionary.query = parts[1]
                     dictionary.lookup()
+                }
+            }
+        }
+        if let path = env["ATFM_DEBUG_NOTCH_PREVIEW"] {   // run the silent four-second preview around the notch; log frames, capture the live view at 1.5 s
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {       // after the launch work has died down
+                MainActor.assumeIsolated {
+                    self.miniPlayer?.notch.preview()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                        MainActor.assumeIsolated { self.miniPlayer?.notch.debugCapture(to: path) }
+                    }
                 }
             }
         }
@@ -511,6 +522,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         notes?.flush()
         storyboards?.flush()
         soundPanel.stopAll()
+        miniPlayer?.notch.shutdown()
         dates?.flush()
         nowPlaying.stop()
     }

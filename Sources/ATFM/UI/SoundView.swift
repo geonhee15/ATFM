@@ -3,6 +3,7 @@ import SwiftUI
 struct SoundView: View {
     @Bindable var panel: SoundPanel
     var master: SystemVolume
+    var notch: NotchVisualizer
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
@@ -11,6 +12,7 @@ struct SoundView: View {
                 header
                 masterCard
                 channelsCard
+                NotchVisualizerCard(notch: notch)
                 SoundFilterCard(panel: panel)
                 appsCard
             }

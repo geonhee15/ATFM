@@ -6,8 +6,12 @@ import Observation
 import os
 
 /// Reads the system output mix through a Core Audio process tap (macOS 14.2+) and reduces it to
-/// five band levels for the mini player's visualizer. Needs the "system audio recording" grant;
-/// until real signal shows up the view falls back to its decorative animation.
+/// five band levels for the mini player's visualizer and a finer spectrum for the notch visualizer.
+/// Needs the "system audio recording" grant; until real signal shows up the view falls back to its
+/// decorative animation.
+///
+/// The two visualizers share the one tap: each says whether it wants it (`setWanted`), and it runs while
+/// either does.
 @MainActor
 @Observable
 final class AudioLevelMonitor {
@@ -27,6 +31,40 @@ final class AudioLevelMonitor {
     @ObservationIgnored private var ioProcID: AudioDeviceIOProcID?
     @ObservationIgnored private let analyzer = BandAnalyzer()
     @ObservationIgnored private var timer: Timer?
+    @ObservationIgnored private var clients: Set<String> = []
+
+    static let miniClient = "mini"
+    static let notchClient = "notch"
+
+    /// The tap runs while any client wants it. Only the mini player needs the observable `levels`
+    /// (30 times a second); the notch visualizer reads the analyzer itself, on its own frames.
+    func setWanted(_ wanted: Bool, for client: String) {
+        if wanted { clients.insert(client) } else { clients.remove(client) }
+        if clients.isEmpty { stop() } else { start() }
+        syncPublishing()
+    }
+
+    /// The finer spectrum (`BandAnalyzer.spectrumCount` values, 0…1, bass first), straight from the analyzer.
+    /// Returns whether any sound has arrived since the tap started.
+    func readSpectrum(into values: inout [Float]) -> Bool {
+        analyzer.readSpectrum(into: &values)
+    }
+
+    /// The output device changed: the tap is tied to the old one, so it is made again.
+    func restartIfRunning() {
+        guard isRunning, #available(macOS 14.2, *) else { return }
+        teardown()
+        do {
+            try createTap()
+            Self.note("restart ok tap=\(tapID) aggregate=\(aggregateID)")
+        } catch {
+            isRunning = false
+            status = .unavailable(error.localizedDescription)
+            Self.note("restart failed: \(error.localizedDescription)")
+            teardown()
+            syncPublishing()
+        }
+    }
 
     func start() {
         guard !isRunning else { return }
@@ -38,16 +76,32 @@ final class AudioLevelMonitor {
             try createTap()
             isRunning = true
             status = .running
-            let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated { self?.publish() }
-            }
-            RunLoop.main.add(timer, forMode: .common)
-            self.timer = timer
+            syncPublishing()
             Self.note("start ok tap=\(tapID) aggregate=\(aggregateID)")
         } catch {
             status = .unavailable(error.localizedDescription)
             Self.note("start failed: \(error.localizedDescription)")
             teardown()
+        }
+    }
+
+    /// The 30 Hz timer that feeds `levels`: only while the tap runs for the mini player (or was started directly).
+    private func syncPublishing() {
+        let wanted = isRunning && (clients.isEmpty || clients.contains(Self.miniClient))
+        if wanted, timer == nil {
+            let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.publish() }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            self.timer = timer
+        } else if !wanted, let timer {
+            timer.invalidate()
+            self.timer = nil
+            // Nobody is publishing any more: the mini player goes back to its decorative animation.
+            if isRunning {
+                levels = Array(repeating: 0, count: BandAnalyzer.bandCount)
+                signalSeen = false
+            }
         }
     }
 
@@ -181,11 +235,33 @@ final class AudioLevelMonitor {
     }
 }
 
-/// Runs on the audio thread: mixes to mono, 1024-point DFT, five log-spaced bands, smoothed.
+/// Runs on the audio thread: mixes to mono, 1024-point DFT, five log-spaced bands, smoothed — and the same
+/// spectrum once more in 24 finer bands for the notch visualizer.
 final class BandAnalyzer: @unchecked Sendable {
     static let bandCount = 5
     private static let n = 1024
     private static let bandEdgesHz: [Float] = [40, 160, 450, 1300, 4000, 12000]
+    static let spectrumCount = 24
+    /// Spectrum values are decibels on a 0…1 scale: 0 = −70 dBFS or less, 1 = 0 dBFS. Below `silenceLevel`
+    /// (−56 dBFS) there is nothing worth showing.
+    static let spectrumRangeDB: Float = 70
+    static let silenceLevel: Float = 0.2
+    private var spectrum = [Float](repeating: 0, count: BandAnalyzer.spectrumCount)
+    private var spectrumBins = BandAnalyzer.spectrumBins(sampleRate: 48000)
+
+    /// The DFT bins where each of the 24 bands starts (and the last one ends): spaced logarithmically from
+    /// the first bin to 14 kHz, but never less than one bin wide — at 43 Hz a bin, the bass would otherwise
+    /// be five bands reading the same bin and moving as one block.
+    private static func spectrumBins(sampleRate: Float) -> [Int] {
+        let binHz = sampleRate / Float(n)
+        let last = min(Float(n / 2 - 1), max(Float(spectrumCount + 1), 14000 / binHz))
+        var edges = [1]
+        for index in 1...spectrumCount {
+            let ideal = powf(last, Float(index) / Float(spectrumCount))
+            edges.append(min(n / 2, max(edges[index - 1] + 1, Int(ideal.rounded()))))
+        }
+        return edges
+    }
 
     private let setup = vDSP_DFT_zrop_CreateSetup(nil, vDSP_Length(BandAnalyzer.n), .FORWARD)
     private var window = [Float](repeating: 0, count: BandAnalyzer.n)
@@ -211,6 +287,7 @@ final class BandAnalyzer: @unchecked Sendable {
     func configure(sampleRate: Double, channels: Int, interleaved: Bool) {
         os_unfair_lock_lock(&lock)
         self.sampleRate = Float(sampleRate)
+        spectrumBins = Self.spectrumBins(sampleRate: Float(sampleRate))
         self.channels = max(1, channels)
         self.interleaved = interleaved
         os_unfair_lock_unlock(&lock)
@@ -219,6 +296,7 @@ final class BandAnalyzer: @unchecked Sendable {
     func reset() {
         os_unfair_lock_lock(&lock)
         smoothed = [Float](repeating: 0, count: Self.bandCount)
+        spectrum = [Float](repeating: 0, count: Self.spectrumCount)
         ring = [Float](repeating: 0, count: Self.n)
         ringIndex = 0
         signal = false
@@ -229,6 +307,13 @@ final class BandAnalyzer: @unchecked Sendable {
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
         return (smoothed, signal)
+    }
+
+    func readSpectrum(into values: inout [Float]) -> Bool {
+        os_unfair_lock_lock(&lock)
+        defer { os_unfair_lock_unlock(&lock) }
+        for index in 0..<min(values.count, Self.spectrumCount) { values[index] = spectrum[index] }
+        return signal
     }
 
     /// Called from the Core Audio IO thread with the tap's input buffers.
@@ -299,6 +384,20 @@ final class BandAnalyzer: @unchecked Sendable {
             let level = min(1, max(0, (db + 62) / 52))        // -62 dBFS → 0, -10 dBFS → 1
             let previous = smoothed[band]
             smoothed[band] = previous + (level - previous) * (level > previous ? 0.55 : 0.18)
+        }
+        // The finer bands take the loudest bin (a bass band is a single bin wide, a treble band dozens), and
+        // lean the scale 3 dB per octave so that the quieter high end of music still shows.
+        for band in 0..<Self.spectrumCount {
+            let low = min(Self.n / 2 - 1, spectrumBins[band])
+            let high = min(Self.n / 2 - 1, max(low, spectrumBins[band + 1] - 1))
+            var loudest: Float = 0
+            for bin in low...high { loudest = max(loudest, magnitudes[bin]) }
+            let centreHz = (Float(low) * Float(high + 1)).squareRoot() * binHz
+            let tilt = min(15, max(-3, 3 * log2f(centreHz / 200)))
+            let db = 20 * log10(max(loudest, 1e-6)) + tilt
+            let level = min(1, max(0, (db + Self.spectrumRangeDB) / Self.spectrumRangeDB))
+            let previous = spectrum[band]
+            spectrum[band] = previous + (level - previous) * (level > previous ? 0.6 : 0.2)
         }
     }
 }

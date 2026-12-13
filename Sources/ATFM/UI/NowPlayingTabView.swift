@@ -124,6 +124,11 @@ struct NowPlayingTabView: View {
                     .labelsHidden().toggleStyle(.switch).controlSize(.small)
             }
             Divider().padding(.horizontal, 12)
+            settingRow("노치 비주얼라이저", "소리가 나오면 화면 위 카메라 둘레에서 움직여요. 색 · 모양은 사운드 탭에서 골라요") {
+                Toggle("", isOn: Binding(get: { controller.notch.isEnabled }, set: { controller.notch.setEnabled($0) }))
+                    .labelsHidden().toggleStyle(.switch).controlSize(.small)
+            }
+            Divider().padding(.horizontal, 12)
             settingRow("위치", "플레이어를 드래그해 옮기면 그 자리를 기억해요") {
                 Picker("", selection: Binding(get: { controller.corner }, set: { controller.setCorner($0) })) {
                     ForEach(MiniPlayerCorner.allCases) { Text($0.title).tag($0) }
