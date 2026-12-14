@@ -68,7 +68,7 @@ struct NowPlayingTabView: View {
                     }
                     Spacer(minLength: 0)
                 }
-                ProgressLine(track: track, now: monitor.now)
+                ProgressLine(monitor: monitor)
                 HStack {
                     Spacer()
                     TransportControls(monitor: monitor, size: 16)

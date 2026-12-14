@@ -67,6 +67,10 @@ final class MiniPlayerController {
     @ObservationIgnored private var programmaticMove = false
     @ObservationIgnored private var appearance: NSAppearance?
     @ObservationIgnored private var tint: NSColor?
+    /// ATFM_DEBUG_MINI_LOG=1: says in the log when the clock and the tap are switched on and off.
+    @ObservationIgnored private let debugLog = ProcessInfo.processInfo.environment["ATFM_DEBUG_MINI_LOG"] == "1"
+    @ObservationIgnored private var lastActivity: (inView: Bool, tap: Bool)?
+    @ObservationIgnored private var debugMoved = false
 
     private enum Key {
         static let enabled = "miniPlayerEnabled"
@@ -129,12 +133,33 @@ final class MiniPlayerController {
     /// Debug: capture the floating panel into a PNG (own-window capture, no screen-recording permission).
     func writeSnapshot(to path: String) {
         guard let panel, isVisible else { NSLog("ATFM: mini player not visible, no snapshot"); return }
+        // ATFM_SNAPSHOT_OFFSCREEN=1: draw the view tree itself (the window server returns a blank image while
+        // the screen is locked). The backdrop comes out flat; layout, text and the bars are as they stand.
+        if ProcessInfo.processInfo.environment["ATFM_SNAPSHOT_OFFSCREEN"] == "1", let view = panel.contentView,
+           let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+            view.cacheDisplay(in: view.bounds, to: rep)
+            if let data = rep.representation(using: .png, properties: [:]) {
+                try? data.write(to: URL(fileURLWithPath: path))
+                NSLog("ATFM: mini player offscreen snapshot written to %@", path)
+            }
+            return
+        }
         let windowID = CGWindowID(panel.windowNumber)
         guard let image = CGWindowListCreateImage(.null, .optionIncludingWindow, windowID, [.boundsIgnoreFraming, .bestResolution]) else { return }
         if let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) {
             try? data.write(to: URL(fileURLWithPath: path))
             NSLog("ATFM: mini player snapshot written to %@", path)
         }
+    }
+
+    /// Debug (ATFM_DEBUG_MINI_AWAY): the panel is put where no display is, or back. What the window server
+    /// says about it then is what it says about a covered window, a sleeping display and the lock screen.
+    /// Where the panel belongs is not saved again in such a run.
+    func debugSetAway(_ away: Bool) {
+        guard let panel, isVisible else { return }
+        debugMoved = true
+        if away { panel.setFrameOrigin(CGPoint(x: -20000, y: -20000)) } else { reposition() }
+        if debugLog { NSLog("ATFM mini: moved %@", away ? "away" : "back") }
     }
 
     func apply(appearance: NSAppearance?) {
@@ -272,7 +297,7 @@ final class MiniPlayerController {
             shouldShow = false
         }
         if shouldShow { show() } else { hide() }
-        syncAudio()
+        syncActivity()
         // A different video/song → the analysed playlist no longer applies.
         if let analysedTitle = playlist.forTrackTitle, analysedTitle != (monitor.track?.title ?? "") {
             playlist.clear()
@@ -283,14 +308,24 @@ final class MiniPlayerController {
     func setLiveVisualizer(_ on: Bool) {
         liveVisualizer = on
         UserDefaults.standard.set(on, forKey: Key.live)
-        syncAudio()
+        syncActivity()
     }
 
-    /// The tap only runs while the panel is visible and something is actually playing — and never in a
-    /// debug run with sample data or a snapshot (those must not listen to what the Mac is playing).
-    private func syncAudio() {
-        let wanted = liveVisualizer && isVisible && (monitor.track?.isPlaying ?? false) && !SoundPanel.simulated
-        audio.setWanted(wanted, for: AudioLevelMonitor.miniClient)
+    /// What is only worth doing while somebody can see the player — it is shown, and not covered, on a
+    /// sleeping display or behind the lock screen: the half-second clock of the progress line and the lyrics,
+    /// and the audio tap. The tap also needs something to be playing, and never runs in a debug run with
+    /// sample data or a snapshot (those must not listen to what the Mac is playing; with
+    /// ATFM_DEBUG_VISUALIZER_SAMPLE the analyzer is fed made-up music instead, and no tap is made either).
+    private func syncActivity() {
+        let inView = isVisible && (panel?.occlusionState.contains(.visible) ?? false)
+        monitor.setClock(inView, for: "mini")
+        let tap = liveVisualizer && inView && (monitor.track?.isPlaying ?? false)
+            && (!SoundPanel.simulated || AudioLevelMonitor.sampleSignal)
+        audio.setWanted(tap, for: AudioLevelMonitor.miniClient)
+        if debugLog, lastActivity?.inView != inView || lastActivity?.tap != tap {
+            NSLog("ATFM mini: shown %d · in view %d · clock %d · tap wanted %d", isVisible ? 1 : 0, inView ? 1 : 0, inView ? 1 : 0, tap ? 1 : 0)
+        }
+        lastActivity = (inView, tap)
     }
 
     private func show() {
@@ -300,7 +335,6 @@ final class MiniPlayerController {
         panel.alphaValue = 0
         panel.orderFrontRegardless()
         isVisible = true
-        monitor.setClock(true, for: "mini")
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.2
             panel.animator().alphaValue = 1
@@ -310,7 +344,6 @@ final class MiniPlayerController {
     private func hide() {
         guard isVisible, let panel else { return }
         isVisible = false
-        monitor.setClock(false, for: "mini")
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.15
             panel.animator().alphaValue = 0
@@ -351,12 +384,16 @@ final class MiniPlayerController {
         NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: panel, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.panelDidMove() }
         }
+        // Covered, display asleep, screen locked — and back.
+        NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: panel, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.syncActivity() }
+        }
         self.panel = panel
         return panel
     }
 
     private func panelDidMove() {
-        guard !programmaticMove, let panel else { return }
+        guard !programmaticMove, !debugMoved, let panel else { return }
         customOrigin = panel.frame.origin
         UserDefaults.standard.set([panel.frame.origin.x, panel.frame.origin.y], forKey: Key.origin)
     }

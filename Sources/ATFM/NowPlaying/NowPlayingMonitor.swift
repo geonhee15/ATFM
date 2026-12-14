@@ -57,8 +57,8 @@ final class NowPlayingMonitor {
     func start() {
         guard process == nil else { return }
         stopping = false
-        if ProcessInfo.processInfo.environment["ATFM_DEBUG_NOWPLAYING_SAMPLE"] == "1" {
-            injectSample()      // screenshots: a made-up track instead of whatever is really playing
+        if let sample = ProcessInfo.processInfo.environment["ATFM_DEBUG_NOWPLAYING_SAMPLE"], sample == "1" || sample == "paused" {
+            injectSample(playing: sample == "1")      // screenshots: a made-up track instead of whatever is really playing
         } else {
             launchBridge()
         }
@@ -192,14 +192,14 @@ final class NowPlayingMonitor {
         }
     }
 
-    /// Fake track + generated artwork for README screenshots (ATFM_DEBUG_NOWPLAYING_SAMPLE=1).
-    private func injectSample() {
+    /// Fake track + generated artwork for README screenshots (ATFM_DEBUG_NOWPLAYING_SAMPLE=1, or "paused").
+    private func injectSample(playing: Bool) {
         let asBrowser = ProcessInfo.processInfo.environment["ATFM_DEBUG_PLAYLIST_SAMPLE"] == "1"
         let bundleID = asBrowser ? "com.google.Chrome" : "com.spotify.client"
         let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first
         track = NowPlayingTrack(title: asBrowser ? "🎧 겨울 감성 팝송 플레이리스트" : "Midnight Drive",
                                 artist: asBrowser ? "ATFM Playlist" : "Neon Skyline", album: asBrowser ? "" : "City Lights",
-                                duration: asBrowser ? 1560 : 214, elapsed: 73, rate: 1, timestamp: Date(), isPlaying: true,
+                                duration: asBrowser ? 1560 : 214, elapsed: 73, rate: playing ? 1 : 0, timestamp: Date(), isPlaying: playing,
                                 pid: app?.processIdentifier ?? 0,
                                 sourceBundleID: app?.bundleIdentifier ?? bundleID,
                                 sourceName: app?.localizedName ?? (asBrowser ? "Google Chrome" : "Spotify"), hasArtwork: true)

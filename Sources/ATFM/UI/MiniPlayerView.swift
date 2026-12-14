@@ -41,8 +41,8 @@ struct MiniPlayerView: View {
                         .lineLimit(1)
                         .padding(.trailing, 36)
                     HStack(spacing: 6) {
-                        NowPlayingBars(isPlaying: (monitor.track?.isPlaying ?? false) && controller.isVisible,   // hidden panel: no 24 fps animation
-                                       levels: controller.audio.signalSeen ? controller.audio.levels : nil)
+                        NowPlayingBars(isPlaying: (monitor.track?.isPlaying ?? false) && controller.isVisible,   // hidden panel: no animation
+                                       audio: controller.audio.signalSeen ? controller.audio : nil)
                             .frame(width: 15, height: 12)
                         Text(monitor.track?.artist ?? "")
                             .font(.system(size: 12))
@@ -50,7 +50,7 @@ struct MiniPlayerView: View {
                             .lineLimit(1)
                     }
                     Spacer(minLength: 2)
-                    ProgressLine(track: monitor.track, now: monitor.now)
+                    ProgressLine(monitor: monitor)
                 }
                 VStack(spacing: 5) {
                     TransportControls(monitor: monitor, size: 14)
@@ -508,11 +508,13 @@ struct ArtworkView: View {
     }
 }
 
+/// Reads the monitor's half-second clock itself, so that only this line is drawn again on every tick —
+/// not the whole view it sits in.
 struct ProgressLine: View {
-    var track: NowPlayingTrack?
-    var now: Date
+    var monitor: NowPlayingMonitor
 
-    private var elapsed: Double { track?.currentElapsed(at: now) ?? 0 }
+    private var track: NowPlayingTrack? { monitor.track }
+    private var elapsed: Double { track?.currentElapsed(at: monitor.now) ?? 0 }
     private var duration: Double { track?.duration ?? 0 }
 
     var body: some View {
@@ -588,52 +590,5 @@ struct TransportControls: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-    }
-}
-
-
-/// Tiny five-bar "now playing" visualizer. Bars sway while playing (smooth, phase-shifted sines, no
-/// audio tap needed) and settle low when paused.
-struct NowPlayingBars: View {
-    let isPlaying: Bool
-    /// Real band levels (0…1) from the audio tap; nil → decorative sine animation.
-    var levels: [CGFloat]? = nil
-    var color: Color = Theme.accent
-
-    private static let frequencies: [Double] = [3.3, 4.7, 2.9, 4.1, 3.7]
-    private static let phases: [Double] = [0.0, 1.3, 2.1, 0.7, 2.8]
-
-    var body: some View {
-        if let levels, isPlaying {
-            HStack(alignment: .bottom, spacing: 1.5) {
-                ForEach(0..<5, id: \.self) { index in
-                    RoundedRectangle(cornerRadius: 1, style: .continuous)
-                        .fill(color.opacity(0.9))
-                        .frame(width: 2, height: 3 + (index < levels.count ? levels[index] : 0) * 9)
-                }
-            }
-            .frame(maxHeight: .infinity, alignment: .bottom)
-            .animation(.linear(duration: 0.06), value: levels)
-        } else {
-            TimelineView(.animation(minimumInterval: 1.0 / 24, paused: !isPlaying)) { context in
-                let t = context.date.timeIntervalSinceReferenceDate
-                HStack(alignment: .bottom, spacing: 1.5) {
-                    ForEach(0..<5, id: \.self) { index in
-                        RoundedRectangle(cornerRadius: 1, style: .continuous)
-                            .fill(color.opacity(isPlaying ? 0.9 : 0.45))
-                            .frame(width: 2, height: height(at: index, time: t))
-                    }
-                }
-                .frame(maxHeight: .infinity, alignment: .bottom)
-                .animation(.easeOut(duration: 0.25), value: isPlaying)
-            }
-        }
-    }
-
-    private func height(at index: Int, time: Double) -> CGFloat {
-        guard isPlaying else { return 3 }
-        let f = Self.frequencies[index], p = Self.phases[index]
-        let wave = 0.5 + 0.5 * sin(time * f + p) * 0.7 + 0.3 * sin(time * f * 1.9 + p * 2) * 0.5
-        return CGFloat(3 + max(0, min(1, wave)) * 9)
     }
 }

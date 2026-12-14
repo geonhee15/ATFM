@@ -418,6 +418,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 MainActor.assumeIsolated { self.miniPlayer?.setLyricsExpanded(true) }
             }
         }
+        if let spec = env["ATFM_DEBUG_MINI_AWAY"] {   // "10,22": the mini player leaves every display 10 s after launch and is back at 22 s
+            let times = spec.split(separator: ",").compactMap { Double($0) }
+            for (index, time) in times.prefix(2).enumerated() {
+                DispatchQueue.main.asyncAfter(deadline: .now() + time) {
+                    MainActor.assumeIsolated { self.miniPlayer?.debugSetAway(index == 0) }
+                }
+            }
+        }
         if let miniPath = env["ATFM_SNAPSHOT_MINI"] {
             let delay = Double(env["ATFM_SNAPSHOT_DELAY"] ?? "") ?? 2.0
             DispatchQueue.main.asyncAfter(deadline: .now() + delay + 0.5) {

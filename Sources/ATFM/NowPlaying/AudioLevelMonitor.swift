@@ -12,6 +12,10 @@ import os
 ///
 /// The two visualizers share the one tap: each says whether it wants it (`setWanted`), and it runs while
 /// either does.
+///
+/// The levels themselves are not observable. Both visualizers read them on their own clock (`readLevels`,
+/// `readSpectrum`) and draw outside SwiftUI; the only thing published is that sound has arrived (`signalSeen`).
+/// As an observable property the levels invalidated every view that looked at them thirty times a second.
 @MainActor
 @Observable
 final class AudioLevelMonitor {
@@ -22,7 +26,6 @@ final class AudioLevelMonitor {
 
     private(set) var status: Status = .idle
     private(set) var isRunning = false
-    private(set) var levels: [CGFloat] = Array(repeating: 0, count: BandAnalyzer.bandCount)
     /// True once non-silent audio has arrived (so silence vs. missing permission can be told apart).
     private(set) var signalSeen = false
 
@@ -36,12 +39,22 @@ final class AudioLevelMonitor {
     static let miniClient = "mini"
     static let notchClient = "notch"
 
-    /// The tap runs while any client wants it. Only the mini player needs the observable `levels`
-    /// (30 times a second); the notch visualizer reads the analyzer itself, on its own frames.
+    /// ATFM_DEBUG_VISUALIZER_SAMPLE=1: made-up music goes through the real analyzer in place of the tap, so the
+    /// live bars can be looked at and measured without a sound — nothing is played and nothing is listened to.
+    static let sampleSignal = ProcessInfo.processInfo.environment["ATFM_DEBUG_VISUALIZER_SAMPLE"] == "1"
+    @ObservationIgnored private var sampleFeed: VisualizerSampleFeed?
+
+    /// The tap runs while any client wants it.
     func setWanted(_ wanted: Bool, for client: String) {
         if wanted { clients.insert(client) } else { clients.remove(client) }
         if clients.isEmpty { stop() } else { start() }
-        syncPublishing()
+        syncSignalWatch()
+    }
+
+    /// The five band levels (0…1, bass first), straight from the analyzer. Returns whether any sound has
+    /// arrived since the tap started.
+    func readLevels(into values: inout [Float]) -> Bool {
+        analyzer.readLevels(into: &values)
     }
 
     /// The finer spectrum (`BandAnalyzer.spectrumCount` values, 0…1, bass first), straight from the analyzer.
@@ -52,7 +65,7 @@ final class AudioLevelMonitor {
 
     /// The output device changed: the tap is tied to the old one, so it is made again.
     func restartIfRunning() {
-        guard isRunning, #available(macOS 14.2, *) else { return }
+        guard isRunning, sampleFeed == nil, #available(macOS 14.2, *) else { return }
         teardown()
         do {
             try createTap()
@@ -62,12 +75,19 @@ final class AudioLevelMonitor {
             status = .unavailable(error.localizedDescription)
             Self.note("restart failed: \(error.localizedDescription)")
             teardown()
-            syncPublishing()
+            syncSignalWatch()
         }
     }
 
     func start() {
         guard !isRunning else { return }
+        if Self.sampleSignal {
+            sampleFeed = VisualizerSampleFeed(analyzer: analyzer)
+            isRunning = true
+            status = .running
+            syncSignalWatch()
+            return
+        }
         guard #available(macOS 14.2, *) else {
             status = .unavailable("macOS 14.2 이상에서만 가능해요")
             return
@@ -76,7 +96,7 @@ final class AudioLevelMonitor {
             try createTap()
             isRunning = true
             status = .running
-            syncPublishing()
+            syncSignalWatch()
             Self.note("start ok tap=\(tapID) aggregate=\(aggregateID)")
         } catch {
             status = .unavailable(error.localizedDescription)
@@ -85,23 +105,25 @@ final class AudioLevelMonitor {
         }
     }
 
-    /// The 30 Hz timer that feeds `levels`: only while the tap runs for the mini player (or was started directly).
-    private func syncPublishing() {
+    /// Whether sound has arrived is looked up ten times a second, and only until it has: the mini player
+    /// shows its decorative animation up to then, and reads the levels itself afterwards. Only while the tap
+    /// runs for the mini player (or was started directly).
+    private func syncSignalWatch() {
         let wanted = isRunning && (clients.isEmpty || clients.contains(Self.miniClient))
-        if wanted, timer == nil {
-            let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated { self?.publish() }
+        if wanted {
+            guard !signalSeen, timer == nil else { return }
+            let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.lookForSignal() }
             }
+            timer.tolerance = 0.02
             RunLoop.main.add(timer, forMode: .common)
             self.timer = timer
-        } else if !wanted, let timer {
-            timer.invalidate()
-            self.timer = nil
-            // Nobody is publishing any more: the mini player goes back to its decorative animation.
-            if isRunning {
-                levels = Array(repeating: 0, count: BandAnalyzer.bandCount)
-                signalSeen = false
-            }
+            lookForSignal()         // the notch visualizer may have had the tap running, with sound, for a while
+        } else {
+            timer?.invalidate()
+            timer = nil
+            // Nobody is looking any more: the mini player goes back to its decorative animation.
+            if signalSeen { signalSeen = false }
         }
     }
 
@@ -111,18 +133,17 @@ final class AudioLevelMonitor {
         teardown()
         if isRunning { Self.note("stop signalSeen=\(signalSeen)") }
         isRunning = false
-        levels = Array(repeating: 0, count: BandAnalyzer.bandCount)
-        signalSeen = false
+        if signalSeen { signalSeen = false }
         if status == .running { status = .idle }
     }
 
-    private func publish() {
-        let current = analyzer.snapshot()
-        levels = current.levels.map { CGFloat($0) }
-        if current.signalSeen, !signalSeen {
-            signalSeen = true
-            Self.note("signal seen levels=\(current.levels.map { String(format: "%.2f", $0) }.joined(separator: " "))")
-        }
+    private func lookForSignal() {
+        var levels = [Float](repeating: 0, count: BandAnalyzer.bandCount)
+        guard analyzer.readLevels(into: &levels) else { return }
+        timer?.invalidate()
+        timer = nil
+        signalSeen = true
+        Self.note("signal seen levels=\(levels.map { String(format: "%.2f", $0) }.joined(separator: " "))")
     }
 
     // MARK: Core Audio plumbing
@@ -200,6 +221,8 @@ final class AudioLevelMonitor {
     }
 
     private func teardown() {
+        sampleFeed?.stop()
+        sampleFeed = nil
         if let ioProcID, aggregateID != kAudioObjectUnknown {
             AudioDeviceStop(aggregateID, ioProcID)
             AudioDeviceDestroyIOProcID(aggregateID, ioProcID)
@@ -217,12 +240,15 @@ final class AudioLevelMonitor {
     }
 
     func debugNote(_ prefix: String) {
-        Self.note("\(prefix) status=\(status) signal=\(signalSeen) levels=\(levels.map { String(format: "%.2f", Double($0)) }.joined(separator: " "))")
+        var levels = [Float](repeating: 0, count: BandAnalyzer.bandCount)
+        _ = analyzer.readLevels(into: &levels)
+        Self.note("\(prefix) status=\(status) signal=\(signalSeen) levels=\(levels.map { String(format: "%.2f", $0) }.joined(separator: " "))")
     }
 
-    /// Small diagnostics trail next to the app data (see also screen-access.txt).
+    /// Small diagnostics trail next to the app data (see also screen-access.txt). A run on made-up music
+    /// leaves the trail of the real tap alone.
     private static func note(_ text: String) {
-        guard let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return }
+        guard !sampleSignal, let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return }
         let url = base.appendingPathComponent("ATFM/audio-tap.txt")
         let line = "\(Date()) \(text)\n"
         if let handle = try? FileHandle(forWritingTo: url) {
@@ -233,6 +259,49 @@ final class AudioLevelMonitor {
             try? line.write(to: url, atomically: true, encoding: .utf8)
         }
     }
+}
+
+/// Stands in for the tap in a debug run (`AudioLevelMonitor.sampleSignal`): four seconds of made-up music — a
+/// beat in pink noise under a gliding tone — handed to the analyzer in 512-frame stereo buffers at the pace
+/// of a 48 kHz device, on a thread of its own as the tap's callback is.
+private final class VisualizerSampleFeed {
+    private static let rate = 48000
+    private static let block = 512
+    private let timer: DispatchSourceTimer
+
+    init(analyzer: BandAnalyzer) {
+        let frames = Self.rate * 4                      // a whole number of blocks
+        let samples = UnsafeMutablePointer<Float>.allocate(capacity: frames * 2)
+        var seed: UInt64 = 0x9E3779B97F4A7C15
+        var b0: Float = 0, b1: Float = 0, b2: Float = 0
+        for frame in 0..<frames {
+            seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17
+            let white = Float(Int64(bitPattern: seed) >> 40) / Float(1 << 23)
+            b0 = 0.99765 * b0 + white * 0.0990460       // Paul Kellet's economy filter: −3 dB per octave
+            b1 = 0.96300 * b1 + white * 0.2965164
+            b2 = 0.57000 * b2 + white * 1.0526913
+            let pink = (b0 + b1 + b2 + white * 0.1848) * 0.2
+            let t = Double(frame) / Double(Self.rate)
+            let beat = Float(pow(max(0, sin(t * .pi * 4)), 8))
+            let value = pink * (0.25 + 0.75 * beat) + 0.15 * Float(sin(2 * Double.pi * (300 + 250 * sin(t * 1.3)) * t))
+            samples[frame * 2] = value
+            samples[frame * 2 + 1] = value
+        }
+        analyzer.configure(sampleRate: Double(Self.rate), channels: 2, interleaved: true)
+        var position = 0
+        timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "com.geonhee.atfm.visualizer.sample", qos: .userInteractive))
+        timer.schedule(deadline: .now(), repeating: Double(Self.block) / Double(Self.rate), leeway: .milliseconds(1))
+        timer.setEventHandler {
+            var list = AudioBufferList(mNumberBuffers: 1, mBuffers: AudioBuffer(mNumberChannels: 2, mDataByteSize: UInt32(Self.block * 8),
+                                                                                mData: samples + position * 2))
+            analyzer.process(&list)
+            position = (position + Self.block) % frames
+        }
+        timer.setCancelHandler { samples.deallocate() }
+        timer.resume()
+    }
+
+    func stop() { timer.cancel() }
 }
 
 /// Runs on the audio thread: mixes to mono, 1024-point DFT, five log-spaced bands, smoothed — and the same
@@ -303,10 +372,12 @@ final class BandAnalyzer: @unchecked Sendable {
         os_unfair_lock_unlock(&lock)
     }
 
-    func snapshot() -> (levels: [Float], signalSeen: Bool) {
+    /// The five band levels, copied out (no array changes hands with the audio thread).
+    func readLevels(into values: inout [Float]) -> Bool {
         os_unfair_lock_lock(&lock)
         defer { os_unfair_lock_unlock(&lock) }
-        return (smoothed, signal)
+        for index in 0..<min(values.count, Self.bandCount) { values[index] = smoothed[index] }
+        return signal
     }
 
     func readSpectrum(into values: inout [Float]) -> Bool {
