@@ -7,6 +7,7 @@ struct SoundView: View {
     var classMute: ClassMute
     var school: SchoolTicker
     var notchProgress: NotchProgress
+    var notchTitle: NotchTitle
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
@@ -18,6 +19,7 @@ struct SoundView: View {
                 channelsCard
                 NotchVisualizerCard(notch: notch)
                 NotchProgressCard(progress: notchProgress, notch: notch)
+                NotchTitleCard(title: notchTitle)
                 SoundFilterCard(panel: panel)
                 appsCard
             }

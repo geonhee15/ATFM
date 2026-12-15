@@ -57,7 +57,9 @@ final class NowPlayingMonitor {
     func start() {
         guard process == nil else { return }
         stopping = false
-        let sample = ProcessInfo.processInfo.environment["ATFM_DEBUG_NOWPLAYING_SAMPLE"]
+        let env = ProcessInfo.processInfo.environment
+        // A test run on scratch data has no business with what is really playing: without a made-up track it gets none.
+        let sample = env["ATFM_DEBUG_NOWPLAYING_SAMPLE"] ?? (env["ATFM_DEBUG_DATA_DIR"] != nil ? "none" : nil)
         if sample == "none" {
             // measurements of something else: no track at all, whatever is really playing (and no bridge process)
         } else if let sample, sample == "1" || sample == "paused" {
@@ -204,6 +206,23 @@ final class NowPlayingMonitor {
             NSColor(srgbRed: 0.20, green: 0.80, blue: 0.45, alpha: 1).setFill()
             NSBezierPath(ovalIn: rect.insetBy(dx: 50, dy: 50)).fill()
             return true
+        }
+    }
+
+    /// Debug (ATFM_DEBUG_NOTCH_TITLE "next<seconds>"): the made-up track gives way to another made-up song — first
+    /// the title, and the cover a moment later, the way a real change arrives in pieces.
+    func debugNextSampleTrack(coverAfter: TimeInterval = 0.3) {
+        guard ProcessInfo.processInfo.environment["ATFM_DEBUG_NOWPLAYING_SAMPLE"] != nil, var next = track else { return }
+        next.title = "Paper Lanterns (Live at the Harbor)"
+        next.artist = "The Quiet Arcade"
+        next.album = "Harbor Sessions"
+        next.elapsed = 0
+        next.timestamp = Date()
+        next.isPlaying = true
+        next.rate = 1
+        track = next
+        DispatchQueue.main.asyncAfter(deadline: .now() + coverAfter) { [weak self] in
+            MainActor.assumeIsolated { self?.debugSwapSampleCover() }
         }
     }
 

@@ -183,6 +183,10 @@ enum Probe {
             MainActor.assumeIsolated { probeIdeas() }
             return
         }
+        if let mode = ProcessInfo.processInfo.environment["ATFM_PROBE_NOTCHTITLE"] {   // "1" · <file.png> — the song title beside the notch: which changes are announced, how wide the strip gets; the file gets a sheet of the strip with made-up songs
+            MainActor.assumeIsolated { probeNotchTitle(mode) }
+            return
+        }
         if let mode = ProcessInfo.processInfo.environment["ATFM_PROBE_NOTCHPROGRESS"] {   // "1" · <file.png> — the line around the notch: which thing gets it, how much is left, how often it moves; the file gets a sheet of the line at several moments
             MainActor.assumeIsolated { probeNotchProgress(mode) }
             return
