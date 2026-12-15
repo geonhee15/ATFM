@@ -19,6 +19,8 @@ enum TickerIcon: String, CaseIterable {
     case meal
     /// The end of the school day.
     case school
+    /// An idea from the idea factory.
+    case bulb
 
     /// Points. The strokes are laid out on a 16-unit grid.
     static let size: CGFloat = 15
@@ -177,6 +179,27 @@ enum TickerIcon: String, CaseIterable {
             context.addQuadCurve(to: point(8, 12.2), control: point(9.9, 12.5 - wave * 0.7))
             context.closePath()
             context.fillPath()
+
+        case .bulb:
+            // Switches on: the rays shoot out past their place, twinkle and settle.
+            context.addArc(center: point(8, 8.4), radius: 3.7, startAngle: 305 * .pi / 180, endAngle: 235 * .pi / 180, clockwise: false)
+            context.addLine(to: point(6.5, 4.3))
+            context.addLine(to: point(9.5, 4.3))
+            context.closePath()
+            context.move(to: point(6.9, 2.9))
+            context.addLine(to: point(9.1, 2.9))
+            context.strokePath()
+            context.fillEllipse(in: CGRect(x: 7.3, y: 1.0, width: 1.4, height: 1.2))
+            let out = Self.ease(min(1, u / 0.3))
+            context.setLineWidth(1.2)
+            for (index, degrees) in [CGFloat(90), 38, 142, -8, 188].enumerated() {
+                let angle = degrees * .pi / 180
+                let twinkle = 1 + 0.45 * sin(2 * .pi * 2.2 * seconds + CGFloat(index) * 2.1) * settle
+                let from: CGFloat = 5.2, to = 5.2 + 1.7 * out * twinkle
+                context.move(to: point(8 + from * cos(angle), 8.4 + from * sin(angle)))
+                context.addLine(to: point(8 + to * cos(angle), 8.4 + to * sin(angle)))
+            }
+            context.strokePath()
         }
     }
 }

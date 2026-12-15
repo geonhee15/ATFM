@@ -1,6 +1,20 @@
 import AppKit
 import QuartzCore
 
+/// How a line that carried ✓ and ✗ ended.
+enum TickerAnswer: String {
+    case approve, reject
+    /// The words were clicked instead: "show me where this came from".
+    case opened
+    /// Nobody clicked anything while it was up.
+    case timedOut
+    /// Something else took the menu bar over (the bubble, a timer read-out).
+    case cancelled
+}
+
+/// The two things a question in the menu bar can be answered with.
+enum TickerMark { case approve, reject }
+
 /// Turns the menu-bar star into a line of text — with a small picture in front — and back ("⏱ 12분 후 수학").
 ///
 /// Cheap by construction: nothing is installed in the status button while idle; a display link runs only
@@ -26,6 +40,14 @@ final class StatusTicker: NSObject {
     private var showStart: CFTimeInterval = 0
     /// The picture plays its animation this time (not under Reduce Motion or Low Power Mode).
     private var animatesIcon = false
+    /// A line with ✓ and ✗ on it waits for this.
+    private var answer: ((TickerAnswer) -> Void)?
+    private var outcome: TickerAnswer = .timedOut
+    private var chose = false
+    /// How far a line too long for its room has to slide to show its end.
+    private var scrollDistance: CGFloat = 0
+    private var holdStart: CFTimeInterval = 0
+    private var iconRested = true
     /// Debug: called with the stage name as the animation moves along.
     var trace: ((String) -> Void)?
     /// Debug: how many frames the display link has asked for since the last `show`.
@@ -38,6 +60,8 @@ final class StatusTicker: NSObject {
     /// The picture starts moving once it has faded in far enough to be seen.
     private static let iconDelay: CFTimeInterval = 0.3
     fileprivate static let maxTextWidth: CGFloat = 260
+    /// The widest the words of a question get; a longer line slides along behind that window.
+    fileprivate static let askTextWidth: CGFloat = 300
 
     init(statusItem: NSStatusItem) {
         self.statusItem = statusItem
@@ -60,7 +84,100 @@ final class StatusTicker: NSObject {
     /// Star → text, a pause, text → star. Returns false (and does nothing) when it cannot show right now.
     @discardableResult
     func show(_ text: String, icon: TickerIcon? = nil, hold: TimeInterval = 5, completion: @escaping () -> Void) -> Bool {
+        present(text, icon: icon, hold: hold, asks: false, completion: completion)
+    }
+
+    /// The same swap with ✓ and ✗ at the end of the line. It stays for `hold` seconds, or — with nil — until
+    /// one of the two is clicked. If this returns true, `answer` is called exactly once.
+    @discardableResult
+    func ask(_ text: String, icon: TickerIcon? = nil, hold: TimeInterval?, answer: @escaping (TickerAnswer) -> Void) -> Bool {
+        guard present(text, icon: icon, hold: hold ?? .infinity, asks: true, completion: {}) else { return false }
+        self.answer = answer
+        return true
+    }
+
+    /// A question is up and has not been answered or taken down yet.
+    var isAsking: Bool { answer != nil && stage != .idle }
+
+    /// A click on the status button while a question is up, in the button's coordinates. True when the click
+    /// was used up: it chose ✓ or ✗, or it came while the answered line was on its way out.
+    func click(at point: NSPoint) -> Bool {
+        guard isAsking else { return false }
+        if chose || stage == .closing { return true }
+        guard let mark = overlay.mark(at: point) else { return false }
+        chose = true
+        outcome = mark == .approve ? .approve : .reject
+        holdTimer?.invalidate()
+        holdTimer = nil
+        if stage == .opening {              // answered before the line had finished arriving
+            apply(progress: 1, width: 1)
+            stage = .holding
+        }
+        stopLink()
+        overlay.iconTime = TickerIcon.duration
+        overlay.chosen = mark
+        overlay.needsDisplay = true
+        // The filled mark stays for a moment, then the line leaves.
+        let timer = Timer(timeInterval: 0.45, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.stage == .holding else { return }
+                self.begin(.closing, duration: self.overlay.reduceMotion ? 0.25 : 0.45)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        holdTimer = timer
+        return true
+    }
+
+    /// Debug: a click in the middle of one of the marks, through the same path a real one takes.
+    func debugClick(_ mark: TickerMark) -> Bool {
+        let rect = overlay.markRect(mark)
+        return click(at: NSPoint(x: rect.midX, y: rect.midY))
+    }
+
+    /// The click landed on the words of the question, not on a mark.
+    func openedByClick() {
+        guard isAsking, !chose else { return }
+        chose = true
+        outcome = .opened
+    }
+
+    /// How wide the words of a question may be. The item grows to the left and has to stop short of the
+    /// notch (of the middle of a display without one), or the whole item drops out of the menu bar.
+    private static func room(for button: NSStatusBarButton, lead: CGFloat) -> CGFloat {
+        guard let window = button.window, let screen = window.screen else { return askTextWidth }
+        let limit = screen.auxiliaryTopRightArea?.minX ?? (screen.frame.minX + screen.frame.width * 0.45)
+        let free = window.frame.maxX - limit - 12 - lead - TickerOverlayView.actionsWidth - inset * 2
+        return max(110, min(askTextWidth, free))
+    }
+
+    private static let scrollWait: CFTimeInterval = 1.6
+    private static let scrollSpeed: CGFloat = 34            // points a second
+    private static let scrollRest: CFTimeInterval = 2.2
+    private static let scrollBack: CFTimeInterval = 0.6
+
+    /// Seconds one pass of a long line takes: wait, slide to the end, wait, come back.
+    private var scrollLength: CFTimeInterval {
+        scrollDistance > 0 ? Self.scrollWait + Double(scrollDistance / Self.scrollSpeed) + Self.scrollRest + Self.scrollBack : 0
+    }
+
+    /// Where a long line is, `time` seconds into the hold.
+    private func scroll(at time: CFTimeInterval) -> (offset: CGFloat, done: Bool) {
+        guard scrollDistance > 0 else { return (0, true) }
+        let travel = Double(scrollDistance / Self.scrollSpeed)
+        if time < Self.scrollWait { return (0, false) }
+        if time < Self.scrollWait + travel { return (scrollDistance * CGFloat((time - Self.scrollWait) / travel), false) }
+        if time < Self.scrollWait + travel + Self.scrollRest { return (scrollDistance, false) }
+        let t = (time - Self.scrollWait - travel - Self.scrollRest) / Self.scrollBack
+        if t < 1 { return (scrollDistance * (1 - Self.easeInOutCubic(CGFloat(t))), false) }
+        return (0, true)
+    }
+
+    private func present(_ text: String, icon: TickerIcon?, hold: TimeInterval, asks: Bool, completion: @escaping () -> Void) -> Bool {
         guard canShow, let button = statusItem.button, !text.isEmpty else { return false }
+        answer = nil
+        outcome = .timedOut
+        chose = false
         let bounds = button.bounds
         guard bounds.width > 4, bounds.height > 4 else { return false }
 
@@ -68,11 +185,13 @@ final class StatusTicker: NSObject {
         // borrows that colour, so it matches the other menu-bar items in any appearance.
         let (sprite, ink) = Self.capture(button)
         let line = NSAttributedString(string: text, attributes: [.font: Self.font, .foregroundColor: ink])
-        let textWidth = min(ceil(line.size().width), Self.maxTextWidth)
+        let fullWidth = ceil(line.size().width)
+        let textWidth = min(fullWidth, asks ? Self.room(for: button, lead: Self.lead(icon)) : Self.maxTextWidth)
+        scrollDistance = asks ? max(0, fullWidth - textWidth) : 0
 
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         baseWidth = bounds.width
-        wideWidth = max(baseWidth, Self.lead(icon) + textWidth + Self.inset * 2)
+        wideWidth = max(baseWidth, Self.lead(icon) + textWidth + (asks ? TickerOverlayView.actionsWidth : 0) + Self.inset * 2)
         self.hold = hold
         self.completion = completion
         frameCount = 0
@@ -80,7 +199,7 @@ final class StatusTicker: NSObject {
         animatesIcon = icon != nil && !reduceMotion && !ProcessInfo.processInfo.isLowPowerModeEnabled
 
         overlay.configure(star: sprite, line: line, icon: icon, ink: ink, baseWidth: baseWidth, textWidth: textWidth,
-                          inset: Self.inset, lead: Self.lead(icon), reduceMotion: reduceMotion)
+                          inset: Self.inset, lead: Self.lead(icon), reduceMotion: reduceMotion, asks: asks)
         overlay.progress = 0
         overlay.iconTime = animatesIcon ? 0 : TickerIcon.duration
         savedImage = button.image
@@ -107,6 +226,7 @@ final class StatusTicker: NSObject {
     /// Puts the star back at once (the user clicked, or a timer wants the menu bar).
     func cancel() {
         guard stage != .idle else { return }
+        if answer != nil, !chose { outcome = .cancelled }
         finish()
     }
 
@@ -135,11 +255,23 @@ final class StatusTicker: NSObject {
             apply(progress: CGFloat(t), width: Self.easeOutQuart(CGFloat(t)))
             if t >= 1 { opened() }
         case .holding:
-            // Only the little picture is still moving: redraw its square and nothing else.
-            let time = iconTime(now)
-            overlay.iconTime = time
-            overlay.setNeedsDisplay(overlay.iconRect)
-            if time >= TickerIcon.duration { stopLink() }
+            // Only the little picture — and a line too long for its room — still move: redraw just those patches.
+            var moving = false
+            if !iconRested {
+                let time = iconTime(now)
+                overlay.iconTime = time
+                overlay.setNeedsDisplay(overlay.iconRect)
+                if time >= TickerIcon.duration { iconRested = true } else { moving = true }
+            }
+            if scrollDistance > 0 {
+                let (offset, done) = scroll(at: now - holdStart)
+                if offset != overlay.textScroll {
+                    overlay.textScroll = offset
+                    overlay.setNeedsDisplay(overlay.textRect)
+                }
+                if !done { moving = true }
+            }
+            if !moving { stopLink() }
         case .closing:
             overlay.iconTime = TickerIcon.duration
             apply(progress: CGFloat(1 - t), width: 1 - Self.easeInOutCubic(CGFloat(t)))
@@ -164,13 +296,17 @@ final class StatusTicker: NSObject {
     private func opened() {
         stage = .holding
         trace?("holding")
-        // The width is settled. The link stays only while the picture is still playing, and at half the rate.
-        if animatesIcon, iconTime(CACurrentMediaTime()) < TickerIcon.duration {
+        // The width is settled. The link stays only while the picture is still playing or a long line has
+        // yet to slide past, and at half the rate.
+        holdStart = CACurrentMediaTime()
+        iconRested = !(animatesIcon && iconTime(holdStart) < TickerIcon.duration)
+        if !iconRested || scrollDistance > 0 {
             link?.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 30, preferred: 30)
         } else {
             stopLink()
         }
-        let timer = Timer(timeInterval: hold, repeats: false) { [weak self] _ in
+        guard hold.isFinite else { return }             // a question that waits for its answer
+        let timer = Timer(timeInterval: max(hold, scrollLength + (scrollDistance > 0 ? 3 : 0)), repeats: false) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, self.stage == .holding else { return }
                 self.begin(.closing, duration: self.overlay.reduceMotion ? 0.25 : 0.45)
@@ -196,7 +332,10 @@ final class StatusTicker: NSObject {
         trace?("idle")
         let done = completion
         completion = nil
+        let reply = answer
+        answer = nil
         done?()
+        reply?(outcome)
     }
 
     private func stopLink() {
@@ -256,6 +395,14 @@ final class TickerOverlayView: NSView {
     /// Room in front of the text for the picture and its gap.
     private var lead: CGFloat = 0
     private(set) var reduceMotion = false
+    /// ✓ and ✗ follow the words.
+    private var asks = false
+    /// The mark that was clicked: it fills in before the line leaves.
+    var chosen: TickerMark?
+    /// How far a line longer than its room has slid to the left.
+    var textScroll: CGFloat = 0
+    /// The words of a question, laid out once: a sliding line is drawn thirty times a second.
+    private var typeset: CTLine?
     /// Seconds into the picture's own animation.
     var iconTime: CFTimeInterval = TickerIcon.duration
     /// 0 = only the star, 1 = only the text.
@@ -264,7 +411,18 @@ final class TickerOverlayView: NSView {
     var lift: CGFloat = 0
 
     func configure(star: NSImage, line: NSAttributedString, icon: TickerIcon?, ink: NSColor, baseWidth: CGFloat, textWidth: CGFloat,
-                   inset: CGFloat, lead: CGFloat, reduceMotion: Bool) {
+                   inset: CGFloat, lead: CGFloat, reduceMotion: Bool, asks: Bool = false) {
+        self.asks = asks
+        chosen = nil
+        textScroll = 0
+        typeset = nil
+        if asks, line.length > 0 {
+            let font = line.attribute(.font, at: 0, effectiveRange: nil) as? NSFont ?? StatusTicker.font
+            let plain = NSAttributedString(string: line.string, attributes: [
+                .font: font, NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String): true,
+            ])
+            typeset = CTLineCreateWithAttributedString(plain)
+        }
         self.star = star
         self.line = line
         self.icon = icon
@@ -289,6 +447,70 @@ final class TickerOverlayView: NSView {
         NSRect(origin: iconOrigin, size: NSSize(width: TickerIcon.size, height: TickerIcon.size)).insetBy(dx: -3, dy: -2)
     }
 
+    static let markSize: CGFloat = 18
+    static let markGap: CGFloat = 7
+    /// Between the words and ✓.
+    static let markLead: CGFloat = 10
+    /// The room ✓ and ✗ take after the words.
+    static var actionsWidth: CGFloat { markLead + markSize * 2 + markGap }
+
+    /// The window the words show through.
+    var textRect: NSRect { NSRect(x: inset + lead, y: 0, width: textWidth, height: bounds.height) }
+
+    func markRect(_ mark: TickerMark) -> NSRect {
+        let x = inset + lead + textWidth + Self.markLead + (mark == .reject ? Self.markSize + Self.markGap : 0)
+        let middle = bounds.height / 2 + lift
+        return NSRect(x: x, y: ((middle - Self.markSize / 2) * pixel).rounded() / pixel, width: Self.markSize, height: Self.markSize)
+    }
+
+    /// The mark a click lands on (x in this view's coordinates; the whole height of the menu bar counts).
+    func mark(at point: NSPoint) -> TickerMark? {
+        guard asks else { return nil }
+        for mark in [TickerMark.approve, .reject] {
+            let rect = markRect(mark)
+            if point.x >= rect.minX - Self.markGap / 2, point.x <= rect.maxX + Self.markGap / 2 { return mark }
+        }
+        return nil
+    }
+
+    /// ✓ and ✗ in rings; the one that was clicked turns solid with its mark cut out of it.
+    private func drawMarks(in context: CGContext, shift: CGFloat) {
+        for mark in [TickerMark.approve, .reject] {
+            let rect = markRect(mark).offsetBy(dx: shift, dy: 0)
+            let centre = CGPoint(x: rect.midX, y: rect.midY)
+            let unit = rect.width / 18
+            func spot(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: centre.x + x * unit, y: centre.y + y * unit) }
+            context.saveGState()
+            if chosen == mark {
+                context.setFillColor(ink.cgColor)
+                context.fillEllipse(in: rect)
+                context.setBlendMode(.clear)
+            } else {
+                if chosen != nil { context.setAlpha(0.3) }
+                context.setStrokeColor(ink.withAlphaComponent(0.4).cgColor)
+                context.setLineWidth(1)
+                context.strokeEllipse(in: rect.insetBy(dx: 0.5, dy: 0.5))
+            }
+            context.setStrokeColor(ink.cgColor)
+            context.setLineWidth(1.6)
+            context.setLineCap(.round)
+            context.setLineJoin(.round)
+            switch mark {
+            case .approve:
+                context.move(to: spot(-3.9, -0.1))
+                context.addLine(to: spot(-1.3, -2.9))
+                context.addLine(to: spot(3.9, 3.1))
+            case .reject:
+                context.move(to: spot(-3, -3))
+                context.addLine(to: spot(3, 3))
+                context.move(to: spot(-3, 3))
+                context.addLine(to: spot(3, -3))
+            }
+            context.strokePath()
+            context.restoreGState()
+        }
+    }
+
     override var isOpaque: Bool { false }
     // Clicks belong to the status button underneath.
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -302,19 +524,42 @@ final class TickerOverlayView: NSView {
         return t * t * (3 - 2 * t)
     }
 
+    /// The words of a question at their slid position, through their window.
+    private func drawWords(in context: CGContext, baseline: CGFloat, shift: CGFloat) {
+        context.saveGState()
+        context.clip(to: textRect.offsetBy(dx: shift, dy: 0))
+        if let typeset {
+            context.setFillColor(ink.cgColor)
+            context.textMatrix = .identity
+            context.textPosition = CGPoint(x: inset + lead + shift - textScroll, y: baseline)
+            CTLineDraw(typeset, context)
+        } else {
+            line.draw(with: NSRect(x: inset + lead + shift - textScroll, y: baseline, width: 0, height: 0), options: [])
+        }
+        context.restoreGState()
+    }
+
+    private var baseline: CGFloat {
+        let font = (line.length > 0 ? line.attribute(.font, at: 0, effectiveRange: nil) as? NSFont : nil) ?? StatusTicker.font
+        // Without a line-fragment origin the rect's origin is the baseline itself, whatever fonts the line falls back to.
+        return ((bounds.height / 2 + lift - font.capHeight / 2 + Self.textNudge) * pixel).rounded() / pixel
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
         let p = max(0, min(1, progress))
+        if asks, p >= 1, textRect.insetBy(dx: -0.5, dy: -0.5).contains(dirtyRect) {
+            // Only the words are sliding: the picture and the marks stay as they are.
+            return drawWords(in: context, baseline: baseline, shift: 0)
+        }
 
         // Text: fades in over the second half while settling the last few points into place.
         let textAlpha = Self.smooth(0.25, 0.85, p)
         if textAlpha > 0.01 {
-            let font = (line.length > 0 ? line.attribute(.font, at: 0, effectiveRange: nil) as? NSFont : nil) ?? StatusTicker.font
             let slide = reduceMotion ? 0 : (1 - Self.smooth(0.1, 1, p)) * 12
-            // Without a line-fragment origin the rect's origin is the baseline itself, whatever fonts the line falls back to.
-            let baseline = ((bounds.height / 2 + lift - font.capHeight / 2 + Self.textNudge) * pixel).rounded() / pixel
+            let baseline = self.baseline
             context.saveGState()
-            context.clip(to: NSRect(x: 0, y: 0, width: min(bounds.width, inset + lead + textWidth + inset), height: bounds.height))
+            context.clip(to: NSRect(x: 0, y: 0, width: min(bounds.width, inset + lead + textWidth + (asks ? Self.actionsWidth : 0) + inset), height: bounds.height))
             context.setAlpha(textAlpha)
             context.beginTransparencyLayer(auxiliaryInfo: nil)
             if let icon {
@@ -328,7 +573,13 @@ final class TickerOverlayView: NSView {
                 icon.draw(in: context, origin: CGPoint(x: -half, y: -half), color: ink.cgColor, time: iconTime)
                 context.restoreGState()
             }
-            line.draw(with: NSRect(x: inset + lead + slide, y: baseline, width: 0, height: 0), options: [])
+            if asks {
+                // The words show through a window of their own, so a long line can slide along behind it.
+                drawWords(in: context, baseline: baseline, shift: slide)
+                drawMarks(in: context, shift: slide)
+            } else {
+                line.draw(with: NSRect(x: inset + lead + slide, y: baseline, width: 0, height: 0), options: [])
+            }
             context.endTransparencyLayer()
             context.restoreGState()
         }
@@ -423,6 +674,58 @@ extension StatusTicker {
                 }
             }
         }
+    }
+
+    /// Debug: a question drawn off screen at its moments — arriving, waiting, slid along (a long line), ✓ chosen, ✗ chosen.
+    static func writeAskFrames(button: NSStatusBarButton, text: String, icon: TickerIcon? = .bulb, to url: URL) {
+        let (sprite, ink) = capture(button)
+        let line = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: ink])
+        let fullWidth = ceil(line.size().width)
+        let textWidth = min(fullWidth, room(for: button, lead: lead(icon)))
+        let overflow = max(0, fullWidth - textWidth)
+        let base = button.bounds.width, height = button.bounds.height
+        let wide = max(base, lead(icon) + textWidth + TickerOverlayView.actionsWidth + inset * 2)
+        // (how far the swap is, seconds into the picture, how far the words have slid, the mark that was clicked)
+        var steps: [(CGFloat, CFTimeInterval, CGFloat, TickerMark?)] = [(0, 0, 0, nil), (0.4, 0, 0, nil), (0.7, 0.1, 0, nil), (1, 0.3, 0, nil), (1, 0.8, 0, nil), (1, TickerIcon.duration, 0, nil)]
+        if overflow > 0 { steps += [(1, TickerIcon.duration, overflow / 2, nil), (1, TickerIcon.duration, overflow, nil)] }
+        steps += [(1, TickerIcon.duration, 0, .approve), (1, TickerIcon.duration, 0, .reject), (0.5, TickerIcon.duration, 0, .approve)]
+        let scale = 2
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(wide + 16) * scale, pixelsHigh: Int(height + 6) * steps.count * scale,
+                                         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                         colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+              let context = { () -> NSGraphicsContext? in
+                  rep.size = NSSize(width: wide + 16, height: (height + 6) * CGFloat(steps.count))
+                  return NSGraphicsContext(bitmapImageRep: rep)
+              }() else { return }
+        let bright = (ink.usingColorSpace(.sRGB)?.brightnessComponent ?? 0) > 0.5
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = context
+        (bright ? NSColor(white: 0.16, alpha: 1) : NSColor(white: 0.9, alpha: 1)).setFill()
+        NSRect(origin: .zero, size: rep.size).fill()
+        let overlay = TickerOverlayView()
+        overlay.configure(star: sprite, line: line, icon: icon, ink: ink, baseWidth: base, textWidth: textWidth, inset: inset,
+                          lead: lead(icon), reduceMotion: false, asks: true)
+        for (row, (step, time, slid, chosen)) in steps.enumerated() {
+            let width = base + (wide - base) * easeOutQuart(step)
+            overlay.frame = NSRect(x: 0, y: 0, width: width, height: height)
+            overlay.progress = step
+            overlay.iconTime = time
+            overlay.textScroll = slid
+            overlay.chosen = chosen
+            let transform = NSAffineTransform()
+            transform.translateX(by: 8 + wide - width, yBy: CGFloat(steps.count - 1 - row) * (height + 6) + 3)
+            NSGraphicsContext.saveGraphicsState()
+            transform.concat()
+            overlay.draw(overlay.bounds)
+            NSGraphicsContext.restoreGraphicsState()
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        if let data = rep.representation(using: .png, properties: [:]) { try? data.write(to: url) }
+        let approve = overlay.markRect(.approve), reject = overlay.markRect(.reject)
+        NSLog("ATFM ticker: ask text %.1f of %.1f (slides %.1f) wide %.1f · ✓ x %.1f…%.1f · ✗ x %.1f…%.1f · hits: words %@ ✓ %@ gap %@ ✗ %@ → %@",
+              textWidth, fullWidth, overflow, wide, approve.minX, approve.maxX, reject.minX, reject.maxX,
+              String(describing: overlay.mark(at: NSPoint(x: inset + 20, y: 5))), String(describing: overlay.mark(at: NSPoint(x: approve.midX, y: 5))),
+              String(describing: overlay.mark(at: NSPoint(x: (approve.maxX + reject.minX) / 2 - 0.1, y: 5))), String(describing: overlay.mark(at: NSPoint(x: reject.midX, y: 5))), url.path)
     }
 
     /// Debug: where the solid pixels of the button are, top and bottom, in window points ("top 24.5 bottom 9.0 middle 16.75").

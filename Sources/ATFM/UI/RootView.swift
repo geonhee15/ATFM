@@ -23,6 +23,7 @@ enum AppTab: String, CaseIterable, Identifiable {
     case player
     case sound
     case ai
+    case ideas
     case settings
 
     var id: String { rawValue }
@@ -51,6 +52,7 @@ enum AppTab: String, CaseIterable, Identifiable {
         case .player: return "music.note"
         case .sound: return "speaker.wave.2"
         case .ai: return "bubble.left.and.text.bubble.right"
+        case .ideas: return "lightbulb"
         case .settings: return "gearshape"
         }
     }
@@ -79,6 +81,7 @@ enum AppTab: String, CaseIterable, Identifiable {
         case .player: return "미니 플레이어"
         case .sound: return "사운드"
         case .ai: return "간편 AI"
+        case .ideas: return "아이디어 공장"
         case .settings: return "설정"
         }
     }
@@ -105,6 +108,7 @@ struct RootView: View {
     var timers: TimerCenter
     var keepAwake: KeepAwake
     var gemini: GeminiChat
+    var ideas: IdeaFactoryCenter
     var converter: FileConverter
     var downloader: MediaDownloader
     var audioEditor: AudioEditor
@@ -180,6 +184,8 @@ struct RootView: View {
                     SoundView(panel: sound, master: miniPlayer.systemVolume, notch: miniPlayer.notch)
                 case .ai:
                     GeminiChatView(chat: gemini)
+                case .ideas:
+                    IdeaFactoryView(center: ideas)
                 case .settings:
                     SettingsView(vm: viewModel, appState: appState)
                 }

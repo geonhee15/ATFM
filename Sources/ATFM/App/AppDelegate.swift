@@ -25,6 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var cleaner: AppCleaner?
     private let keepAwake = KeepAwake()
     private var gemini: GeminiChat?
+    private var ideas: IdeaFactoryCenter?
     private let converter = FileConverter()
     private let downloader = MediaDownloader()
     private let audioEditor = AudioEditor()
@@ -142,6 +143,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             monitor?.markOwnChange()
         }
         self.gemini = gemini
+        // "아이디어 공장": factories that keep asking Claude for one short idea at a time.
+        let ideas = IdeaFactoryCenter(directory: store.directory)
+        ideas.copyToPasteboard = gemini.copyToPasteboard
+        self.ideas = ideas
         let miniPlayer = MiniPlayerController(monitor: nowPlaying)
         self.miniPlayer = miniPlayer
         miniPlayer.notch.start()
@@ -152,7 +157,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             networkMonitor: networkMonitor, speedTester: speedTester,
                             quickActions: quickActions, cleaner: cleaner, checklist: checklist, notes: notes, storyboards: storyboards, dates: dates, externalCalendar: externalCalendar, holidays: holidays, school: school, dictionary: dictionary,
                             calculator: calculator, translator: translator, timers: timers,
-                            keepAwake: keepAwake, gemini: gemini, converter: converter, downloader: downloader, audioEditor: audioEditor, screenTools: screenTools, autoScroller: autoScroller, autoClicker: autoClicker, chatPrivacy: chatPrivacy, cctv: cctv, bridge: bridge,
+                            keepAwake: keepAwake, gemini: gemini, ideas: ideas, converter: converter, downloader: downloader, audioEditor: audioEditor, screenTools: screenTools, autoScroller: autoScroller, autoClicker: autoClicker, chatPrivacy: chatPrivacy, cctv: cctv, bridge: bridge,
                             nowPlaying: nowPlaying, miniPlayer: miniPlayer, sound: soundPanel,
                             quit: { NSApp.terminate(nil) })
         mark("root view")
@@ -191,6 +196,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return shown
         }
         school.prepareDemo = { [weak bubble] in bubble?.hide() }
+        // An idea takes the star's place the same way, with ✓ and ✗ after it.
+        ideas.present = { [weak self, weak bubble] text, hold, answer in
+            guard let self, bubble?.isVisible != true, self.timers.menuBarText == nil else { return false }
+            return statusTicker.ask(text, icon: .bulb, hold: hold, answer: answer)
+        }
+        ideas.reveal = { [weak self] in self?.appState.select(.ideas) }
+        if env["ATFM_DEBUG_IDEAS_RUN"] == "1" {             // follow the loop in the log; ATFM_DEBUG_IDEAS_ANSWER clicks for us
+            ideas.trace = { NSLog("ATFM ideas: %@ [cpu %.2fs]", $0, Double(clock()) / Double(CLOCKS_PER_SEC)) }
+            let script = (env["ATFM_DEBUG_IDEAS_ANSWER"] ?? "").split(separator: ",").map(String.init)
+            var round = 0
+            let present = ideas.present
+            ideas.present = { text, hold, answer in
+                guard present?(text, hold, answer) == true else { return false }
+                let choice = round < script.count ? script[round] : ""
+                round += 1
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
+                    MainActor.assumeIsolated {
+                        switch choice {
+                        case "approve": NSLog("ATFM ideas: click ✓ → %d", statusTicker.debugClick(.approve) ? 1 : 0)
+                        case "reject": NSLog("ATFM ideas: click ✗ → %d", statusTicker.debugClick(.reject) ? 1 : 0)
+                        case "open": statusTicker.openedByClick(); statusTicker.cancel()
+                        default: break
+                        }
+                    }
+                }
+                return true
+            }
+        }
+        ideas.start()
+        if let text = env["ATFM_DEBUG_IDEAS_ASK"], let directory = env["ATFM_DEBUG_TICKER_DIR"] {      // pictures of a question, drawn off screen
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                MainActor.assumeIsolated {
+                    guard let button = item.button else { return }
+                    let folder = URL(fileURLWithPath: directory, isDirectory: true)
+                    try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                    for (index, line) in text.components(separatedBy: "|").enumerated() {
+                        StatusTicker.writeAskFrames(button: button, text: line, to: folder.appendingPathComponent("ask-\(index).png"))
+                    }
+                }
+            }
+        }
         // Screenshot runs on scratch data keep the menu bar still unless the ticker itself is being looked at.
         if env["ATFM_DEBUG_DATA_DIR"] == nil || env["ATFM_DEBUG_SCHOOL_RUN"] == "1" { school.start() }
         if let text = env["ATFM_DEBUG_TICKER_DEMO"] {       // run the star → text swap once; ATFM_DEBUG_TICKER_DIR keeps pictures of it
@@ -531,6 +577,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         storyboards?.flush()
         soundPanel.stopAll()
         miniPlayer?.notch.shutdown()
+        ideas?.shutdown()
         dates?.flush()
         nowPlaying.stop()
     }
@@ -560,6 +607,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func statusItemClicked(_ sender: Any?) {
         let isRightClick = NSApp.currentEvent?.type == .rightMouseUp
+        if let ticker = statusTicker, ticker.isAsking, !isRightClick {
+            // An idea is waiting for its answer: ✓ and ✗ give it; a click on the words opens the factory it came from.
+            if let button = statusItem?.button, let event = NSApp.currentEvent,
+               ticker.click(at: button.convert(event.locationInWindow, from: nil)) { return }
+            ticker.openedByClick()
+        }
         if statusTicker?.isShowing == true {
             // Put the star back first, so the bubble hangs from the icon and not from the wide text.
             statusTicker?.cancel()

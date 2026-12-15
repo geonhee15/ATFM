@@ -179,6 +179,10 @@ enum Probe {
 
     @MainActor
     static func run() {
+        if ProcessInfo.processInfo.environment["ATFM_PROBE_IDEAS"] != nil {   // the idea factory's parts on made-up input (no request, no sound)
+            MainActor.assumeIsolated { probeIdeas() }
+            return
+        }
         if let mode = ProcessInfo.processInfo.environment["ATFM_PROBE_NOTCH"] {   // "1" · <file.png> — where the notch is, and the visualizer drawn around a made-up one
             MainActor.assumeIsolated { probeNotch(mode) }
             return
