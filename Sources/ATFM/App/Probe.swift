@@ -183,6 +183,10 @@ enum Probe {
             MainActor.assumeIsolated { probeIdeas() }
             return
         }
+        if let mode = ProcessInfo.processInfo.environment["ATFM_PROBE_COVER"] {   // "1" · <file.png> — the visualizer's "적응" colour taken from made-up album covers
+            MainActor.assumeIsolated { probeCover(mode) }
+            return
+        }
         if let mode = ProcessInfo.processInfo.environment["ATFM_PROBE_NOTCH"] {   // "1" · <file.png> — where the notch is, and the visualizer drawn around a made-up one
             MainActor.assumeIsolated { probeNotch(mode) }
             return

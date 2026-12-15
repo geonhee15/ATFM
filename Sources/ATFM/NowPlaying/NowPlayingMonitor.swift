@@ -195,6 +195,18 @@ final class NowPlayingMonitor {
         }
     }
 
+    /// Debug (ATFM_DEBUG_COVER_SWAP): the made-up track gets another cover, as when the next song starts.
+    func debugSwapSampleCover() {
+        guard ProcessInfo.processInfo.environment["ATFM_DEBUG_NOWPLAYING_SAMPLE"] != nil else { return }
+        artwork = NSImage(size: NSSize(width: 300, height: 300), flipped: false) { rect in
+            NSColor(srgbRed: 0.05, green: 0.22, blue: 0.16, alpha: 1).setFill()
+            rect.fill()
+            NSColor(srgbRed: 0.20, green: 0.80, blue: 0.45, alpha: 1).setFill()
+            NSBezierPath(ovalIn: rect.insetBy(dx: 50, dy: 50)).fill()
+            return true
+        }
+    }
+
     /// Fake track + generated artwork for README screenshots (ATFM_DEBUG_NOWPLAYING_SAMPLE=1, or "paused").
     private func injectSample(playing: Bool) {
         let asBrowser = ProcessInfo.processInfo.environment["ATFM_DEBUG_PLAYLIST_SAMPLE"] == "1"

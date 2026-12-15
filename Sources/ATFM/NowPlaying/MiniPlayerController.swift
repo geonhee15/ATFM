@@ -46,7 +46,7 @@ final class MiniPlayerController {
     private(set) var isPlaylistExpanded = false
     let audio = AudioLevelMonitor()
     /// The visualizer around the notch listens through the same tap as the player's own bars.
-    @ObservationIgnored lazy var notch = NotchVisualizer(audio: audio)
+    @ObservationIgnored lazy var notch = NotchVisualizer(audio: audio, nowPlaying: monitor)
     let playlist = PlaylistAnalyzer()
     /// Core Audio HAL is only touched once the volume slider is actually shown (mini player or 사운드 tab).
     @ObservationIgnored lazy var systemVolume = SystemVolume()

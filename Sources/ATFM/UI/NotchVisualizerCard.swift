@@ -72,7 +72,7 @@ struct NotchVisualizerCard: View {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {
                         ForEach(Array(NotchVisualizer.swatches.enumerated()), id: \.offset) { _, entry in
-                            swatch(selected: !notch.rainbow && entry.color == notch.color, help: entry.name) {
+                            swatch(selected: !notch.rainbow && !notch.adaptive && entry.color == notch.color, help: entry.name) {
                                 Circle().fill(entry.color.color)
                             } action: {
                                 notch.setColor(entry.color)
@@ -83,6 +83,26 @@ struct NotchVisualizerCard: View {
                         } action: {
                             notch.setRainbow()
                         }
+                        swatch(selected: notch.adaptive, help: "적응 — 재생 중인 곡의 앨범 커버 색") {
+                            // The cover's colour while it is followed; otherwise just "music".
+                            let cover = notch.adaptive ? notch.coverColor : nil
+                            ZStack {
+                                Circle().fill(cover?.color ?? Color(white: 0.34))
+                                Image(systemName: "music.note")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundStyle(cover == nil ? Color.white : Color.black.opacity(0.7))
+                            }
+                        } action: {
+                            notch.setAdaptive()
+                        }
+                    }
+                    if notch.adaptive {
+                        Text(notch.coverColor == nil
+                             ? "적응 · 앨범 커버가 있는 곡이 나오면 그 커버의 색으로 바뀌어요. 그 전에는 아래에서 고른 색이에요."
+                             : "적응 · 재생 중인 곡의 앨범 커버에서 가장 많이 쓰인 색을 따라가요.")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     ColorPicker("직접 고르기", selection: Binding(get: { notch.color.color }, set: { notch.setColor(RGBA($0)) }), supportsOpacity: false)
                         .controlSize(.small)

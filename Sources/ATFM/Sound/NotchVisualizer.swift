@@ -23,6 +23,10 @@ final class NotchVisualizer {
     private(set) var style: Style
     private(set) var color: RGBA
     private(set) var rainbow: Bool
+    /// "적응": the colour follows the album cover of what is playing.
+    private(set) var adaptive: Bool
+    /// The colour taken from the last cover that was seen — nil until there has been one.
+    private(set) var coverColor: RGBA?
     private(set) var size: Double                    // 0.6 … 1.6
     private(set) var showsInFullScreen: Bool
     /// A display with a notch is connected.
@@ -35,7 +39,13 @@ final class NotchVisualizer {
     private(set) var starved = false
     private(set) var isPreviewing = false
 
+    /// What the overlay is painted with (unless it is the rainbow). Without a cover yet, "적응" uses the picked colour.
+    var paint: RGBA { adaptive ? coverColor ?? color : color }
+
     @ObservationIgnored let audio: AudioLevelMonitor
+    @ObservationIgnored private weak var nowPlaying: NowPlayingMonitor?
+    @ObservationIgnored private weak var coverSeen: NSImage?
+    @ObservationIgnored private var watchingCover = false
     @ObservationIgnored private var window: NotchOverlayWindow?
     @ObservationIgnored private var overlay: NotchOverlayView?
     @ObservationIgnored private var geometry: NotchGeometry?
@@ -81,12 +91,14 @@ final class NotchVisualizer {
         static let style = "notchVisualizerStyle"
         static let color = "notchVisualizerColor"
         static let rainbow = "notchVisualizerRainbow"
+        static let adaptive = "notchVisualizerAdaptive"
         static let size = "notchVisualizerSize"
         static let fullScreen = "notchVisualizerFullScreen"
     }
 
-    init(audio: AudioLevelMonitor) {
+    init(audio: AudioLevelMonitor, nowPlaying: NowPlayingMonitor? = nil) {
         self.audio = audio
+        self.nowPlaying = nowPlaying
         let defaults = UserDefaults.standard
         isEnabled = defaults.bool(forKey: Key.enabled)
         style = Style(rawValue: defaults.string(forKey: Key.style) ?? "") ?? .bars
@@ -95,19 +107,22 @@ final class NotchVisualizer {
         } else {
             color = Self.swatches[0].color
         }
-        rainbow = defaults.bool(forKey: Key.rainbow)
+        let follows = defaults.bool(forKey: Key.adaptive)
+        adaptive = follows
+        rainbow = defaults.bool(forKey: Key.rainbow) && !follows
         let storedSize = defaults.object(forKey: Key.size) as? Double ?? 1
         size = min(Self.sizeRange.upperBound, max(Self.sizeRange.lowerBound, storedSize))
         showsInFullScreen = defaults.bool(forKey: Key.fullScreen)
         hasNotch = NotchGeometry.current() != nil
         // ATFM_DEBUG_NOTCH=on|off: the card as it looks switched on (debug runs never start the tap). More words,
-        // separated by commas, pick the look whatever is stored: bars · wave · rainbow · a swatch's name · a size in percent.
+        // separated by commas, pick the look whatever is stored: bars · wave · rainbow · adaptive · a swatch's name · a size in percent.
         if let debug = ProcessInfo.processInfo.environment["ATFM_DEBUG_NOTCH"] {
             isEnabled = debug != "off"
             for word in debug.split(separator: ",").map(String.init) {
-                if word == "rainbow" { rainbow = true }
+                if word == "rainbow" { rainbow = true; adaptive = false }
+                if word == "adaptive" { adaptive = true; rainbow = false }
                 if let named = Style(rawValue: word) { style = named }
-                if let swatch = Self.swatches.first(where: { $0.name == word }) { color = swatch.color; rainbow = false }
+                if let swatch = Self.swatches.first(where: { $0.name == word }) { color = swatch.color; rainbow = false; adaptive = false }
                 if let percent = Double(word) { size = min(Self.sizeRange.upperBound, max(Self.sizeRange.lowerBound, percent / 100)) }
             }
         }
@@ -131,15 +146,64 @@ final class NotchVisualizer {
     func setColor(_ value: RGBA) {
         color = RGBA(r: value.r, g: value.g, b: value.b)
         rainbow = false
+        adaptive = false
         store([color.r, color.g, color.b], Key.color)
         store(false, Key.rainbow)
+        store(false, Key.adaptive)
         applyLook()
     }
 
     func setRainbow() {
         rainbow = true
+        adaptive = false
         store(true, Key.rainbow)
+        store(false, Key.adaptive)
         applyLook()
+    }
+
+    /// "적응": from now on the colour is the one there is most of on the cover of what is playing.
+    func setAdaptive() {
+        adaptive = true
+        rainbow = false
+        store(true, Key.adaptive)
+        store(false, Key.rainbow)
+        followCover()
+        applyLook()
+    }
+
+    /// While "적응" is chosen and the visualizer is on, the colour follows the cover. One observation at a
+    /// time is kept on the monitor's artwork, and a cover is only looked at when it is another picture —
+    /// once a song. A song without a cover keeps the colour of the last one.
+    private func followCover() {
+        guard isEnabled, adaptive, let nowPlaying else { return }
+        if let artwork = nowPlaying.artwork, artwork !== coverSeen {
+            coverSeen = artwork
+            if let found = ArtworkColor.dominant(of: artwork), found != coverColor {
+                coverColor = found
+                if debugLog {
+                    NSLog("ATFM notch: cover colour #%02X%02X%02X", Int((found.r * 255).rounded()), Int((found.g * 255).rounded()), Int((found.b * 255).rounded()))
+                }
+                // Only the colour changes: the layers that are there fade over to it.
+                overlay?.recolor(CGColor(srgbRed: found.r, green: found.g, blue: found.b, alpha: 1))
+                if debugLog, let overlay {
+                    for delay in [0.3, 0.9] {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                            NSLog("ATFM notch: %.1f s after the cover changed the overlay shows %@", delay, overlay.debugShownColor())
+                        }
+                    }
+                }
+            }
+        }
+        guard !watchingCover else { return }
+        watchingCover = true
+        withObservationTracking {
+            _ = nowPlaying.artwork
+        } onChange: { [weak self] in
+            Task { @MainActor in
+                self?.watchingCover = false
+                self?.followCover()
+            }
+        }
     }
 
     func setSize(_ value: Double) {
@@ -190,6 +254,7 @@ final class NotchVisualizer {
 
     /// Brings everything in line with the switch, the displays and whether the screen is on.
     private func sync() {
+        followCover()
         let found = NotchGeometry.current()
         if hasNotch != (found != nil) { hasNotch = found != nil }
         geometry = found?.geometry
@@ -381,7 +446,7 @@ final class NotchVisualizer {
         guard let geometry, let overlay else { return }
         overlay.configure(geometry: geometry, origin: CGPoint(x: NotchOverlayView.margin, y: NotchOverlayView.margin),
                           look: style == .bars ? .bars : .wave,
-                          color: CGColor(srgbRed: color.r, green: color.g, blue: color.b, alpha: 1),
+                          color: CGColor(srgbRed: paint.r, green: paint.g, blue: paint.b, alpha: 1),
                           rainbow: rainbow, scale: size)
     }
 

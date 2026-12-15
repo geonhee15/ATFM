@@ -122,6 +122,54 @@ final class NotchOverlayView: NSView {
         show()
     }
 
+    /// Another colour and nothing else (the cover of the next song): the layers that are there fade over to
+    /// it, while `show()` goes on moving them. The render server does the fading; nothing is rebuilt.
+    func recolor(_ color: CGColor, over duration: CFTimeInterval = 0.7) {
+        self.color = color
+        guard !rainbow, !samples.isEmpty else { return }
+        let fades = duration > 0 && !stage.isHidden
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        func fade<Layer: CALayer>(_ layer: Layer, _ path: ReferenceWritableKeyPath<Layer, CGColor?>, _ key: String, to paint: CGColor?) {
+            if fades {
+                let animation = CABasicAnimation(keyPath: key)
+                animation.fromValue = (layer.presentation() ?? layer)[keyPath: path]
+                animation.toValue = paint
+                animation.duration = duration
+                animation.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                layer.add(animation, forKey: key)
+            }
+            layer[keyPath: path] = paint
+        }
+        switch look {
+        case .bars:
+            for (coat, layers) in zip(Self.barCoats, bars) {
+                let paint = color.copy(alpha: coat.alpha)
+                for bar in layers { fade(bar, \.backgroundColor, "backgroundColor", to: paint) }
+            }
+        case .wave:
+            for (index, shape) in shapes.enumerated() {
+                if index < Self.waveCoats.count {
+                    fade(shape, \.fillColor, "fillColor", to: color.copy(alpha: Self.waveCoats[index].alpha))
+                } else {
+                    fade(shape, \.strokeColor, "strokeColor", to: color)
+                }
+            }
+        }
+    }
+
+    /// Debug: the colour on screen right now (half-way through a fade it lies between the two), as #RRGGBB.
+    func debugShownColor() -> String {
+        let shown: CGColor?
+        switch look {
+        case .bars: shown = bars.last?.first.flatMap { ($0.presentation() ?? $0).backgroundColor }
+        case .wave: shown = (shapes[1].presentation() ?? shapes[1]).fillColor
+        }
+        guard let parts = shown?.converted(to: CGColorSpace(name: CGColorSpace.sRGB)!, intent: .defaultIntent, options: nil)?.components, parts.count >= 3 else { return "nothing" }
+        return String(format: "#%02X%02X%02X", Int((parts[0] * 255).rounded()), Int((parts[1] * 255).rounded()), Int((parts[2] * 255).rounded()))
+    }
+
     // MARK: Animation
 
     var isAnimating: Bool { link != nil }

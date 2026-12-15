@@ -355,6 +355,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+        if let after = env["ATFM_DEBUG_COVER_SWAP"].flatMap(Double.init) {   // the made-up track gets another cover after this many seconds: "적응" follows it (a second capture one second later)
+            DispatchQueue.main.asyncAfter(deadline: .now() + after) {
+                MainActor.assumeIsolated {
+                    self.nowPlaying.debugSwapSampleCover()
+                    guard let path = env["ATFM_DEBUG_NOTCH_PREVIEW"] else { return }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                        MainActor.assumeIsolated { self.miniPlayer?.notch.debugCapture(to: path.replacingOccurrences(of: ".png", with: "-swap.png")) }
+                    }
+                }
+            }
+        }
         if let path = env["ATFM_DEBUG_NOTCH_STILL"] {   // the overlay standing still at one moment of the silent demo, as the window server shows it
             let moment = Double(env["ATFM_DEBUG_NOTCH_STILL_AT"] ?? "") ?? 1.6
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
