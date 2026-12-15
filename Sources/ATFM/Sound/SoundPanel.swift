@@ -55,7 +55,7 @@ final class SoundPanel {
     static let simulated: Bool = {
         let env = ProcessInfo.processInfo.environment
         return env["ATFM_SNAPSHOT"] != nil || env["ATFM_DEBUG_DATA_DIR"] != nil || env["ATFM_DEBUG_FILTER"] != nil
-            || env["ATFM_DEBUG_NOTCH"] != nil || env["ATFM_DEBUG_NOTCH_PREVIEW"] != nil
+            || env["ATFM_DEBUG_NOTCH"] != nil || env["ATFM_DEBUG_NOTCH_PREVIEW"] != nil || env["ATFM_DEBUG_NOTCH_STILL"] != nil
     }()
 
     init() {

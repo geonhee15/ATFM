@@ -57,7 +57,10 @@ final class NowPlayingMonitor {
     func start() {
         guard process == nil else { return }
         stopping = false
-        if let sample = ProcessInfo.processInfo.environment["ATFM_DEBUG_NOWPLAYING_SAMPLE"], sample == "1" || sample == "paused" {
+        let sample = ProcessInfo.processInfo.environment["ATFM_DEBUG_NOWPLAYING_SAMPLE"]
+        if sample == "none" {
+            // measurements of something else: no track at all, whatever is really playing (and no bridge process)
+        } else if let sample, sample == "1" || sample == "paused" {
             injectSample(playing: sample == "1")      // screenshots: a made-up track instead of whatever is really playing
         } else {
             launchBridge()

@@ -355,6 +355,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+        if let path = env["ATFM_DEBUG_NOTCH_STILL"] {   // the overlay standing still at one moment of the silent demo, as the window server shows it
+            let moment = Double(env["ATFM_DEBUG_NOTCH_STILL_AT"] ?? "") ?? 1.6
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                MainActor.assumeIsolated {
+                    self.miniPlayer?.notch.debugStill(at: moment)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                        MainActor.assumeIsolated { self.miniPlayer?.notch.debugCapture(to: path) }
+                    }
+                }
+            }
+        }
         if env["ATFM_DEBUG_AUDIO_TAP"] == "1" {   // start the visualizer tap right away and log levels for a few seconds
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
                 MainActor.assumeIsolated {

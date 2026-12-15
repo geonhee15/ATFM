@@ -162,12 +162,8 @@ extension Probe {
                         time += 1.0 / 60
                     }
                 }
-                if let cellRep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(cell.width * factor), pixelsHigh: Int(cell.height * factor), bitsPerSample: 8,
-                                                  samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) {
-                    cellRep.size = cell
-                    view.cacheDisplay(in: view.bounds, to: cellRep)
-                    cellRep.draw(in: frame, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: false, hints: nil)
-                }
+                // Painted without a window (`picture`); what a window shows is the view's layers, made from the same shapes.
+                view.picture(pixels: factor)?.draw(in: frame, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: false, hints: nil)
                 // The housing itself hides whatever lies under it.
                 let notch = NSRect(x: frame.minX + margin, y: frame.minY + margin, width: geometry.rect.width, height: geometry.rect.height)
                 let r = geometry.cornerRadius

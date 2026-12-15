@@ -9,7 +9,7 @@ import Observation
 /// - switched off, no notch, or the display asleep → nothing at all (no timer, no listener, no window);
 /// - on, nothing playing → one slow timer and one listener that notice when an app starts playing;
 /// - on, an app is playing but silent → the tap, and five looks a second at the spectrum;
-/// - on, sound → the tap and one redraw of a 270 × 75 pt view per frame.
+/// - on, sound → the tap, and once a frame the overlay's layers are moved (no drawing in this process).
 @MainActor
 @Observable
 final class NotchVisualizer {
@@ -50,7 +50,13 @@ final class NotchVisualizer {
     @ObservationIgnored private var defaultListener: AudioObjectPropertyListenerBlock?
     @ObservationIgnored private var runningListener: AudioObjectPropertyListenerBlock?
     @ObservationIgnored private var watchedDevice = AudioObjectID(kAudioObjectUnknown)
-    @ObservationIgnored private let debugLog = ProcessInfo.processInfo.environment["ATFM_DEBUG_NOTCH_PREVIEW"] != nil
+    /// ATFM_DEBUG_VISUALIZER_SAMPLE=1 together with ATFM_DEBUG_NOTCH: the visualizer runs as it does while music
+    /// plays, on the made-up music that stands in for the tap (`AudioLevelMonitor.sampleSignal`) — for as long
+    /// as the app runs, with no tap and no Core Audio listener, so that the drawing can be measured in silence.
+    private static let sampleRun = AudioLevelMonitor.sampleSignal && ProcessInfo.processInfo.environment["ATFM_DEBUG_NOTCH"] != nil
+    @ObservationIgnored private let sampleRun = NotchVisualizer.sampleRun
+    @ObservationIgnored private let debugLog = ProcessInfo.processInfo.environment["ATFM_DEBUG_NOTCH_PREVIEW"] != nil || NotchVisualizer.sampleRun
+    @ObservationIgnored private var sampleLog: Timer?
     @ObservationIgnored private var debugFrames = 0
     @ObservationIgnored private var debugStart: TimeInterval = 0
     @ObservationIgnored private var debugCPU: Double = 0
@@ -94,11 +100,16 @@ final class NotchVisualizer {
         size = min(Self.sizeRange.upperBound, max(Self.sizeRange.lowerBound, storedSize))
         showsInFullScreen = defaults.bool(forKey: Key.fullScreen)
         hasNotch = NotchGeometry.current() != nil
-        // ATFM_DEBUG_NOTCH=on|off: the card as it looks switched on (debug runs never start the tap).
+        // ATFM_DEBUG_NOTCH=on|off: the card as it looks switched on (debug runs never start the tap). More words,
+        // separated by commas, pick the look whatever is stored: bars · wave · rainbow · a swatch's name · a size in percent.
         if let debug = ProcessInfo.processInfo.environment["ATFM_DEBUG_NOTCH"] {
             isEnabled = debug != "off"
-            if debug == "rainbow" { rainbow = true }
-            if debug == "wave" { style = .wave }
+            for word in debug.split(separator: ",").map(String.init) {
+                if word == "rainbow" { rainbow = true }
+                if let named = Style(rawValue: word) { style = named }
+                if let swatch = Self.swatches.first(where: { $0.name == word }) { color = swatch.color; rainbow = false }
+                if let percent = Double(word) { size = min(Self.sizeRange.upperBound, max(Self.sizeRange.lowerBound, percent / 100)) }
+            }
         }
     }
 
@@ -182,8 +193,11 @@ final class NotchVisualizer {
         let found = NotchGeometry.current()
         if hasNotch != (found != nil) { hasNotch = found != nil }
         geometry = found?.geometry
-        let active = started && isEnabled && found != nil && !displayAsleep && !SoundPanel.simulated
-        if active {
+        let active = started && isEnabled && found != nil && !displayAsleep && (!SoundPanel.simulated || sampleRun)
+        if active, sampleRun {
+            setListening(true)          // the made-up music never stops: nothing to watch for
+            startSampleLog()
+        } else if active {
             startWatching()
             evaluate()
         } else {
@@ -425,14 +439,60 @@ final class NotchVisualizer {
         isPreviewing = false          // the view keeps running until the bars have sunk back (`rested`)
     }
 
-    /// Debug (ATFM_DEBUG_NOTCH_PREVIEW=<file.png>): the live overlay view as it is drawn right now, and where its window is.
+    /// Debug (a sample run): every five seconds, how many frames were shown and what the whole process cost.
+    private func startSampleLog() {
+        guard sampleLog == nil else { return }
+        debugStart = ProcessInfo.processInfo.systemUptime
+        debugCPU = Self.cpuSeconds()
+        debugFrames = 0
+        let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let now = ProcessInfo.processInfo.systemUptime, cpu = Self.cpuSeconds()
+                NSLog("ATFM notch: %@ · %d frames in %.2f s · process CPU %.0f ms = %.1f%% of a core", self.style.rawValue, self.debugFrames,
+                      now - self.debugStart, (cpu - self.debugCPU) * 1000, (cpu - self.debugCPU) / max(0.001, now - self.debugStart) * 100)
+                self.debugFrames = 0
+                self.debugStart = now
+                self.debugCPU = cpu
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        sampleLog = timer
+    }
+
+    /// Debug (ATFM_DEBUG_NOTCH_STILL=<file.png>): the overlay around the real notch, standing still at one
+    /// moment of the silent demo (ATFM_DEBUG_NOTCH_STILL_AT seconds in, 1.6 unless given).
+    func debugStill(at moment: CFTimeInterval) {
+        guard geometry != nil || NotchGeometry.current() != nil else { NSLog("ATFM notch: no notch for a still"); return }
+        if geometry == nil { geometry = NotchGeometry.current()?.geometry }
+        showOverlay()
+        guard let overlay else { return }
+        overlay.stop()
+        overlay.clear()
+        var time = max(0, moment - 1)
+        while time <= moment {
+            overlay.advance(spectrum: Self.demoSpectrum(at: time), dt: 1.0 / 60)
+            time += 1.0 / 60
+        }
+    }
+
+    /// Debug: the overlay as the window server shows it (own-window capture, no screen recording permission;
+    /// blank while the screen is locked) — or, with ATFM_SNAPSHOT_OFFSCREEN=1, the same shapes painted without
+    /// the window server.
     func debugCapture(to path: String) {
         guard let overlay, let window else { NSLog("ATFM notch: no overlay to capture"); return }
         NSLog("ATFM notch: window %@ level %d visible %d · animating %d · frames so far %d", NSStringFromRect(window.frame), window.level.rawValue,
               window.isVisible ? 1 : 0, overlay.isAnimating ? 1 : 0, debugFrames)
-        guard let rep = overlay.bitmapImageRepForCachingDisplay(in: overlay.bounds) else { return }
-        overlay.cacheDisplay(in: overlay.bounds, to: rep)
-        if let data = rep.representation(using: .png, properties: [:]) { try? data.write(to: URL(fileURLWithPath: path)) }
+        let rep: NSBitmapImageRep?
+        if ProcessInfo.processInfo.environment["ATFM_SNAPSHOT_OFFSCREEN"] == "1" {
+            rep = overlay.picture()
+        } else {
+            rep = CGWindowListCreateImage(.null, .optionIncludingWindow, CGWindowID(window.windowNumber), [.boundsIgnoreFraming, .bestResolution])
+                .map { NSBitmapImageRep(cgImage: $0) }
+        }
+        guard let rep, let data = rep.representation(using: .png, properties: [:]) else { NSLog("ATFM notch: capture failed"); return }
+        try? data.write(to: URL(fileURLWithPath: path))
+        NSLog("ATFM notch: still %d × %d px written", rep.pixelsWide, rep.pixelsHigh)
     }
 
     /// A beat in the bass, a slower swell in the middle and a shimmer on top; fades out at the end.
