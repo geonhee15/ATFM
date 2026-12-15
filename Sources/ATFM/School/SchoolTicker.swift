@@ -232,6 +232,14 @@ final class SchoolTicker {
         return (timeline, sources)
     }
 
+    /// The ticker's clock and today's timeline, for what else follows the school day ("수업 중 자동 음소거").
+    /// Reading `revision` on the way makes an observer hear about every rebuild (a new day, a wake-up, a calendar change).
+    func schoolDay() -> (now: Date, timeline: SchoolTimeline) {
+        _ = revision
+        let moment = now
+        return (moment, today(moment).timeline)
+    }
+
     /// The name a lesson goes by in the menu bar: the user's own short name, else the automatic one.
     func displayName(for title: String) -> String {
         let custom = aliases[SchoolNames.key(title)]?.trimmingCharacters(in: .whitespaces) ?? ""
@@ -279,7 +287,7 @@ final class SchoolTicker {
                    let finish = calendar.date(bySettingHour: endHour, minute: endMinute, second: 0, of: day) {
                     end = finish > start ? finish : calendar.date(byAdding: .day, value: 1, to: finish)
                 }
-                blocks.append(SchoolBlock(title: entry.title, start: start, end: end))
+                blocks.append(SchoolBlock(title: entry.title, start: start, end: end, fromSchoolCalendar: false))
                 sources.entries += 1
             }
         }

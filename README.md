@@ -220,6 +220,17 @@
 - **사운드** 탭
   - **전체 볼륨**과 **좌우 출력**: 출력 장치가 채널별 볼륨을 지원하면 채널 1·2를 직접, 아니면(맥북 스피커 등) 스테레오 팬 + 메인 볼륨으로
     환산해 왼쪽/오른쪽을 각각 0~100%로 조절. "가운데로"로 복귀
+  - **수업 중 자동 음소거**: 스위치를 켜면 학교 캘린더의 수업이 시작될 때 맥을 음소거하고, 쉬는시간 · 점심 · 하교 때 되돌림.
+    "학교 시간 알림"과 같은 그날의 시간표를 쓰고(점심 · 쉬는시간 블록, 직접 넣은 ATFM 일정, 쉬는 날은 건너뜀), 볼륨 크기는 건드리지
+    않고 음소거 스위치만 켜고 끔
+    - 사용자가 한 일이 먼저: 수업 전부터 음소거였으면 수업이 끝나도 켜지 않고, 수업 중에 직접 소리를 켜면 그 수업이 끝날 때까지 다시
+      끄지 않음(다음 수업에서는 다시 끔)
+    - 헤드폰 · 이어폰은 그대로 둠(옵션). 수업 중에 이어폰이 끊겨 스피커로 넘어가면 그 자리에서 스피커를 끄고, 스피커를 꺼 둔 채
+      이어폰을 꽂았다면 스피커로 돌아오는 때(수업 밖이면) 되돌림. 블루투스 기기는 이름에 스피커가 없으면 이어폰으로 봄
+    - 되돌릴 때 다른 앱이 소리를 재생 중이면 켜지 않고(갑자기 소리가 터지지 않게) HUD로 한 번 알린 뒤 1분마다 다시 확인해, 재생이
+      멈추면 그때 되돌림
+    - ATFM이 끈 출력은 기억해 두어(`classMuteHolds`) 수업 중에 ATFM을 다시 켜도 이어서 관리. 타이머는 다음 수업의 시작이나 끝을
+      기다리는 것 하나뿐이고(가짜 하루 기준 10번), 나머지는 Core Audio가 출력 · 음소거 변화를 알려 줄 때만 움직임
   - **앱별 볼륨**(macOS 14.2+): 지금 소리를 내는 앱마다 0~100% 슬라이더. 낮추면 그 앱의 프로세스들을 Core Audio 프로세스 탭으로
     가로채(원래 출력은 음소거) 원하는 크기로 다시 내보냄. 100%로 돌리면 탭을 없애 원래 경로로 복귀. Chrome처럼 헬퍼 프로세스가 소리를 내는
     앱도 하나로 묶고, 앱을 다시 켜도 기억(`appVolumes`). 시스템 오디오 녹음 권한 사용
@@ -436,6 +447,8 @@ Xcode가 있다면 `Package.swift` 를 열어서 빌드해도 됩니다.
 | `ATFM_DEBUG_IDEAS_SAMPLE=1` (+`ATFM_DEBUG_IDEAS_OPEN=1`, `ATFM_DEBUG_IDEAS_DRAFT="키워드"`) | 아이디어 공장 탭을 가짜 공장 둘로 채웁니다(스냅샷용). OPEN은 첫 공장의 보관함을 펼치고, DRAFT는 그 키워드로 "공장을 만들까요?" 카드를 띄웁니다 |
 | `ATFM_DEBUG_IDEAS_ASK="아이디어\|또 하나"` (+`ATFM_DEBUG_TICKER_DIR`) | 메뉴 막대의 질문(전구 + 글자 + ✓ ✗)을 화면 밖에서 단계별로 그려 `ask-N.png`로 저장하고, ✓ ✗의 위치와 클릭 판정을 로그로 남깁니다 |
 | `ATFM_DEBUG_SCHOOL_SAMPLE=1` | "학교 시간 알림"을 캘린더 대신 가짜 블록 스케줄 하루로 돌립니다 (캘린더 권한 없이, 스냅샷용). `ATFM_DEBUG_SCHOOL_NOW="09:56"`(또는 `"2026-12-03 09:56"`)로 시계를 그 시각에 맞추고, `ATFM_DEBUG_SCHOOL_OPEN=today,names,settings`로 카드의 접힌 부분을 펼치고, `ATFM_DEBUG_SCHOOL_RUN=1`로 `ATFM_DEBUG_DATA_DIR` 실행에서도 실제 알림을 돌리며 차례마다 로그를 남깁니다. `ATFM_PROBE_SCHOOL=1\|en\|trace ATFM --probe`는 이름 줄이기 · 하루 구간 · 시각별 문구 · 하루 알림 횟수를 출력 |
+| `ATFM_PROBE_CLASSMUTE=1\|device ATFM --probe` | "수업 중 자동 음소거"의 규칙을 **메모리 안의 가짜 출력**으로 검사합니다 — 가짜 학교 하루를 통째로, 수업 중에 직접 소리를 켠 경우, 원래 음소거였던 경우, 헤드폰, 수업 중 장치 전환, 재생 중이라 되돌리지 못하는 경우, 재시작, 쉬는 날 · 직접 넣은 일정, 붙어 있는 수업, 잠들었다 깸, 헤드폰 구별표. `device`는 이 Mac의 출력이 알려 주는 값(전송 방식 · 음소거 가능 여부, 이름은 빼고)을 찍고 음소거 스위치에 **지금 값 그대로**를 다시 써 봅니다(소리는 바뀌지 않음) |
+| `ATFM_DEBUG_CLASSMUTE=on\|off\|headphones\|nospare\|muted\|nomute\|held\|playing` | 자동 음소거 카드를 그 상태로 띄웁니다(쉼표로 여럿). 설치본이 아닌 실행(빌드 폴더의 사본, 스냅샷 · 샘플 실행)은 언제나 메모리 안의 가짜 출력만 끄고 켜며, 이 값이 없으면 스위치도 꺼진 채로 시작합니다. `ATFM_DEBUG_SCHOOL_SAMPLE=1` · `ATFM_DEBUG_SCHOOL_NOW`와 함께 쓰면 결정마다 로그를 남깁니다(수업 이름 없이) |
 | `ATFM_DEBUG_TICKER_DEMO="12분 후 수학"` | 메뉴 막대의 ✦ → 글자 애니메이션을 한 번 돌리고 단계별 시간 · 프레임 수 · 글자 위치를 로그로 남깁니다. `ATFM_DEBUG_TICKER_ICON=clock\|book\|bell\|cup\|meal\|school`로 앞에 붙을 아이콘을 고르고, `ATFM_DEBUG_TICKER_DIR=<폴더>`를 주면 단계별 그림(`frames.png`, 다른 아이콘은 `frames-<이름>.png`)과 실제 버튼 그림(`live-*.png`)도 저장 (화면 캡처 없이 뷰를 직접 그림). `ATFM_PROBE_ICONS=<파일.png> ATFM --probe`는 아이콘 여섯 개를 애니메이션 아홉 순간으로 크게 그려 저장 |
 | `ATFM_SNAPSHOT_OFFSCREEN=1` (+`ATFM_SNAPSHOT=<경로>` · `ATFM_SNAPSHOT_MINI=<경로>`) | 창 캡처 대신 뷰를 직접 그려 저장합니다 — 화면이 잠겨 있어도 찍힘 (배경 재질은 평평하게 나오고 배치·글자는 그대로) |
 | `ATFM_DEBUG_MIRROR_SAMPLE=1` | "구글 캘린더에도 추가"를 가짜 계정 캘린더와 메모리 백엔드로 돌립니다 — EventKit·캘린더 권한·설정 저장 없이 (스냅샷용); `ATFM_PROBE_MIRROR=1 ATFM --probe`는 추가·수정·복제·캘린더 이동·끄기·실패 후 재시도·삭제 · 모두 올리기/되돌리기 시나리오와 일정 → 이벤트 변환 결과(시간 범위 포함)를 출력 |
@@ -476,7 +489,7 @@ Sources/ATFM
 ├── Awake/       절전 방지 (IOPMAssertion, pmset disablesleep)
 ├── AI/          Gemini REST 클라이언트(SSE 스트리밍) + 대화 저장
 ├── Ideas/       아이디어 공장 (ClaudeAPI: Messages API 스트리밍 · IdeaPrompt: 프롬프트/중복 판별 · IdeaFactoryCenter: 공장 · 보관함 · 가동 루프 · IdeaChime: 합성한 알림음 · KeyVault: 키체인)
-├── Sound/       사운드 (프로세스 오디오 탭 앱별 볼륨, 좌우 채널/팬, 사운드 필터 효과 체인, 노치 비주얼라이저 오버레이)
+├── Sound/       사운드 (프로세스 오디오 탭 앱별 볼륨, 좌우 채널/팬, 사운드 필터 효과 체인, 노치 비주얼라이저 오버레이, SystemMuteOutput: 기본 출력의 음소거 스위치와 헤드폰 구별)
 ├── Convert/     파일 변환 (ImageIO · ffmpeg · AVFoundation 엔진, 변환 큐) + yt-dlp 다운로더
 ├── NowPlaying/  Now Playing 브리지 클라이언트, 미니 플레이어 패널, LRCLIB 가사
 ├── System/      CPU·메모리·GPU·배터리·온도 프로브, 프로세스별 샘플러, 시스템 모니터
@@ -491,7 +504,7 @@ Sources/ATFM
 ├── Translate/   번역 (Apple Translation 세션 호스트, Gemini 단발 호출)
 ├── Timers/      타이머 (스탑워치·카운트다운, 메뉴 막대 표시, 알림)
 ├── Dates/       날짜 (DateStore: 일정·D-day 모델, 반복 계산, dates.json · ExternalCalendar: EventKit 읽기 + 계정 캘린더에 사본 쓰기 · CalendarMirror: 사본 링크/변환 규칙 · HolidayStore: 공휴일 피드)
-├── School/      학교 시간 알림 (SchoolDay: 하루를 수업·쉬는시간·점심으로 나누고 시각별 문구와 다음 차례를 정하는 순수 엔진 + 이름 줄이기 · SchoolTicker: 캘린더에서 그날 일정 읽기, 타이머 하나로 차례 예약)
+├── School/      학교 시간 알림 (SchoolDay: 하루를 수업·쉬는시간·점심으로 나누고 시각별 문구와 다음 차례를 정하는 순수 엔진 + 이름 줄이기 · SchoolTicker: 캘린더에서 그날 일정 읽기, 타이머 하나로 차례 예약 · ClassMute: 수업 중 자동 음소거의 규칙)
 ├── Dictionary/  사전 (DictionaryServices 래퍼, 온라인 영영, 주기율표 데이터 Resources/elements.json)
 ├── Tools/       빠른 툴 (영역 선택 오버레이 → Vision OCR, 스포이드 HEX, 상단 HUD, 전역 단축키)
 ├── AutoClick/   오토클릭 (AutoClicker: 전용 큐 클릭 루프 + ClickRun 공유 상태, CGEvent 마우스 이벤트, Esc 모니터, 고정 위치 캡처)

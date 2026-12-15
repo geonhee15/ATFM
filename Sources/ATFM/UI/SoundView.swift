@@ -4,6 +4,8 @@ struct SoundView: View {
     @Bindable var panel: SoundPanel
     var master: SystemVolume
     var notch: NotchVisualizer
+    var classMute: ClassMute
+    var school: SchoolTicker
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
@@ -11,6 +13,7 @@ struct SoundView: View {
             VStack(alignment: .leading, spacing: 8) {
                 header
                 masterCard
+                ClassMuteCard(mute: classMute, school: school)
                 channelsCard
                 NotchVisualizerCard(notch: notch)
                 SoundFilterCard(panel: panel)

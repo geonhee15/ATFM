@@ -183,6 +183,10 @@ enum Probe {
             MainActor.assumeIsolated { probeIdeas() }
             return
         }
+        if let mode = ProcessInfo.processInfo.environment["ATFM_PROBE_CLASSMUTE"] {   // "1" — the rules walked through made-up school days on an output in memory · "device" — what this Mac's output reports (nothing audible changes)
+            MainActor.assumeIsolated { probeClassMute(mode) }
+            return
+        }
         if let mode = ProcessInfo.processInfo.environment["ATFM_PROBE_COVER"] {   // "1" · <file.png> — the visualizer's "적응" colour taken from made-up album covers
             MainActor.assumeIsolated { probeCover(mode) }
             return

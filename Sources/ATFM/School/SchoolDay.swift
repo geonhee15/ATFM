@@ -14,14 +14,17 @@ struct SchoolBlock: Equatable {
     var kind: Kind
     /// The room, when the calendar gives a short one ("B204").
     var place: String?
+    /// From the school calendar rather than one of the user's own ATFM entries ("학원 17:00"): only these are lessons to keep quiet in.
+    var fromSchoolCalendar: Bool
 
-    init(title: String, start: Date, end: Date?, kind: Kind? = nil, place: String? = nil, source: String? = nil) {
+    init(title: String, start: Date, end: Date?, kind: Kind? = nil, place: String? = nil, source: String? = nil, fromSchoolCalendar: Bool = true) {
         self.title = title.trimmingCharacters(in: .whitespacesAndNewlines)
         self.source = (source ?? title).trimmingCharacters(in: .whitespacesAndNewlines)
         self.start = start
         self.end = end
         self.kind = kind ?? Self.kind(forTitle: source ?? title)
         self.place = place
+        self.fromSchoolCalendar = fromSchoolCalendar
     }
 
     /// A made-up block-schedule day, named the way a school calendar names lessons (snapshots and probes).
@@ -126,6 +129,8 @@ struct SchoolTimeline {
         /// A real block (a calendar event) rather than a gap worked out from the blocks around it.
         var isBlock: Bool
         var place: String? = nil
+        /// A block the school calendar holds (not one of the user's own entries).
+        var fromSchoolCalendar = true
     }
 
     let segments: [Segment]
@@ -159,9 +164,12 @@ struct SchoolTimeline {
         var seen = Set<String>()
         func key(_ block: SchoolBlock) -> String { "\(block.title.lowercased())@\(Int(block.start.timeIntervalSince1970 / 60))" }
         let sorted = blocks.filter { !$0.title.isEmpty }.sorted { ($0.end == nil ? 1 : 0, $0.start) < ($1.end == nil ? 1 : 0, $1.start) }
-        for block in sorted {
-            // The same lesson can come from two places (two calendars, or a calendar and an ATFM entry): once is enough.
+        let schoolKeys = Set(blocks.filter(\.fromSchoolCalendar).map(key))
+        for var block in sorted {
+            // The same lesson can come from two places (two calendars, or a calendar and an ATFM entry): once is enough,
+            // and it stays a school lesson whichever copy is kept.
             guard seen.insert(key(block)).inserted else { continue }
+            block.fromSchoolCalendar = schoolKeys.contains(key(block))
             if let end = block.end, end.timeIntervalSince(block.start) >= 60 {
                 guard end > windowStart, block.start < windowEnd, end.timeIntervalSince(block.start) <= 6 * 3600 else { continue }
                 ranged.append(block)
@@ -200,7 +208,8 @@ struct SchoolTimeline {
                     out.append(Segment(kind: gapKind(last.end, piece.start), title: "", start: last.end, end: piece.start, isBlock: false))
                 }
             }
-            out.append(Segment(kind: kind, title: block.title, start: piece.start, end: piece.end, isBlock: true, place: block.place))
+            out.append(Segment(kind: kind, title: block.title, start: piece.start, end: piece.end, isBlock: true, place: block.place,
+                               fromSchoolCalendar: block.fromSchoolCalendar))
         }
 
         // 4. Lunch: unless a block says so itself, the gap of half an hour or more that sits best around noon.

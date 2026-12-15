@@ -21,6 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var dates: DateStore?
     private var holidays: HolidayStore?
     private var school: SchoolTicker?
+    private var classMute: ClassMute?
     private var statusTicker: StatusTicker?
     private var cleaner: AppCleaner?
     private let keepAwake = KeepAwake()
@@ -134,6 +135,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         externalCalendar.onStoreChanged = { [weak school] in school?.calendarChanged() }
         if ProcessInfo.processInfo.environment["ATFM_DEBUG_SCHOOL_SAMPLE"] == "1" { school.enableSample() }
         if let pretend = ProcessInfo.processInfo.environment["ATFM_DEBUG_SCHOOL_NOW"] { school.pretend(now: pretend) }
+        // "수업 중 자동 음소거": the same school day mutes the Mac while a lesson is on.
+        let classMute = ClassMute.make(school: school)
+        self.classMute = classMute
         mark("dates + holidays")
         let gemini = GeminiChat(directory: store.directory)
         gemini.copyToPasteboard = { [weak monitor] text in
@@ -155,7 +159,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let root = RootView(appState: appState, viewModel: vm, systemMonitor: systemMonitor,
                             networkMonitor: networkMonitor, speedTester: speedTester,
-                            quickActions: quickActions, cleaner: cleaner, checklist: checklist, notes: notes, storyboards: storyboards, dates: dates, externalCalendar: externalCalendar, holidays: holidays, school: school, dictionary: dictionary,
+                            quickActions: quickActions, cleaner: cleaner, checklist: checklist, notes: notes, storyboards: storyboards, dates: dates, externalCalendar: externalCalendar, holidays: holidays, school: school, classMute: classMute, dictionary: dictionary,
                             calculator: calculator, translator: translator, timers: timers,
                             keepAwake: keepAwake, gemini: gemini, ideas: ideas, converter: converter, downloader: downloader, audioEditor: audioEditor, screenTools: screenTools, autoScroller: autoScroller, autoClicker: autoClicker, chatPrivacy: chatPrivacy, cctv: cctv, bridge: bridge,
                             nowPlaying: nowPlaying, miniPlayer: miniPlayer, sound: soundPanel,
@@ -239,6 +243,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // Screenshot runs on scratch data keep the menu bar still unless the ticker itself is being looked at.
         if env["ATFM_DEBUG_DATA_DIR"] == nil || env["ATFM_DEBUG_SCHOOL_RUN"] == "1" { school.start() }
+        classMute.notify = { [weak self] message in
+            self?.screenTools.hud.show(.message(message, symbol: "speaker.slash.fill"), duration: 3.5)
+        }
+        if env["ATFM_DEBUG_SCHOOL_RUN"] == "1" || env["ATFM_DEBUG_CLASSMUTE"] != nil {            // decisions only — never a lesson's name
+            classMute.trace = { NSLog("ATFM class mute: %@", $0) }
+            classMute.notify = { NSLog("ATFM class mute: told the user \"%@\"", $0) }
+        }
+        classMute.follow(school)
+        classMute.start()
         if let text = env["ATFM_DEBUG_TICKER_DEMO"] {       // run the star → text swap once; ATFM_DEBUG_TICKER_DIR keeps pictures of it
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                 MainActor.assumeIsolated {
