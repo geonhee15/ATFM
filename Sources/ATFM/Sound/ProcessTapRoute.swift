@@ -54,6 +54,15 @@ final class ProcessTapRoute: @unchecked Sendable {
                       outputUID: outputUID, gain: 1, chain: chain)
     }
 
+    /// Only the given processes, mixed: the sound filter limited to chosen apps.
+    @available(macOS 14.2, *)
+    convenience init(only included: [AudioObjectID], outputUID: String, chain: SoundFilterChain) throws {
+        let description = CATapDescription(stereoMixdownOfProcesses: included)
+        description.name = "ATFM 사운드 필터 (고른 앱)"
+        try self.init(key: "filter", objectIDs: included, description: description, label: "ATFM Sound Filter",
+                      outputUID: outputUID, gain: 1, chain: chain)
+    }
+
     @available(macOS 14.2, *)
     private init(key: String, objectIDs: [AudioObjectID], description: CATapDescription, label: String,
                  outputUID: String, gain: Float, chain: SoundFilterChain?) throws {

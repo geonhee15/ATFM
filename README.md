@@ -265,6 +265,12 @@
     - 지연: 피치를 쓰지 않으면 효과 체인이 더하는 지연은 0. 피치 유닛은 꺼 둬도 약 85 ms를 붙잡고 있어서, 피치를 쓸 때만 그래프에 넣고
       켜고 끌 때 체인을 새로 만듦 (그동안은 카드에 "0.09초쯤 늦게 나와요"라고 표시)
     - 앱별 볼륨과 함께: 볼륨을 낮춘 앱은 전체 탭에서 빼고 그 앱의 경로에 같은 효과 체인을 달아, 낮춘 볼륨 그대로 효과가 걸림
+    - **대상: 모든 소리 / 고른 앱만**: "고른 앱만"으로 바꾸면 카드에 지금 소리를 내는 앱이 체크박스로 나오고, 체크한 앱의 소리에만
+      효과가 걸림(통화 · 알림 · 다른 앱은 원래 경로 그대로). 전체 탭 대신 체크한 앱들의 프로세스만 섞어 받는 탭 하나를 쓰고, 체크한
+      앱이 볼륨도 낮춰져 있으면 그 앱의 경로에 효과를 달며, 체크하지 않은 앱의 경로에서는 효과를 뗌. 체크한 앱이 하나도 실행 중이
+      아니면 탭을 만들지 않고 쉼. 체크한 앱이 나중에 켜지거나 헬퍼 프로세스가 늘면 Core Audio의 프로세스 목록 변화 알림을 받아
+      (폴링 없음, 0.4초 묶음) 탭을 다시 맞춤 — 사운드 탭을 열어 두지 않아도 됨. 대상과 고른 앱은 기억함
+      (`soundFilterScope`, `soundFilterApps`: 번들 ID → 이름). 무엇을 탭할지는 값만으로 계산하는 `SoundFilterPlan`이 정함
     - 안전장치: 효과 엔진이 한 블록을 거절하면 그 블록은 원음 그대로 내보냄(무음이 되지 않음). 재생 중인데 탭으로 아무것도 안 들어오면
       (권한 없음) 카드에 권한 안내를 띄움. 스위치는 ATFM을 켤 때 항상 꺼진 채로 시작하고(효과 설정만 기억, `soundFilterSettings`),
       끄거나 ATFM을 종료하면 탭이 사라져 원래 경로로 복귀. 출력 장치나 샘플레이트가 바뀌면 새 장치에 맞춰 다시 만듦.
@@ -427,8 +433,9 @@ Xcode가 있다면 `Package.swift` 를 열어서 빌드해도 됩니다.
 | `ATFM_DEBUG_AUDIO_TAP=1` | 실행 직후 비주얼라이저 오디오 탭을 6초 동안 돌리고 `Application Support/ATFM/audio-tap.txt`에 대역 레벨을 기록합니다 |
 | `ATFM_DEBUG_VISUALIZER_SAMPLE=1` | 미니 플레이어의 소리 반응 막대를 **소리 없이** 돌립니다 — 탭을 만들지 않고 가짜 음악(4초 반복)을 48 kHz 장치의 속도로 실제 분석기에 넣음. `ATFM_DEBUG_DATA_DIR` · `ATFM_DEBUG_NOWPLAYING_SAMPLE=1`과 함께 쓰면 음악을 틀지 않고 재생 중 CPU를 잴 수 있음 (아래 "가볍게 돌아가도록"의 숫자가 이렇게 잰 것). `ATFM_DEBUG_NOTCH=…`와 함께 쓰면 노치 비주얼라이저도 음악이 나올 때처럼 그 가짜 음악으로 계속 돌고(탭 · Core Audio 리스너 없음), 5초마다 보여 준 프레임 수와 프로세스 CPU를 로그로 남김 |
 | `ATFM_DEBUG_MINI_LOG=1` · `ATFM_DEBUG_MINI_AWAY=10,22` | 미니 플레이어가 보이는지에 따라 0.5초 시계와 오디오 탭을 켜고 끄는 순간을 로그로 남깁니다; AWAY는 실행 10초 뒤 플레이어를 어느 화면에도 없는 자리로 옮겼다가 22초에 되돌려 놓음(가려졌을 때의 동작 확인용, 위치는 저장하지 않음) |
+| `ATFM_PROBE_FILTER=plan ATFM --probe` | 사운드 필터가 **무엇을 탭할지**만 값으로 검사합니다(탭 · 장치 · 소리 없음) — 모든 소리 / 고른 앱만, 볼륨을 낮춘 앱과 겹칠 때, 고른 앱이 꺼져 있을 때, ATFM 자신 제외, 헬퍼 프로세스가 늘거나 앱이 꺼질 때 계획이 바뀌는지, 권한 안내 조건. 끝에 프로세스 목록 변화 알림을 등록만 해 보고 바로 해제. `ATFM_PROBE_FILTER=panel`은 `ATFM_DEBUG_FILTER_APPS`의 가짜 앱으로 패널의 스위치 · 대상 · 체크를 눌러 봅니다 |
 | `ATFM_PROBE_FILTER=1\|stress ATFM --probe` | 사운드 필터의 효과 체인을 **소리 없이** 숫자로만 검사합니다 — 탭도 장치도 쓰지 않고 가짜 신호를 메모리에서 통과시켜, 효과가 모두 꺼졌을 때 원음과의 차이 · 에코 반복 위치 · 리버브 잔향 · 피치 주파수와 지연 · 톤/음색 필터 응답 · 디스토션 음량 · 8D 좌우 · 리미터 · 버퍼 배치(마이크 스트림이 섞인 입력, 모노/4채널 출력) · 20초 분량 처리 시간을 출력. stress는 렌더링 중에 다른 스레드에서 설정을 계속 바꿔 봅니다 |
-| `ATFM_DEBUG_FILTER=<프리셋 id>\|on\|off` | 사운드 필터 카드를 그 프리셋이 켜진 모습으로 띄웁니다(hall · cathedral · cave · echo · helium · giant · nextroom · underwater · phone · radio · lofi · orbit). 탭은 만들지 않습니다 — `ATFM_SNAPSHOT` · `ATFM_DEBUG_DATA_DIR`가 있는 실행도 마찬가지로 오디오 탭을 만들지 않음(미니 플레이어 · 노치 비주얼라이저의 탭 포함). `ATFM_DEBUG_FILTER_OPEN=1`은 "효과 직접 섞기"를 펼친 채로 |
+| `ATFM_DEBUG_FILTER=<프리셋 id>\|on\|off` | 사운드 필터 카드를 그 프리셋이 켜진 모습으로 띄웁니다(hall · cathedral · cave · echo · helium · giant · nextroom · underwater · phone · radio · lofi · orbit). 탭은 만들지 않습니다 — `ATFM_SNAPSHOT` · `ATFM_DEBUG_DATA_DIR`가 있는 실행도 마찬가지로 오디오 탭을 만들지 않음(미니 플레이어 · 노치 비주얼라이저의 탭 포함). `ATFM_DEBUG_FILTER_OPEN=1`은 "효과 직접 섞기"를 펼친 채로. `ATFM_DEBUG_FILTER_APPS="Music Box*,Video Player,Old Game*-,Quiet App~"`는 대상을 "고른 앱만"으로 두고 실제 앱 대신 가짜 앱을 보여 줍니다(`*` 체크됨 · `-` 실행 안 함 · `~` 조용함). 이런 테스트 실행은 실제로 고른 앱을 읽지도 저장하지도 않습니다 |
 | `ATFM_PROBE_NOTCH=1\|<파일.png> ATFM --probe` | 노치 비주얼라이저를 **소리도 창도 없이** 검사합니다 — 화면의 노치 위치(`NSScreen` 속성만), 둘레 샘플의 간격 · 좌우 대칭, 가짜 신호(무음 · 사인파 · 핑크/화이트 노이즈)를 넣었을 때 분석기의 24개 대역 값, 오버레이 창이 메뉴 막대 위 자리에 그대로 놓이는지를 출력합니다. 파일 이름을 주면 막대 · 물결 · 무지개 · 크기별 모습과, 가짜 음악을 실제 분석기에 통과시킨 모습(큰 소리 · 26 dB 작은 소리)을 가짜 노치 둘레에 그려 한 장으로 저장합니다(창이 없으므로 화면의 레이어와 같은 도형을 Core Graphics로 그린 그림) |
 | `ATFM_DEBUG_NOTCH=on\|off\|bars\|wave\|rainbow\|adaptive\|<견본 이름>\|<크기 %>` | 노치 비주얼라이저 카드를 켜진 모습으로 띄웁니다. 쉼표로 여럿을 이으면 저장된 설정과 상관없이 그 모양으로(예: `wave,분홍,160`). `adaptive`는 "적응" 색 — `ATFM_DEBUG_NOWPLAYING_SAMPLE=1`과 함께 쓰면 가짜 트랙의 커버 색을 따라감. 탭은 만들지 않습니다 |
 | `ATFM_PROBE_COVER=1\|<파일.png> ATFM --probe` | "적응" 색을 **가짜 앨범 커버**로 검사합니다 — 단색 · 검정 바탕의 네온 글자 · 크림색 종이 위 파란 그림 · 흑백 사진 · 투명 등 13가지를 JPEG 데이터 → `NSImage`로(실제 커버가 들어오는 길 그대로) 넣어 뽑힌 색과 기대한 색을 견주고, 640×640 JPEG 한 장에 걸리는 시간을 출력합니다. 파일 이름을 주면 커버와 그 색의 막대 · 물결을 한 장으로 저장합니다. 재생 중인 곡은 읽지 않습니다 |
@@ -489,7 +496,7 @@ Sources/ATFM
 ├── Awake/       절전 방지 (IOPMAssertion, pmset disablesleep)
 ├── AI/          Gemini REST 클라이언트(SSE 스트리밍) + 대화 저장
 ├── Ideas/       아이디어 공장 (ClaudeAPI: Messages API 스트리밍 · IdeaPrompt: 프롬프트/중복 판별 · IdeaFactoryCenter: 공장 · 보관함 · 가동 루프 · IdeaChime: 합성한 알림음 · KeyVault: 키체인)
-├── Sound/       사운드 (프로세스 오디오 탭 앱별 볼륨, 좌우 채널/팬, 사운드 필터 효과 체인, 노치 비주얼라이저 오버레이, SystemMuteOutput: 기본 출력의 음소거 스위치와 헤드폰 구별)
+├── Sound/       사운드 (프로세스 오디오 탭 앱별 볼륨, 좌우 채널/팬, 사운드 필터 효과 체인과 대상 계획(SoundFilterPlan), 노치 비주얼라이저 오버레이, SystemMuteOutput: 기본 출력의 음소거 스위치와 헤드폰 구별)
 ├── Convert/     파일 변환 (ImageIO · ffmpeg · AVFoundation 엔진, 변환 큐) + yt-dlp 다운로더
 ├── NowPlaying/  Now Playing 브리지 클라이언트, 미니 플레이어 패널, LRCLIB 가사
 ├── System/      CPU·메모리·GPU·배터리·온도 프로브, 프로세스별 샘플러, 시스템 모니터

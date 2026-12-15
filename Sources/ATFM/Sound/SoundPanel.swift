@@ -48,14 +48,43 @@ final class SoundPanel {
     @ObservationIgnored private var filterStarted: Date?
     @ObservationIgnored private var filterHeard = false
     @ObservationIgnored private var filterRoute: ProcessTapRoute?
-    @ObservationIgnored private var filterExcluded: Set<AudioObjectID> = []
+    /// What the filter's own tap takes right now.
+    @ObservationIgnored private var filterTap: SoundFilterPlan.Tap = .none
+    /// The plan the audio path was last brought in line with.
+    @ObservationIgnored private var appliedPlan: SoundFilterPlan?
     private static let filterKey = "soundFilterSettings"
+
+    /// Everything the Mac plays, or only the apps ticked in the card.
+    private(set) var filterScope: SoundFilterScope
+    /// The ticked apps, by bundle ID (or path), with the name to show while one is not running.
+    private(set) var filterApps: [String: String]
+    /// What the card offers to tick: apps making sound now, and the ticked ones.
+    private(set) var filterCandidates: [SoundFilterCandidate] = []
+    /// The apps Core Audio knew about at the last look.
+    @ObservationIgnored private var known: [Scanned] = []
+    @ObservationIgnored private var othersPlaying = false
+    @ObservationIgnored private var processListener: AudioObjectPropertyListenerBlock?
+    @ObservationIgnored private var processWork: DispatchWorkItem?
+    @ObservationIgnored private var bundlePaths: [String: String?] = [:]
+    private static let scopeKey = "soundFilterScope"
+    private static let appsKey = "soundFilterApps"
+
+    /// ATFM_DEBUG_FILTER_APPS="Music Box*,Video Player,Old Game*-": made-up apps instead of the real ones
+    /// (`*` = ticked, `-` = not running, `~` = running but silent), with "고른 앱만" selected.
+    private static let debugApps: [(name: String, chosen: Bool, running: Bool, playing: Bool)]? = {
+        guard let text = ProcessInfo.processInfo.environment["ATFM_DEBUG_FILTER_APPS"] else { return nil }
+        return text.split(separator: ",").map { raw in
+            let name = raw.trimmingCharacters(in: CharacterSet(charactersIn: "*-~ "))
+            return (name, raw.contains("*"), !raw.contains("-"), !raw.contains("-") && !raw.contains("~"))
+        }
+    }()
 
     /// Debug runs (snapshots, sample data) never create audio taps: they would change what the Mac is playing.
     static let simulated: Bool = {
         let env = ProcessInfo.processInfo.environment
         return env["ATFM_SNAPSHOT"] != nil || env["ATFM_DEBUG_DATA_DIR"] != nil || env["ATFM_DEBUG_FILTER"] != nil
             || env["ATFM_DEBUG_NOTCH"] != nil || env["ATFM_DEBUG_NOTCH_PREVIEW"] != nil || env["ATFM_DEBUG_NOTCH_STILL"] != nil
+            || env["ATFM_DEBUG_FILTER_APPS"] != nil
     }()
 
     init() {
@@ -67,11 +96,28 @@ final class SoundPanel {
         } else {
             filterSettings = SoundFilterSettings.initial
         }
+        var scope = SoundFilterScope(rawValue: UserDefaults.standard.string(forKey: Self.scopeKey) ?? "") ?? .everything
+        var chosen = UserDefaults.standard.dictionary(forKey: Self.appsKey) as? [String: String] ?? [:]
+        if let fake = Self.debugApps {
+            scope = .chosen
+            chosen = [:]
+            for (index, app) in fake.enumerated() where app.chosen { chosen["debug.\(index)"] = app.name }
+        } else if Self.simulated {
+            // A test run shows made-up data only: never the apps really picked.
+            scope = .everything
+            chosen = [:]
+        }
+        filterScope = scope
+        filterApps = chosen
         // ATFM_DEBUG_FILTER=<preset id>|on|off: the card as it looks with the filter on (no tap is created).
         if let debug = ProcessInfo.processInfo.environment["ATFM_DEBUG_FILTER"] {
             if let preset = SoundFilterSettings.presets.first(where: { $0.id == debug }) { filterSettings = preset.settings }
             filterOn = debug != "off"
             filterRunning = filterOn && !filterSettings.isNeutral
+        }
+        if Self.debugApps != nil {
+            refresh()
+            if filterOn { syncFilter() }
         }
     }
 
@@ -108,32 +154,60 @@ final class SoundPanel {
 
     // MARK: Apps
 
-    func refresh() {
+    /// An app Core Audio knows about, with the helper processes that play for it.
+    private struct Scanned {
+        let key: String
+        /// Bundle ID or path, for remembering things about the app.
+        let storageKey: String
+        let name: String
+        let bundlePath: String?
+        var objectIDs: [AudioObjectID]
+        var playing: Bool
+    }
+
+    /// Every app that has opened audio, helper processes (Chrome renderers, Spotify helpers…) folded into the app that owns them.
+    private func scan() -> (apps: [Scanned], othersPlaying: Bool) {
+        if let fake = Self.debugApps {
+            let running = Array(fake.enumerated()).filter { $0.element.running }
+            let apps = running.map {
+                Scanned(key: "app:debug.\($0.offset)", storageKey: "debug.\($0.offset)", name: $0.element.name, bundlePath: nil,
+                        objectIDs: [AudioObjectID(9000 + $0.offset)], playing: $0.element.playing)
+            }
+            return (apps, apps.contains { $0.playing })
+        }
         let processes = AudioProcesses.list()
         let me = ProcessInfo.processInfo.processIdentifier
-        // Fold helper processes (Chrome renderers, Spotify helpers…) into the app that owns them.
-        var groups: [String: (identity: ProcessIdentityResolver.Identity, objectIDs: [AudioObjectID], playing: Bool)] = [:]
+        var found: [String: Scanned] = [:]
         var order: [String] = []
         for process in processes where process.pid != me {
             let identity = resolver.identity(for: process.pid)
             if identity.bundleID == Bundle.main.bundleIdentifier { continue }
-            if groups[identity.groupKey] == nil {
-                groups[identity.groupKey] = (identity, [], false)
-                order.append(identity.groupKey)
+            let key = identity.groupKey
+            if found[key] == nil {
+                found[key] = Scanned(key: key, storageKey: identity.bundleID ?? identity.bundlePath ?? key, name: identity.name,
+                                     bundlePath: identity.bundlePath, objectIDs: [], playing: false)
+                order.append(key)
             }
-            groups[identity.groupKey]!.objectIDs.append(process.objectID)
-            if process.isRunningOutput { groups[identity.groupKey]!.playing = true }
+            found[key]!.objectIDs.append(process.objectID)
+            if process.isRunningOutput { found[key]!.playing = true }
         }
+        return (order.compactMap { found[$0] }, processes.contains { $0.isRunningOutput && $0.pid != me })
+    }
+
+    func refresh() {
+        let scanned = scan()
+        known = scanned.apps
+        othersPlaying = scanned.othersPlaying
+        let present = Set(scanned.apps.map(\.key))
         var list: [SoundApp] = []
-        for key in order {
-            guard let group = groups[key] else { continue }
-            let storageKey = group.identity.bundleID ?? group.identity.bundlePath ?? key
-            let stored = storedVolumes[storageKey]
+        for group in scanned.apps {
+            let key = group.key
+            let stored = storedVolumes[group.storageKey]
             let adjusted = routes[key] != nil || (stored ?? 1) < 1
             guard group.playing || adjusted else { continue }
             let volume = routes[key].map { Double($0.gain) } ?? stored ?? 1
-            let app = SoundApp(id: key, objectIDs: group.objectIDs, storageKey: storageKey, name: group.identity.name,
-                               bundlePath: group.identity.bundlePath, isPlaying: group.playing, volume: volume)
+            let app = SoundApp(id: key, objectIDs: group.objectIDs, storageKey: group.storageKey, name: group.name,
+                               bundlePath: group.bundlePath, isPlaying: group.playing, volume: volume)
             list.append(app)
             if let route = routes[key], Set(route.objectIDs) != Set(group.objectIDs) {
                 // New helper processes appeared (or old ones left): rebuild the tap so it covers all of them.
@@ -146,13 +220,17 @@ final class SoundPanel {
             }
         }
         var dropped = false
-        for key in routes.keys where groups[key] == nil {
+        for key in routes.keys where !present.contains(key) {
             routes[key]?.stop()
             routes[key] = nil
             dropped = true
         }
         if dropped { routesChanged() }
-        checkFilterInput(somethingPlaying: processes.contains { $0.isRunningOutput && $0.pid != me })
+        rebuildCandidates()
+        // A ticked app started, quit or grew a helper process: the filter's tap has to follow.
+        if filterOn, !filterSettings.isNeutral, filterError == nil, plan() != appliedPlan { syncFilter(rescan: false) }
+        checkFilterInput(somethingPlaying: SoundFilterPlan.expectsInput(scope: filterScope, chosen: Set(filterApps.keys), apps: planApps,
+                                                                       routed: routes.mapValues(\.objectIDs), othersPlaying: othersPlaying))
         apps = list.sorted { ($0.isPlaying ? 0 : 1, $0.name) < ($1.isPlaying ? 0 : 1, $1.name) }
         readChannels()
     }
@@ -203,6 +281,7 @@ final class SoundPanel {
         for route in routes.values { route.stop() }
         routes = [:]
         stopFilter()
+        watchProcesses(false)
     }
 
     // MARK: Sound filter
@@ -211,6 +290,95 @@ final class SoundPanel {
         guard on != filterOn else { return }
         filterOn = on
         syncFilter()
+    }
+
+    func setFilterScope(_ scope: SoundFilterScope) {
+        guard scope != filterScope else { return }
+        filterScope = scope
+        if !Self.simulated { UserDefaults.standard.set(scope.rawValue, forKey: Self.scopeKey) }
+        refresh()
+        if filterOn { syncFilter(rescan: false) }
+    }
+
+    /// Ticks or unticks an app for "고른 앱만".
+    func setFilterApp(_ app: SoundFilterCandidate, chosen: Bool) {
+        guard chosen != (filterApps[app.id] != nil) else { return }
+        filterApps[app.id] = chosen ? app.name : nil
+        if !Self.simulated { UserDefaults.standard.set(filterApps, forKey: Self.appsKey) }
+        rebuildCandidates()
+        if filterOn { syncFilter() }
+    }
+
+    private var planApps: [SoundFilterPlan.App] {
+        known.map { SoundFilterPlan.App(key: $0.key, storageKey: $0.storageKey, objectIDs: $0.objectIDs, isPlaying: $0.playing) }
+    }
+
+    /// What the audio path should look like for the filter, given the apps known at the last look.
+    private func plan() -> SoundFilterPlan {
+        let own = Self.simulated ? nil : AudioProcesses.processObject(for: ProcessInfo.processInfo.processIdentifier)
+        return SoundFilterPlan.make(scope: filterScope, chosen: Set(filterApps.keys), apps: planApps,
+                                    routed: routes.mapValues(\.objectIDs), own: own ?? AudioObjectID(kAudioObjectUnknown))
+    }
+
+    /// The card's list: apps making sound now, apps with a volume of their own, and every ticked app (running or not).
+    private func rebuildCandidates() {
+        var list: [SoundFilterCandidate] = []
+        var seen = Set<String>()
+        for app in known where app.playing || filterApps[app.storageKey] != nil || routes[app.key] != nil {
+            guard seen.insert(app.storageKey).inserted else { continue }
+            list.append(SoundFilterCandidate(id: app.storageKey, name: app.name, bundlePath: app.bundlePath, isPlaying: app.playing,
+                                             isRunning: true, isChosen: filterApps[app.storageKey] != nil))
+        }
+        for (key, name) in filterApps where !seen.contains(key) {
+            list.append(SoundFilterCandidate(id: key, name: name, bundlePath: bundlePath(for: key), isPlaying: false, isRunning: false, isChosen: true))
+        }
+        list.sort { ($0.isRunning ? 0 : 1, $0.isPlaying ? 0 : 1, $0.name) < ($1.isRunning ? 0 : 1, $1.isPlaying ? 0 : 1, $1.name) }
+        if list != filterCandidates { filterCandidates = list }
+    }
+
+    /// Where a remembered app lives, for its icon while it is not running.
+    private func bundlePath(for storageKey: String) -> String? {
+        if let cached = bundlePaths[storageKey] { return cached }
+        let path: String? = storageKey.hasPrefix("/") ? storageKey
+            : storageKey.contains(":") ? nil : NSWorkspace.shared.urlForApplication(withBundleIdentifier: storageKey)?.path
+        bundlePaths[storageKey] = path
+        return path
+    }
+
+    /// While the filter is limited to chosen apps, Core Audio says when an app opens or closes audio — so a ticked app
+    /// that starts later, or grows another helper process, is covered without the tab being open. Nothing is polled.
+    private func watchProcesses(_ wanted: Bool) {
+        guard wanted != (processListener != nil) else { return }
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyProcessObjectList,
+                                                 mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        if wanted {
+            let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                DispatchQueue.main.async { MainActor.assumeIsolated { self?.processesChanged() } }
+            }
+            let status = AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, DispatchQueue.main, block)
+            guard status == noErr else { return Self.note("process list cannot be watched (\(status)): chosen apps are followed only while the tab is open") }
+            processListener = block
+        } else if let block = processListener {
+            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, DispatchQueue.main, block)
+            processListener = nil
+            processWork?.cancel()
+        }
+    }
+
+    /// Several processes come and go at once when an app starts: one look after things settle.
+    private func processesChanged() {
+        processWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.ensureBound()
+                // A start that failed (a process that was just leaving, say) gets one more try per change, never a loop.
+                if self.filterOn, self.filterError != nil { self.filterError = nil }
+                self.refresh()
+            }
+        }
+        processWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
     }
 
     func setFilter(_ settings: SoundFilterSettings) {
@@ -234,26 +402,38 @@ final class SoundPanel {
         if filterOn { syncFilter() }
     }
 
-    /// Brings the audio path in line with the switch and the settings: one route that taps everything else,
-    /// plus the same effects on every app route, so that an app with its own volume is filtered as well.
-    private func syncFilter() {
+    /// Brings the audio path in line with the switch, the settings and the scope: one route for the filter itself
+    /// (everything else the Mac plays, or the ticked apps mixed), plus the same effects on the routes of apps that
+    /// have a volume of their own — every one of them, or only the ticked ones.
+    private func syncFilter(rescan: Bool = true) {
+        watchProcesses(filterOn && !filterSettings.isNeutral && filterScope == .chosen && !Self.simulated)
         guard filterOn, !filterSettings.isNeutral else {
             stopFilter()
             filterError = nil
             return
         }
-        guard !Self.simulated else { filterRunning = true; return }
+        if rescan, filterScope == .chosen {
+            let scanned = scan()
+            known = scanned.apps
+            othersPlaying = scanned.othersPlaying
+            rebuildCandidates()
+        }
+        let plan = self.plan()
+        guard !Self.simulated else {
+            appliedPlan = plan
+            filterRunning = plan.isActive
+            return
+        }
         guard #available(macOS 14.2, *) else { failFilter("사운드 필터는 macOS 14.2 이상에서만 가능해요"); return }
         ensureBound()
         guard device != kAudioObjectUnknown, !outputUID.isEmpty else { failFilter("출력 장치를 찾지 못했어요"); return }
         // ATFM's own output is what the listener hears; tapping it too would feed the filter its own result.
-        guard let own = AudioProcesses.processObject(for: ProcessInfo.processInfo.processIdentifier) else {
+        if filterScope == .everything, AudioProcesses.processObject(for: ProcessInfo.processInfo.processIdentifier) == nil {
             failFilter("ATFM의 오디오 프로세스를 찾지 못했어요")
             return
         }
         let rate = AudioProcesses.sampleRate(of: device) ?? 48000
         let pitched = filterSettings.needsPitch
-        let excluded = Set(routes.values.flatMap(\.objectIDs))
 
         func chain(replacing current: SoundFilterChain?) throws -> SoundFilterChain {
             if let current, current.pitched == pitched, current.sampleRate == rate {
@@ -266,7 +446,17 @@ final class SoundPanel {
         }
 
         do {
-            if let route = filterRoute, excluded == filterExcluded, route.chain?.sampleRate == rate {
+            if plan.tap == .none {
+                // Nothing for the filter's own tap to take: no ticked app is running, or their own routes cover them.
+                if let route = filterRoute {
+                    route.stop()
+                    filterRoute = nil
+                    Self.note("tap released: no chosen app to cover")
+                }
+                filterTap = .none
+                filterStarted = nil
+                filterQuiet = false
+            } else if let route = filterRoute, plan.tap == filterTap, route.chain?.sampleRate == rate {
                 let current = route.chain
                 let next = try chain(replacing: current)
                 if next !== current {
@@ -279,22 +469,38 @@ final class SoundPanel {
                     filterRoute = nil
                 }
                 let fresh = try chain(replacing: nil)
-                filterRoute = try ProcessTapRoute(everythingExcept: [own] + excluded.sorted(), outputUID: outputUID, chain: fresh)
-                filterExcluded = excluded
+                let covers: String
+                switch plan.tap {
+                case .everythingExcept(let excluded):
+                    filterRoute = try ProcessTapRoute(everythingExcept: excluded, outputUID: outputUID, chain: fresh)
+                    covers = "everything"
+                case .only(let included):
+                    filterRoute = try ProcessTapRoute(only: included, outputUID: outputUID, chain: fresh)
+                    covers = "chosen-apps processes=\(included.count)"
+                case .none:
+                    covers = "nothing"
+                }
+                filterTap = plan.tap
                 filterStarted = Date()
                 filterHeard = false
                 filterQuiet = false
-                Self.note("start rate=\(Int(rate)) pitched=\(pitched ? 1 : 0) apps-with-own-route=\(routes.count) effects=\(filterSettings.activeLabels.joined(separator: "+"))")
+                Self.note("start rate=\(Int(rate)) pitched=\(pitched ? 1 : 0) covers=\(covers) apps-with-own-route=\(routes.count) effects=\(filterSettings.activeLabels.joined(separator: "+"))")
             }
-            for route in routes.values {
+            for (key, route) in routes {
                 let current = route.chain
-                let next = try chain(replacing: current)
-                if next !== current {
-                    route.chain = next
+                if plan.chained.contains(key) {
+                    let next = try chain(replacing: current)
+                    if next !== current {
+                        route.chain = next
+                        retire(current)
+                    }
+                } else if let current {
+                    route.chain = nil           // an app that is not ticked keeps its volume and loses the effects
                     retire(current)
                 }
             }
-            filterRunning = true
+            appliedPlan = plan
+            filterRunning = plan.isActive
             filterError = nil
         } catch {
             failFilter(error.localizedDescription)
@@ -317,7 +523,8 @@ final class SoundPanel {
         }
         filterStarted = nil
         filterQuiet = false
-        filterExcluded = []
+        filterTap = .none
+        appliedPlan = nil
         for route in routes.values {
             guard let chain = route.chain else { continue }
             route.chain = nil
@@ -425,6 +632,8 @@ final class SoundPanel {
             route.stop()
             filterRoute = nil
         }
+        filterTap = .none
+        appliedPlan = nil
         bindDevice()
         refresh()
         if filterOn { syncFilter() }

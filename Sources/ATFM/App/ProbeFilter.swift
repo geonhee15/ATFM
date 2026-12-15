@@ -7,6 +7,8 @@ extension Probe {
     /// chain in memory, the same way the audio callback feeds it; no tap is created, no device is opened and
     /// nothing is played.
     static func probeFilter(_ mode: String) {
+        if mode == "plan" { return probeFilterPlan() }
+        if mode == "panel" { return MainActor.assumeIsolated { probeFilterPanel() } }
         let rate = 48000.0
         func make(_ change: (inout SoundFilterSettings) -> Void) -> SoundFilterSettings {
             var s = SoundFilterSettings()
@@ -302,5 +304,138 @@ extension Probe {
         if let output = AudioProcesses.defaultOutputDevice() {
             print("filter probe: output device sample rate \(AudioProcesses.sampleRate(of: output.id).map { String(Int($0)) } ?? "?")")
         }
+    }
+}
+
+extension Probe {
+    /// ATFM_PROBE_FILTER=plan: which sounds the filter would take for "모든 소리" and "고른 앱만" — plain values only,
+    /// no tap, no device, nothing played.
+    static func probeFilterPlan() {
+        typealias Plan = SoundFilterPlan
+        var failures = 0
+        func check(_ name: String, _ ok: Bool, _ detail: String) {
+            print("    \(ok ? "PASS" : "FAIL") \(name) — \(detail)")
+            if !ok { failures += 1 }
+        }
+        func show(_ plan: Plan) -> String {
+            let tap: String
+            switch plan.tap {
+            case .none: tap = "tap none"
+            case .everythingExcept(let ids): tap = "tap everything except \(ids)"
+            case .only(let ids): tap = "tap only \(ids)"
+            }
+            return "\(tap) · effects on routes \(plan.chained.sorted()) · \(plan.isActive ? "active" : "idle")"
+        }
+        let own: AudioObjectID = 1
+        // Made-up apps: a music player with two helper processes, a video player, a call app.
+        let music = Plan.App(key: "app:music", storageKey: "com.example.music", objectIDs: [12, 11], isPlaying: true)
+        let video = Plan.App(key: "app:video", storageKey: "com.example.video", objectIDs: [20], isPlaying: false)
+        let call = Plan.App(key: "app:call", storageKey: "com.example.call", objectIDs: [30], isPlaying: true)
+        let apps = [music, video, call]
+        func make(_ scope: SoundFilterScope, _ chosen: Set<String>, apps list: [Plan.App]? = nil, routed: [String: [AudioObjectID]] = [:]) -> Plan {
+            Plan.make(scope: scope, chosen: chosen, apps: list ?? apps, routed: routed, own: own)
+        }
+        func expects(_ scope: SoundFilterScope, _ chosen: Set<String>, apps list: [Plan.App]? = nil, routed: [String: [AudioObjectID]] = [:], others: Bool = true) -> Bool {
+            Plan.expectsInput(scope: scope, chosen: chosen, apps: list ?? apps, routed: routed, othersPlaying: others)
+        }
+
+        print("filter plan probe: 모든 소리")
+        var plan = make(.everything, [])
+        check("전체를 가로채고 ATFM만 뺌", plan == Plan(tap: .everythingExcept([1]), chained: []), show(plan))
+        plan = make(.everything, ["com.example.music"], routed: ["app:call": [30]])
+        check("볼륨을 낮춘 앱은 전체에서 빼고 그 앱의 경로에 효과", plan == Plan(tap: .everythingExcept([1, 30]), chained: ["app:call"]), show(plan))
+        check("고른 앱 목록은 무시", make(.everything, ["com.example.music"]) == make(.everything, []), "same plan")
+
+        print("filter plan probe: 고른 앱만")
+        plan = make(.chosen, [])
+        check("아무것도 안 고르면 가로채지 않음", plan == Plan(tap: .none, chained: []) && !plan.isActive, show(plan))
+        plan = make(.chosen, ["com.example.music"])
+        check("고른 앱의 프로세스만 (헬퍼 포함, 정렬)", plan == Plan(tap: .only([11, 12]), chained: []), show(plan))
+        plan = make(.chosen, ["com.example.music", "com.example.video"])
+        check("여러 앱은 한 번에 섞어서", plan == Plan(tap: .only([11, 12, 20]), chained: []), show(plan))
+        plan = make(.chosen, ["com.example.music", "com.example.call"], routed: ["app:call": [30]])
+        check("볼륨을 낮춘 고른 앱은 그 앱의 경로에 효과", plan == Plan(tap: .only([11, 12]), chained: ["app:call"]), show(plan))
+        plan = make(.chosen, ["com.example.music"], routed: ["app:call": [30]])
+        check("고르지 않은 앱의 경로에는 효과 없음", plan == Plan(tap: .only([11, 12]), chained: []), show(plan))
+        plan = make(.chosen, ["com.example.call"], routed: ["app:call": [30]])
+        check("고른 앱이 전부 자기 경로를 가지면 따로 가로채지 않음", plan == Plan(tap: .none, chained: ["app:call"]) && plan.isActive, show(plan))
+        plan = make(.chosen, ["com.example.gone"])
+        check("고른 앱이 꺼져 있으면 쉼", plan == Plan(tap: .none, chained: []) && !plan.isActive, show(plan))
+        plan = make(.chosen, ["com.example.music"], apps: [Plan.App(key: "app:music", storageKey: "com.example.music", objectIDs: [1, 11], isPlaying: true)])
+        check("ATFM 자신은 절대 넣지 않음", plan == Plan(tap: .only([11]), chained: []), show(plan))
+
+        print("filter plan probe: 바뀌면 다시 짜야 하는 경우")
+        let before = make(.chosen, ["com.example.music"])
+        var grown = music
+        grown.objectIDs = [11, 12, 13]
+        check("고른 앱에 헬퍼 프로세스가 생김", make(.chosen, ["com.example.music"], apps: [grown, video, call]) != before, "plan differs")
+        check("고른 앱이 꺼짐", make(.chosen, ["com.example.music"], apps: [video, call]) != before, "plan differs")
+        check("고르지 않은 앱이 켜지거나 꺼짐", make(.chosen, ["com.example.music"], apps: [music]) == before, "same plan")
+        var paused = music
+        paused.isPlaying = false
+        check("재생 · 일시정지는 계획을 바꾸지 않음", make(.chosen, ["com.example.music"], apps: [paused, video, call]) == before, "same plan")
+
+        print("filter plan probe: 소리가 들어와야 하는 때 (권한 안내용)")
+        check("모든 소리: 누가 재생 중이면", expects(.everything, []) && !expects(.everything, [], others: false), "true / false")
+        check("고른 앱만: 고른 앱이 재생 중일 때만", expects(.chosen, ["com.example.music"]) && !expects(.chosen, ["com.example.video"]), "true / false")
+        check("고른 앱만: 자기 경로를 가진 앱은 세지 않음", !expects(.chosen, ["com.example.call"], routed: ["app:call": [30]]), "false")
+
+        // What "고른 앱만" relies on to notice a ticked app starting later: Core Audio telling when the list of
+        // processes that opened audio changes. Registering and removing the listener creates nothing and reads nothing.
+        print("filter plan probe: 프로세스 목록 변화 알림 (등록만 해 보고 바로 해제)")
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyProcessObjectList,
+                                                 mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        let block: AudioObjectPropertyListenerBlock = { _, _ in }
+        let has = AudioObjectHasProperty(AudioObjectID(kAudioObjectSystemObject), &address)
+        let added = AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, DispatchQueue.main, block)
+        let removed = AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address, DispatchQueue.main, block)
+        check("이 맥에서 등록 · 해제가 됨", has && added == noErr && removed == noErr, "property \(has) · add \(added) · remove \(removed)")
+
+        print(failures == 0 ? "filter plan probe: PASS" : "filter plan probe: FAIL (\(failures))")
+    }
+}
+
+extension Probe {
+    /// ATFM_PROBE_FILTER=panel with ATFM_DEBUG_FILTER_APPS="Music Box*,Video Player,Old Game*-,Quiet App~":
+    /// the sound panel itself, on made-up apps and without any audio — the switch, the scope and the ticks.
+    @MainActor
+    static func probeFilterPanel() {
+        guard SoundPanel.simulated, ProcessInfo.processInfo.environment["ATFM_DEBUG_FILTER_APPS"] != nil else {
+            return print("filter panel probe: set ATFM_DEBUG_FILTER_APPS (made-up apps); this probe never looks at real ones")
+        }
+        var failures = 0
+        func check(_ name: String, _ ok: Bool, _ detail: String = "") {
+            print("    \(ok ? "PASS" : "FAIL") \(name)\(detail.isEmpty ? "" : " — \(detail)")")
+            if !ok { failures += 1 }
+        }
+        let panel = SoundPanel()
+        func list() -> String {
+            panel.filterCandidates.map { "\($0.isChosen ? "☑" : "☐") \($0.name) (\($0.isPlaying ? "재생 중" : $0.isRunning ? "대기" : "오디오 안 엶"))" }.joined(separator: " · ")
+        }
+        func candidate(_ name: String) -> SoundFilterCandidate? { panel.filterCandidates.first { $0.name == name } }
+        print("filter panel probe: \(panel.filterScope.title) · \(list())")
+        check("가짜 앱이 대상 목록에", panel.filterScope == .chosen && panel.filterCandidates.count == 3 && candidate("Quiet App") == nil, list())
+        check("꺼져 있는 고른 앱도 목록에 남음", candidate("Old Game").map { $0.isChosen && !$0.isRunning } ?? false)
+        check("스위치가 꺼져 있으면 쉼", !panel.filterOn && !panel.filterRunning)
+        panel.setFilter(on: true)
+        check("켜면 고른 앱에 걸림", panel.filterRunning)
+        if let app = candidate("Music Box") { panel.setFilterApp(app, chosen: false) }
+        check("실행 중인 고른 앱이 없으면 쉼", panel.filterOn && !panel.filterRunning && candidate("Music Box")?.isChosen == false, list())
+        if let app = candidate("Video Player") { panel.setFilterApp(app, chosen: true) }
+        check("다른 앱을 고르면 다시 걸림", panel.filterRunning && panel.filterApps.count == 2, list())
+        if let app = candidate("Old Game") { panel.setFilterApp(app, chosen: false) }
+        check("꺼져 있는 앱의 체크를 풀면 목록에서 사라짐", candidate("Old Game") == nil && panel.filterRunning, list())
+        panel.setFilterScope(.everything)
+        check("모든 소리로 바꾸면 걸림", panel.filterRunning && panel.filterScope == .everything)
+        panel.setFilterScope(.chosen)
+        if let app = candidate("Video Player") { panel.setFilterApp(app, chosen: false) }
+        check("고른 앱만 + 아무것도 안 고름: 쉼", !panel.filterRunning && panel.filterApps.isEmpty, list())
+        panel.updateFilter { $0.reverbOn = false; $0.echoOn = false; $0.pitchOn = false; $0.toneOn = false; $0.bandOn = false; $0.gritOn = false; $0.orbitOn = false }
+        check("효과가 없으면 쉼", !panel.filterRunning)
+        panel.setFilter(on: false)
+        check("끄면 쉼", !panel.filterOn && !panel.filterRunning)
+        let saved = UserDefaults.standard
+        check("가짜 실행은 설정을 저장하지 않음", saved.string(forKey: "soundFilterScope") == nil && saved.dictionary(forKey: "soundFilterApps") == nil)
+        print(failures == 0 ? "filter panel probe: PASS" : "filter panel probe: FAIL (\(failures))")
     }
 }

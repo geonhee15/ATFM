@@ -21,6 +21,7 @@ struct SoundFilterCard: View {
                     .disabled(!panel.supported)
             }
             status
+            target
             presets
             DisclosureGroup(isExpanded: $showEffects) {
                 effects.padding(.top, 6)
@@ -29,7 +30,7 @@ struct SoundFilterCard: View {
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
             }
-            Text("켜 두는 동안 다른 앱들의 소리를 ATFM이 받아 효과를 입혀서 내보내요(시스템 오디오 녹음 권한 사용). 볼륨은 그대로예요. 스위치를 끄거나 ATFM을 끄면 바로 원래 소리로 돌아오고, ATFM을 다시 켜면 꺼진 채로 시작해요.")
+            Text("켜 두는 동안 다른 앱들의 소리를 ATFM이 받아 효과를 입혀서 내보내요(시스템 오디오 녹음 권한 사용). 볼륨은 그대로예요. 스위치를 끄거나 ATFM을 끄면 바로 원래 소리로 돌아오고, ATFM을 다시 켜면 꺼진 채로 시작해요(대상과 고른 앱은 기억해요).")
                 .font(.system(size: 10))
                 .foregroundStyle(.tertiary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -53,7 +54,7 @@ struct SoundFilterCard: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Circle().fill(Color.green).frame(width: 6, height: 6)
-                    Text("적용 중 · \(settings.activeLabels.joined(separator: " + "))")
+                    Text("적용 중 · \(settings.activeLabels.joined(separator: " + "))\(coveredText)")
                         .font(.system(size: 11, weight: .medium))
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
@@ -68,10 +69,73 @@ struct SoundFilterCard: View {
                     note("피치를 쓰는 동안은 소리가 0.09초쯤 늦게 나와요(영상과 살짝 어긋날 수 있어요).")
                 }
             }
-        } else if panel.filterOn {
+        } else if panel.filterOn, settings.isNeutral {
             note("켜진 효과가 없어요. 아래에서 하나 고르면 바로 걸려요.")
+        } else if panel.filterOn {
+            // "고른 앱만", and none of them can be covered right now.
+            note(panel.filterApps.isEmpty ? "필터를 걸 앱을 아래에서 골라 주세요. 고르기 전에는 아무 소리도 바뀌지 않아요."
+                                          : "고른 앱이 소리를 내기 시작하면 바로 걸려요.")
+        } else if panel.filterScope == .chosen {
+            note("켜면 아래에서 고른 앱의 소리에만 효과가 걸려요. 나머지 소리는 그대로예요.")
         } else {
             note("켜면 맥에서 나오는 모든 소리에 아래 효과가 걸려요. 여러 효과를 섞어 쓸 수 있어요.")
+        }
+    }
+
+    /// " · Music Box 외 1개": which of the ticked apps the filter sits on right now.
+    private var coveredText: String {
+        guard panel.filterScope == .chosen else { return "" }
+        let covered = panel.filterCandidates.filter { $0.isChosen && $0.isRunning }
+        guard let first = covered.first else { return "" }
+        return covered.count == 1 ? " · \(first.name)" : " · \(first.name) 외 \(covered.count - 1)개"
+    }
+
+    // MARK: Target
+
+    /// Everything the Mac plays, or only the apps ticked here.
+    private var target: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text("대상")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                Picker("", selection: Binding(get: { panel.filterScope }, set: { panel.setFilterScope($0) })) {
+                    ForEach(SoundFilterScope.allCases) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .controlSize(.small)
+                .disabled(!panel.supported)
+            }
+            if panel.filterScope == .chosen {
+                if panel.filterCandidates.isEmpty {
+                    note("지금 소리를 내는 앱이 없어요. 재생을 시작하면 여기에 나타나요.")
+                } else {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(panel.filterCandidates) { app in
+                            Toggle(isOn: Binding(get: { app.isChosen }, set: { panel.setFilterApp(app, chosen: $0) })) {
+                                HStack(spacing: 7) {
+                                    ProcessIcon(bundlePath: app.bundlePath, size: 16)
+                                    Text(app.name)
+                                        .font(.system(size: 12, weight: .medium))
+                                        .lineLimit(1)
+                                    Text(app.isPlaying ? "재생 중" : "대기")
+                                        .font(.system(size: 9))
+                                        .foregroundStyle(app.isPlaying ? Color.green : Color.secondary)
+                                    Spacer(minLength: 0)
+                                }
+                            }
+                            .toggleStyle(.checkbox)
+                            .controlSize(.small)
+                        }
+                    }
+                    .padding(.leading, 2)
+                }
+                Text("체크한 앱의 소리에만 효과가 걸리고, 나머지(통화 · 알림 · 다른 앱)는 원래대로 나와요. 지금 소리를 내는 앱이 목록에 나타나고, 한 번 체크하면 다음에도 기억해요.")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 
