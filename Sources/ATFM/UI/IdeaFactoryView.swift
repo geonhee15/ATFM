@@ -14,6 +14,8 @@ struct IdeaFactoryView: View {
     /// The factory whose name and keywords are being changed.
     @State private var editing: UUID?
     @State private var copied: UUID?
+    /// "키우기": the approved ideas whose plan area is open under their line.
+    @State private var openPlans: Set<UUID> = []
     @FocusState private var inputFocused: Bool
     @FocusState private var nameFocused: Bool
     @Environment(\.colorScheme) private var scheme
@@ -68,6 +70,11 @@ struct IdeaFactoryView: View {
             takeFocus()
             if draft == nil, let words = ProcessInfo.processInfo.environment["ATFM_DEBUG_IDEAS_DRAFT"] {    // screenshots
                 draft = Draft(name: IdeaFactory.suggestedName(for: words), keywords: words)
+            }
+            // Screenshots of "키우기": "open:4,ask:1,wait:2,error:6" opens the plan area of those ideas of the first factory.
+            if let words = ProcessInfo.processInfo.environment["ATFM_DEBUG_IDEAS_PLAN"], let first = center.factories.first {
+                let numbers = Set(words.split(separator: ",").compactMap { $0.split(separator: ":").last.flatMap { Int($0) } })
+                openPlans = Set(first.ideas.filter { numbers.contains($0.number) }.map(\.id))
             }
         }
         .onChange(of: center.focus) { takeFocus() }
@@ -569,8 +576,15 @@ struct IdeaFactoryView: View {
                 VStack(spacing: 0) {
                     ForEach(rows.prefix(shownRows)) { idea in
                         IdeaRow(idea: idea,
+                                modelTitle: factory.claudeModel.title,
+                                isPlanning: center.planning.contains(idea.id),
+                                planError: center.planErrors[idea.id],
+                                hasKey: center.hasKey,
+                                canPlan: center.canPlan,
+                                planOpen: openPlans.contains(idea.id),
                                 judge: { center.judge(idea.id, in: factory.id, $0) },
-                                copy: { center.copyToPasteboard?(idea.text) })
+                                copy: { center.copyToPasteboard?(idea.text) },
+                                act: { grow($0, idea, in: factory) })
                     }
                 }
                 if rows.count > shownRows {
@@ -580,6 +594,26 @@ struct IdeaFactoryView: View {
                         .foregroundStyle(Theme.accent)
                 }
             }
+        }
+    }
+
+    /// "키우기": what the buttons on an approved idea do.
+    private func grow(_ action: IdeaRow.Action, _ idea: Idea, in factory: IdeaFactory) {
+        switch action {
+        case .togglePlan:
+            if openPlans.contains(idea.id) { openPlans.remove(idea.id) } else { openPlans.insert(idea.id) }
+        case .askPlan:
+            openPlans.insert(idea.id)
+            center.requestPlan(for: idea.id, in: factory.id)
+        case .clearPlan:
+            center.clearPlan(for: idea.id, in: factory.id)
+            openPlans.remove(idea.id)
+        case .copyPlan:
+            center.copyToPasteboard?(IdeaPlan.text(for: idea))
+        case .sendIdea:
+            center.sendToChecklist(idea.id, in: factory.id)
+        case .sendStep:
+            center.sendFirstStep(idea.id, in: factory.id)
         }
     }
 
@@ -641,28 +675,56 @@ private struct CommitField: View {
     }
 }
 
-/// One line of the archive: its number, the idea, and ✓ / ✗.
+/// One line of the archive: its number, the idea, and ✓ / ✗. An approved idea can also be grown: sent to the
+/// checklist, or given a three-line plan that opens under its line.
 private struct IdeaRow: View {
+    enum Action { case togglePlan, askPlan, clearPlan, copyPlan, sendIdea, sendStep }
+
     let idea: Idea
+    /// The model a plan would be asked of (the factory's).
+    let modelTitle: String
+    let isPlanning: Bool
+    let planError: String?
+    let hasKey: Bool
+    let canPlan: Bool
+    let planOpen: Bool
     let judge: (IdeaVerdict) -> Void
     let copy: () -> Void
+    let act: (Action) -> Void
     @State private var hovering = false
     @Environment(\.colorScheme) private var scheme
 
+    private var approved: Bool { idea.verdict == .approved }
+    private var hasPlan: Bool { !(idea.plan ?? []).isEmpty }
+
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 7) {
-            Text("#\(idea.number)")
-                .font(.system(size: 10, weight: .medium).monospacedDigit())
-                .foregroundStyle(.tertiary)
-                .frame(minWidth: 24, alignment: .trailing)
-            Text(idea.text)
-                .font(.system(size: 12))
-                .foregroundStyle(idea.verdict == .rejected ? .secondary : .primary)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            mark(.approved, symbol: "checkmark", tint: .green, help: "승인")
-            mark(.rejected, symbol: "xmark", tint: .red, help: "거절")
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 7) {
+                Text("#\(idea.number)")
+                    .font(.system(size: 10, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.tertiary)
+                    .frame(minWidth: 24, alignment: .trailing)
+                Text(idea.text)
+                    .font(.system(size: 12))
+                    .foregroundStyle(idea.verdict == .rejected ? .secondary : .primary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if approved {
+                    tool("list.number", on: hasPlan || isPlanning,
+                         help: planOpen ? "계획 접기" : hasPlan ? "세 줄 계획 보기" : isPlanning ? "계획을 쓰는 중" : "세 줄 계획 — 만들 것 · 방법 · 첫걸음") { act(.togglePlan) }
+                    tool("checklist", on: idea.sentAt != nil,
+                         help: idea.sentAt != nil ? "체크리스트의 \"언젠가\"에 보냈어요 (다시 보내려면 우클릭)" : "체크리스트의 \"언젠가\"로 보내기") {
+                        if idea.sentAt == nil { act(.sendIdea) }
+                    }
+                }
+                mark(.approved, symbol: "checkmark", tint: .green, help: "승인")
+                mark(.rejected, symbol: "xmark", tint: .red, help: "거절")
+            }
+            if approved, planOpen {
+                planArea
+                    .padding(.leading, 31)
+            }
         }
         .padding(.vertical, 5)
         .padding(.horizontal, 4)
@@ -670,8 +732,120 @@ private struct IdeaRow: View {
         .onHover { hovering = $0 }
         .contextMenu {
             Button("복사", action: copy)
+            if approved {
+                Divider()
+                Button(idea.sentAt == nil ? "체크리스트로 보내기 (언젠가)" : "체크리스트로 다시 보내기 (언젠가)") { act(.sendIdea) }
+                if hasPlan {
+                    Button("계획 복사") { act(.copyPlan) }
+                    Button("계획 다시 받기 (요청 1회)") { act(.askPlan) }
+                        .disabled(!canPlan || isPlanning)
+                    Button("계획 지우기") { act(.clearPlan) }
+                        .disabled(isPlanning)
+                }
+                Divider()
+            }
             if idea.verdict != .pending { Button("평가 지우기") { judge(idea.verdict) } }
         }
+    }
+
+    /// What is under an approved idea once its plan button was clicked: the question whether to ask (asking
+    /// costs a request, so it is never done by the first click), the wait, or the three lines.
+    @ViewBuilder private var planArea: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if isPlanning {
+                HStack(spacing: 7) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .scaleEffect(0.75)
+                        .frame(width: 14, height: 14)
+                    note("Claude가 계획을 쓰는 중…")
+                }
+            } else if let plan = idea.plan, !plan.isEmpty {
+                let labelled = plan.count == IdeaPlan.labels.count
+                ForEach(Array(plan.enumerated()), id: \.offset) { index, line in
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(labelled ? IdeaPlan.labels[index] : "\(index + 1)")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Theme.accent)
+                            .frame(width: labelled ? 36 : 12, alignment: .leading)
+                        Text(line)
+                            .font(.system(size: 11))
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                if let planError { warning(planError) }
+                HStack(spacing: 12) {
+                    if idea.firstStep != nil {
+                        if idea.stepSentAt == nil {
+                            link("첫걸음을 오늘 할 일로", symbol: "arrow.turn.down.right") { act(.sendStep) }
+                                .help("셋째 줄을 체크리스트의 오늘 목록에 추가")
+                        } else {
+                            Label("첫걸음을 오늘 할 일에 보냈어요", systemImage: "checkmark")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    link("복사", symbol: "doc.on.doc") { act(.copyPlan) }
+                        .help("아이디어와 세 줄을 함께 복사")
+                }
+                .padding(.top, 1)
+            } else {
+                if let planError { warning(planError) }
+                if !hasKey {
+                    note("API 키를 넣으면 Claude에게 세 줄 계획을 받을 수 있어요.")
+                } else if !canPlan {
+                    note("테스트 실행에서는 요청을 보내지 않아요.")
+                } else {
+                    note("Claude에게 만들 것 · 방법 · 첫걸음 세 줄을 받아요. \(modelTitle)로 요청 한 번만큼 API 요금이 나가요.")
+                    Button(planError == nil ? "계획 받기" : "다시 시도") { act(.askPlan) }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
+            }
+        }
+        .padding(9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Theme.chipFill(scheme)))
+    }
+
+    private func note(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 10.5))
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func warning(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 10.5))
+            .foregroundStyle(.orange)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func link(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: symbol)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(Theme.accent)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    /// A small round button of an approved idea's line; filled once what it stands for is there.
+    private func tool(_ symbol: String, on: Bool, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(on ? Color.white : Color.secondary)
+                .frame(width: 18, height: 18)
+                .background(Circle().fill(on ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(Theme.chipFill(scheme))))
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .help(help)
     }
 
     private func mark(_ verdict: IdeaVerdict, symbol: String, tint: Color, help: String) -> some View {

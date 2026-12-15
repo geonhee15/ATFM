@@ -214,6 +214,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return statusTicker.ask(text, icon: .bulb, hold: hold, answer: answer)
         }
         ideas.reveal = { [weak self] in self?.appState.select(.ideas) }
+        // "키우기": an approved idea (or the first step of its plan) goes on the checklist.
+        ideas.addToChecklist = { [weak checklist] text, someday in checklist?.add(text, someday: someday) }
         if env["ATFM_DEBUG_IDEAS_RUN"] == "1" {             // follow the loop in the log; ATFM_DEBUG_IDEAS_ANSWER clicks for us
             ideas.trace = { NSLog("ATFM ideas: %@ [cpu %.2fs]", $0, Double(clock()) / Double(CLOCKS_PER_SEC)) }
             let script = (env["ATFM_DEBUG_IDEAS_ANSWER"] ?? "").split(separator: ",").map(String.init)
@@ -237,6 +239,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         ideas.start()
+        if let script = env["ATFM_DEBUG_IDEAS_GROW"], env["ATFM_DEBUG_DATA_DIR"] != nil, let factory = ideas.factories.first?.id {   // "키우기" without a mouse, on scratch data only: "plan:4,send:2,step:4,clear:4" by idea numbers of the first factory
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                for word in script.split(separator: ",") {
+                    let parts = word.split(separator: ":")
+                    guard parts.count == 2, let number = Int(parts[1]),
+                          let idea = ideas.factory(factory)?.ideas.first(where: { $0.number == number })?.id else { continue }
+                    switch parts[0] {
+                    case "plan":
+                        ideas.requestPlan(for: idea, in: factory)
+                        for _ in 0..<160 where ideas.planning.contains(idea) { try? await Task.sleep(nanoseconds: 250_000_000) }
+                    case "send": ideas.sendToChecklist(idea, in: factory)
+                    case "step": ideas.sendFirstStep(idea, in: factory)
+                    case "clear": ideas.clearPlan(for: idea, in: factory)
+                    default: break
+                    }
+                    let now = ideas.factory(factory)?.ideas.first { $0.id == idea }
+                    NSLog("ATFM ideas: grow %@ → plan %d lines · error %d · sent %d · step sent %d · checklist %d items · requests %d", String(word),
+                          now?.plan?.count ?? 0, ideas.planErrors[idea] != nil ? 1 : 0, now?.sentAt != nil ? 1 : 0, now?.stepSentAt != nil ? 1 : 0,
+                          checklist.items.count, ideas.factory(factory)?.usage.requests ?? 0)
+                }
+                ideas.flush()
+            }
+        }
         if let text = env["ATFM_DEBUG_IDEAS_ASK"], let directory = env["ATFM_DEBUG_TICKER_DIR"] {      // pictures of a question, drawn off screen
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                 MainActor.assumeIsolated {

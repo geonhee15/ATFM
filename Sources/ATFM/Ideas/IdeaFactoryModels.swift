@@ -23,6 +23,16 @@ struct Idea: Identifiable, Codable, Equatable {
     var judgedAt: Date?
     /// Seconds from asking to showing.
     var thinkSeconds: Double = 0
+    /// "키우기": the plan Claude wrote for it when asked — what to build first, how, and the first step.
+    var plan: [String]?
+    var plannedAt: Date?
+    /// When the idea was put on the checklist (as a "someday" task).
+    var sentAt: Date?
+    /// When the plan's first step was put on today's checklist.
+    var stepSentAt: Date?
+
+    /// The plan's last line, when the plan has all three: the one thing to do today.
+    var firstStep: String? { plan.flatMap { $0.count == IdeaPlan.labels.count ? $0.last : nil } }
 }
 
 /// The Claude models a factory can run on. Prices are list prices in US dollars per million tokens

@@ -102,6 +102,8 @@ enum ClaudeAPI {
         var user: String
         /// Let the API pass a declined request on to another model within the same call.
         var fallbacks: Bool
+        /// Room for the thinking and the answer together; it bounds what the request can cost.
+        var maxTokens = ClaudeAPI.maxTokens
     }
 
     /// ATFM_DEBUG_CLAUDE_URL=http://127.0.0.1:port sends requests to a stand-in server on this Mac instead.
@@ -121,7 +123,7 @@ enum ClaudeAPI {
     static func body(_ request: Request) -> [String: Any] {
         var body: [String: Any] = [
             "model": request.model,
-            "max_tokens": maxTokens,
+            "max_tokens": request.maxTokens,
             "stream": true,
             // The model decides how long to think; `effort` says how hard to try.
             "thinking": ["type": "adaptive"],

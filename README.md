@@ -389,6 +389,16 @@
     메뉴 막대보다 긴 아이디어는 한 번 옆으로 흘러가며 끝까지 보여 줌. 누르지 않으면 1분 뒤(15초 ~ 2분 · 누를 때까지) 미평가로 남음
   - **보관함**: 승인이든 거절이든 미평가든 전부 `#번호`와 함께 남고, 전체 · 승인 · 거절 · 미평가로 걸러 보기,
     승인한 것만 한 번에 복사, 줄마다 ✓ ✗로 나중에 평가/취소
+  - **키우기**(승인한 아이디어): 보관함의 승인한 줄에 버튼 둘이 더 붙음
+    - **체크리스트로**: 아이디어를 체크리스트의 "언젠가" 목록에 한 줄로 보냄(언젠가 만들 것). 보낸 줄은 버튼이 채워져 있고,
+      다시 보내려면 우클릭
+    - **세 줄 계획**: 버튼을 누르면 줄 밑에 영역이 열리고, 거기서 **계획 받기**를 눌러야 Claude에게 요청함(요청 한 번만큼 요금이
+      나가므로 첫 클릭만으로는 보내지 않음 · 스스로 요청하는 일도 없음). 답은 **만들 것**(가장 작은 첫 버전) · **방법**(가장 중요한
+      재료나 길) · **첫걸음**(오늘 30분 안에 끝낼 행동) 세 줄이고, 아이디어와 함께 보관함에 남음. "첫걸음을 오늘 할 일로"는 셋째
+      줄을 체크리스트의 오늘 목록에 추가. 우클릭으로 계획 복사 · 다시 받기(요청 1회) · 지우기
+    - 요청은 그 공장의 모델과 생각 깊이로, 주제 키워드 · 그 아이디어 · 함께 승인된 다른 아이디어 최근 8개(참고용)만 보냄(`IdeaPlan`).
+      답의 길이 한도는 아이디어 요청(20,000토큰)보다 작은 8,000토큰이고 최소 20초 기다림은 없음. 번호 · 머리말 · 마크다운이
+      붙어 와도 떼고 세 줄만 남김. 쓴 토큰은 그 공장의 요청 횟수 · 추정 비용에 더해짐. 실패하면 영역 안에 이유와 "다시 시도"
   - **중복 피하기 + 취향 배우기**: 요청마다 지금까지의 아이디어를 `#12 ✓ …` 꼴(✓ 승인 · ✗ 거절 · · 미평가)로 함께 보내고,
     시스템 프롬프트가 "같은 아이디어 · 표현만 바꾼 것 · 같은 발상의 변형은 내지 말 것, 승인된 것의 결을 따르되 베끼지 말 것"을 지시.
     매번 다른 "이번 관점"(18가지를 차례로)을 줘서 같은 자리에서 맴돌지 않게 함. 보관함이 길어지면 최근 승인 120 · 거절 80 · 미평가 100개만 보냄.
@@ -475,9 +485,10 @@ Xcode가 있다면 `Package.swift` 를 열어서 빌드해도 됩니다.
 | `ATFM_DEBUG_CALC=식` · `ATFM_DEBUG_TRANSLATE=글` (+`_RUN=1`) · `ATFM_DEBUG_TIMER=stopwatch\|timer` | 계산기 입력 채우기 · 번역 원문 채우기(바로 번역) · 스탑워치/타이머 샘플 실행 (스냅샷용); `ATFM_PROBE_CALC="식;식" ATFM --probe`는 계산 결과 출력 |
 | `ATFM_DEBUG_DATES_EDITOR=1\|time` | 날짜 탭 위에 일정 편집 폼을 인라인으로 띄웁니다 — `time`은 시작~끝 시간이 있는 일정으로 (스냅샷용) |
 | `ATFM_DEBUG_DATES_BULK=1\|run` | 날짜 탭의 "구글 캘린더에 올리기" 카드를 "모두 올리기…"가 펼쳐진 채(`run`은 올린 뒤 결과가 보이는 채) 시작합니다 — `ATFM_DEBUG_MIRROR_SAMPLE=1`과 함께 (스냅샷용) |
-| `ATFM_PROBE_IDEAS=1\|keychain ATFM --probe` | 아이디어 공장의 부품을 **요청도 소리도 없이** 검사합니다 — 가짜 SSE 줄로 스트림 파서(정상 · 거절 · 폴백 · 오류 · 잘림), 보내려던 요청의 헤더와 본문 키(키 값은 글자 수만), 답 다듬기, 중복 판별 점수, 실제 프롬프트, 보관함 900개일 때의 줄임, 알림음의 표본 수 · 최대값 · 감쇠 · 주파수 성분. `keychain`이면 버리는 시험 항목으로 키체인 쓰기 · 읽기 · 지우기도 확인(실제 키 항목은 건드리지 않음) |
+| `ATFM_PROBE_IDEAS=1\|keychain ATFM --probe` | 아이디어 공장의 부품을 **요청도 소리도 없이** 검사합니다 — 가짜 SSE 줄로 스트림 파서(정상 · 거절 · 폴백 · 오류 · 잘림), 보내려던 요청의 헤더와 본문 키(키 값은 글자 수만), 답 다듬기, 중복 판별 점수, 실제 프롬프트, 보관함 900개일 때의 줄임, 알림음의 표본 수 · 최대값 · 감쇠 · 주파수 성분, 그리고 "키우기"(답을 세 줄로 다듬기 12가지, 계획 요청의 내용과 토큰 한도, 예전 보관함 읽기, `ATFM_DEBUG_DATA_DIR` + `ATFM_DEBUG_IDEAS_SAMPLE=1`이면 가짜 체크리스트로 보내기). `keychain`이면 버리는 시험 항목으로 키체인 쓰기 · 읽기 · 지우기도 확인(실제 키 항목은 건드리지 않음) |
 | `ATFM_DEBUG_CLAUDE_URL=http://127.0.0.1:<포트>` (+`ATFM_DEBUG_DATA_DIR`) | Claude API 대신 이 Mac의 대역 서버로 요청합니다(루프백 주소만, 스크래치 데이터일 때만). `ATFM_DEBUG_CLAUDE_KEY`가 가짜 키, `ATFM_DEBUG_IDEAS_RUN=1`이 루프의 한 줄 한 줄(요청 · 토큰 · 생각 시간 · 표시 · 답 · 프로세스 CPU)을 로그로, `ATFM_DEBUG_IDEAS_ANSWER=approve,reject,open,none`이 차례대로 ✓ ✗ 클릭을 대신하고, `ATFM_DEBUG_IDEAS_THINK` · `ATFM_DEBUG_IDEAS_HOLD`가 최소 생각 시간 · 머무는 시간(초)을 바꿉니다. 스크래치 실행은 실제 키를 읽지 않고 알림음도 내지 않습니다 |
-| `ATFM_DEBUG_IDEAS_SAMPLE=1` (+`ATFM_DEBUG_IDEAS_OPEN=1`, `ATFM_DEBUG_IDEAS_DRAFT="키워드"`) | 아이디어 공장 탭을 가짜 공장 둘로 채웁니다(스냅샷용). OPEN은 첫 공장의 보관함을 펼치고, DRAFT는 그 키워드로 "공장을 만들까요?" 카드를 띄웁니다 |
+| `ATFM_DEBUG_IDEAS_SAMPLE=1` (+`ATFM_DEBUG_IDEAS_OPEN=1`, `ATFM_DEBUG_IDEAS_DRAFT="키워드"`) | 아이디어 공장 탭을 가짜 공장 둘로 채웁니다(스냅샷용). OPEN은 첫 공장의 보관함을 펼치고, DRAFT는 그 키워드로 "공장을 만들까요?" 카드를 띄웁니다. `ATFM_DEBUG_IDEAS_PLAN="open:4,ask:1,wait:2,error:6"`은 첫 공장의 그 번호 아이디어 밑에 계획 영역을 펼칩니다(wait는 쓰는 중, error는 실패한 모습 — 요청은 없음) |
+| `ATFM_DEBUG_IDEAS_GROW="plan:4,send:2,step:4,clear:4"` (+`ATFM_DEBUG_DATA_DIR`) | "키우기"를 마우스 없이 차례로 실행합니다(첫 공장의 아이디어 번호로) — plan은 계획 요청(`ATFM_DEBUG_CLAUDE_URL`의 대역 서버가 있을 때만 나감), send는 아이디어를 "언젠가"로, step은 첫걸음을 오늘 할 일로, clear는 계획 지우기. `ATFM_DEBUG_IDEAS_RUN=1`과 함께면 단계마다 "ATFM ideas: grow …"가 남고, 체크리스트도 지정 폴더의 것만 씀 |
 | `ATFM_DEBUG_IDEAS_ASK="아이디어\|또 하나"` (+`ATFM_DEBUG_TICKER_DIR`) | 메뉴 막대의 질문(전구 + 글자 + ✓ ✗)을 화면 밖에서 단계별로 그려 `ask-N.png`로 저장하고, ✓ ✗의 위치와 클릭 판정을 로그로 남깁니다 |
 | `ATFM_DEBUG_SCHOOL_SAMPLE=1` | "학교 시간 알림"을 캘린더 대신 가짜 블록 스케줄 하루로 돌립니다 (캘린더 권한 없이, 스냅샷용). `ATFM_DEBUG_SCHOOL_NOW="09:56"`(또는 `"2026-12-03 09:56"`)로 시계를 그 시각에 맞추고, `ATFM_DEBUG_SCHOOL_OPEN=today,names,settings`로 카드의 접힌 부분을 펼치고, `ATFM_DEBUG_SCHOOL_RUN=1`로 `ATFM_DEBUG_DATA_DIR` 실행에서도 실제 알림을 돌리며 차례마다 로그를 남깁니다. `ATFM_PROBE_SCHOOL=1\|en\|trace ATFM --probe`는 이름 줄이기 · 하루 구간 · 시각별 문구 · 하루 알림 횟수를 출력 |
 | `ATFM_PROBE_CLASSMUTE=1\|device ATFM --probe` | "수업 중 자동 음소거"의 규칙을 **메모리 안의 가짜 출력**으로 검사합니다 — 가짜 학교 하루를 통째로, 수업 중에 직접 소리를 켠 경우, 원래 음소거였던 경우, 헤드폰, 수업 중 장치 전환, 재생 중이라 되돌리지 못하는 경우, 재시작, 쉬는 날 · 직접 넣은 일정, 붙어 있는 수업, 잠들었다 깸, 헤드폰 구별표. `device`는 이 Mac의 출력이 알려 주는 값(전송 방식 · 음소거 가능 여부, 이름은 빼고)을 찍고 음소거 스위치에 **지금 값 그대로**를 다시 써 봅니다(소리는 바뀌지 않음) |
@@ -521,7 +532,7 @@ Sources/ATFM
 ├── Checklist/   체크리스트 저장소 (JSON)
 ├── Awake/       절전 방지 (IOPMAssertion, pmset disablesleep)
 ├── AI/          Gemini REST 클라이언트(SSE 스트리밍) + 대화 저장
-├── Ideas/       아이디어 공장 (ClaudeAPI: Messages API 스트리밍 · IdeaPrompt: 프롬프트/중복 판별 · IdeaFactoryCenter: 공장 · 보관함 · 가동 루프 · IdeaChime: 합성한 알림음 · KeyVault: 키체인)
+├── Ideas/       아이디어 공장 (ClaudeAPI: Messages API 스트리밍 · IdeaPrompt: 프롬프트/중복 판별 · IdeaPlan: 승인한 아이디어의 세 줄 계획 · IdeaFactoryCenter: 공장 · 보관함 · 가동 루프 · IdeaChime: 합성한 알림음 · KeyVault: 키체인)
 ├── Sound/       사운드 (프로세스 오디오 탭 앱별 볼륨, 좌우 채널/팬, 사운드 필터 효과 체인과 대상 계획(SoundFilterPlan), 노치 비주얼라이저 오버레이, 노치 진행선(NotchProgress), 노치 곡 제목(NotchTitle), SystemMuteOutput: 기본 출력의 음소거 스위치와 헤드폰 구별)
 ├── Convert/     파일 변환 (ImageIO · ffmpeg · AVFoundation 엔진, 변환 큐) + yt-dlp 다운로더
 ├── NowPlaying/  Now Playing 브리지 클라이언트, 미니 플레이어 패널, LRCLIB 가사

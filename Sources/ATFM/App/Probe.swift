@@ -180,7 +180,7 @@ enum Probe {
     @MainActor
     static func run() {
         if ProcessInfo.processInfo.environment["ATFM_PROBE_IDEAS"] != nil {   // the idea factory's parts on made-up input (no request, no sound)
-            MainActor.assumeIsolated { probeIdeas() }
+            MainActor.assumeIsolated { probeIdeas(); probeIdeaGrowth() }
             return
         }
         if let mode = ProcessInfo.processInfo.environment["ATFM_PROBE_NOTCHTITLE"] {   // "1" · <file.png> — the song title beside the notch: which changes are announced, how wide the strip gets; the file gets a sheet of the strip with made-up songs

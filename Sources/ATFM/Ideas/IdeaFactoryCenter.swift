@@ -57,6 +57,14 @@ final class IdeaFactoryCenter {
     @ObservationIgnored var present: ((String, TimeInterval?, @escaping (TickerAnswer) -> Void) -> Bool)?
     /// Opens the bubble on this tab.
     @ObservationIgnored var reveal: (() -> Void)?
+    /// Puts a line on the checklist. The flag: as a "someday" task instead of on today's list.
+    @ObservationIgnored var addToChecklist: ((String, Bool) -> Void)?
+
+    /// "키우기": the approved ideas whose three-line plan is being written right now.
+    private(set) var planning: Set<UUID> = []
+    /// Why the last request for an idea's plan came to nothing.
+    private(set) var planErrors: [UUID: String] = [:]
+    @ObservationIgnored private var planJobs: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored var copyToPasteboard: ((String) -> Void)?
 
     /// The least time between asking and showing, however fast the answer came. There is no upper limit.
@@ -99,6 +107,16 @@ final class IdeaFactoryCenter {
         load()
         if factories.isEmpty, environment["ATFM_DEBUG_IDEAS_SAMPLE"] == "1" { factories = Self.sample() }
         if environment["ATFM_DEBUG_IDEAS_OPEN"] == "1" { focus = factories.first?.id }       // screenshots: the first archive open
+        // Screenshots of "키우기": "wait:<number>" a plan being written, "error:<number>" a request that failed
+        // (ideas of the first factory, by their numbers; never a request).
+        if Self.scratch, let words = environment["ATFM_DEBUG_IDEAS_PLAN"], let first = factories.first {
+            for word in words.split(separator: ",") {
+                let parts = word.split(separator: ":")
+                guard parts.count == 2, let number = Int(parts[1]), let idea = first.ideas.first(where: { $0.number == number }) else { continue }
+                if parts[0] == "wait" { planning.insert(idea.id) }
+                if parts[0] == "error" { planErrors[idea.id] = "Claude가 지금 붐벼요. 잠시 뒤 다시 눌러 주세요." }
+            }
+        }
     }
 
     // MARK: Looking things up
@@ -177,6 +195,7 @@ final class IdeaFactoryCenter {
             job = nil
             setPhase(.idle)
         }
+        for idea in factories[index].ideas.map(\.id) { dropPlanJob(idea) }
         factories.remove(at: index)
         failures[id] = nil
         if focus == id { focus = nil }
@@ -232,6 +251,130 @@ final class IdeaFactoryCenter {
         save()
     }
 
+    // MARK: Growing an approved idea
+
+    /// Whether a plan can be asked for: there is a key, and a run on scratch data has a stand-in server to ask.
+    var canPlan: Bool { hasKey && Self.live }
+
+    private func spot(of idea: UUID, in id: UUID) -> (factory: Int, idea: Int)? {
+        guard let index = index(of: id), let spot = factories[index].ideas.firstIndex(where: { $0.id == idea }) else { return nil }
+        return (index, spot)
+    }
+
+    private func dropPlanJob(_ idea: UUID) {
+        planJobs[idea]?.cancel()
+        planJobs[idea] = nil
+        planning.remove(idea)
+        planErrors[idea] = nil
+    }
+
+    /// Asks Claude for the three-line plan of an approved idea: one request, on the factory's model, made
+    /// because the user clicked — never by itself. The plan replaces whatever plan the idea had.
+    func requestPlan(for idea: UUID, in id: UUID) {
+        guard canPlan, !planning.contains(idea), let factory = factory(id),
+              let item = factory.ideas.first(where: { $0.id == idea }), item.verdict == .approved else { return }
+        planning.insert(idea)
+        planErrors[idea] = nil
+        let request = ClaudeAPI.Request(apiKey: apiKey, model: factory.model, effort: factory.depth.rawValue,
+                                        system: IdeaPlan.system, user: IdeaPlan.user(for: item, in: factory),
+                                        fallbacks: factory.claudeModel.takesFallbacks, maxTokens: IdeaPlan.maxTokens)
+        trace?("plan asked for #\(item.number) of \(factory.name) · \(factory.model) · \(factory.depth.rawValue)")
+        planJobs[idea] = Task { [weak self] in
+            do {
+                let reply = try await ClaudeAPI.send(request)
+                try Task.checkCancellation()
+                guard let self else { return }
+                self.charge(id, reply)
+                let lines = IdeaPlan.lines(from: reply.text)
+                guard !lines.isEmpty else { throw ClaudeError.empty(stopReason: reply.stopReason) }
+                self.planArrived(lines, for: idea, in: id)
+            } catch {
+                if Task.isCancelled { return }
+                self?.planFailed(error, for: idea)
+            }
+        }
+    }
+
+    private func planArrived(_ lines: [String], for idea: UUID, in id: UUID) {
+        planJobs[idea] = nil
+        planning.remove(idea)
+        guard let place = spot(of: idea, in: id) else { return }
+        factories[place.factory].ideas[place.idea].plan = lines
+        factories[place.factory].ideas[place.idea].plannedAt = Date()
+        factories[place.factory].ideas[place.idea].stepSentAt = nil         // a new plan has a new first step
+        trace?("plan of \(lines.count) lines: " + lines.joined(separator: " / "))
+        save()
+    }
+
+    private func planFailed(_ error: Error, for idea: UUID) {
+        planJobs[idea] = nil
+        planning.remove(idea)
+        let message: String
+        switch error {
+        case ClaudeError.http(let status, let type, let detail, _):
+            switch status {
+            case 401:
+                halt = .badKey
+                showKeyEditor = true
+                message = "API 키가 올바르지 않아요. 키를 다시 넣어 주세요."
+            case 402:
+                halt = .billing
+                message = "API 크레딧이 부족해요. Console에서 충전한 뒤 다시 눌러 주세요."
+            case 403:
+                message = "이 키로는 이 공장의 모델을 쓸 수 없어요. 공장 설정에서 다른 모델을 골라 보세요."
+            case 429:
+                message = "요청이 너무 잦아요. 잠시 뒤 다시 눌러 주세요."
+            case 400, 404, 413:
+                message = "요청이 거절됐어요 (\(type.isEmpty ? String(status) : type)): \(String(detail.prefix(140)))"
+            default:
+                message = status == 529 ? "Claude가 지금 붐벼요. 잠시 뒤 다시 눌러 주세요." : "서버 오류(\(status))가 났어요. 잠시 뒤 다시 눌러 주세요."
+            }
+        case ClaudeError.stream(let type, _):
+            message = type == "overloaded_error" ? "Claude가 지금 붐벼요. 잠시 뒤 다시 눌러 주세요." : "답이 오다가 끊겼어요. 다시 눌러 주세요."
+        case ClaudeError.refusal:
+            message = "Claude가 이 아이디어의 계획은 쓰지 않았어요."
+        case ClaudeError.empty:
+            message = "답이 비어서 왔어요. 다시 눌러 주세요."
+        case is URLError:
+            message = "네트워크에 연결하지 못했어요. 잠시 뒤 다시 눌러 주세요."
+        default:
+            message = "알 수 없는 문제가 생겼어요. 다시 눌러 주세요."
+        }
+        planErrors[idea] = message
+        trace?("plan failed: \(message)")
+    }
+
+    func clearPlan(for idea: UUID, in id: UUID) {
+        guard let place = spot(of: idea, in: id), factories[place.factory].ideas[place.idea].plan != nil else { return }
+        factories[place.factory].ideas[place.idea].plan = nil
+        factories[place.factory].ideas[place.idea].plannedAt = nil
+        factories[place.factory].ideas[place.idea].stepSentAt = nil
+        planErrors[idea] = nil
+        save()
+    }
+
+    /// The idea itself goes on the checklist, as a "someday" task: something to build one day.
+    func sendToChecklist(_ idea: UUID, in id: UUID) {
+        guard let place = spot(of: idea, in: id), let add = addToChecklist else { return }
+        let item = factories[place.factory].ideas[place.idea]            // read first: one access to the list at a time
+        guard item.verdict == .approved else { return }
+        add(item.text, true)
+        factories[place.factory].ideas[place.idea].sentAt = Date()
+        trace?("idea #\(item.number) → checklist (someday)")
+        save()
+    }
+
+    /// The plan's first step goes on today's list.
+    func sendFirstStep(_ idea: UUID, in id: UUID) {
+        guard let place = spot(of: idea, in: id), let add = addToChecklist else { return }
+        let item = factories[place.factory].ideas[place.idea]
+        guard item.verdict == .approved, let step = item.firstStep else { return }
+        add(step, false)
+        factories[place.factory].ideas[place.idea].stepSentAt = Date()
+        trace?("first step of #\(item.number) → checklist (today)")
+        save()
+    }
+
     // MARK: The loop
 
     /// Called once the menu bar is ready.
@@ -252,6 +395,8 @@ final class IdeaFactoryCenter {
         timer = nil
         job?.cancel()
         job = nil
+        for job in planJobs.values { job.cancel() }
+        planJobs = [:]
         for (center, token) in observers { center.removeObserver(token) }
         observers = []
         flush()
@@ -581,6 +726,10 @@ final class IdeaFactoryCenter {
             coding.ideas.append(Idea(number: offset + 1, text: line.0, createdAt: now.addingTimeInterval(Double(offset - lines.count) * 300),
                                      verdict: line.1, thinkSeconds: 24))
         }
+        coding.ideas[3].plan = ["⌘C로 복사한 #RRGGBB가 자동으로 쌓이는 메뉴 막대 목록", "클립보드 변화를 지켜보다 정규식으로 색상 코드만 골라 저장",
+                                "색상 코드를 찾아내는 정규식을 플레이그라운드에서 다섯 개 예시로 시험"]
+        coding.ideas[3].plannedAt = now.addingTimeInterval(-600)
+        coding.ideas[1].sentAt = now.addingTimeInterval(-1200)
         coding.nextNumber = lines.count + 1
         coding.run = FactoryRun(startedAt: now.addingTimeInterval(-2700), until: now.addingTimeInterval(8100), remaining: nil, nextAt: now.addingTimeInterval(180))
         coding.usage = TokenUsage(input: 9_840, output: 21_300, requests: 9, dollars: 0.47)
