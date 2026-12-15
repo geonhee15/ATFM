@@ -22,6 +22,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var holidays: HolidayStore?
     private var school: SchoolTicker?
     private var classMute: ClassMute?
+    private var notchProgress: NotchProgress?
     private var statusTicker: StatusTicker?
     private var cleaner: AppCleaner?
     private let keepAwake = KeepAwake()
@@ -154,12 +155,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let miniPlayer = MiniPlayerController(monitor: nowPlaying)
         self.miniPlayer = miniPlayer
         miniPlayer.notch.start()
+        // "노치 진행선": what is left of the lesson or the countdown, as a line around the notch.
+        let notchProgress = NotchProgress.make(notch: miniPlayer.notch, school: school, timers: timers)
+        self.notchProgress = notchProgress
         mark("gemini + mini player")
         nowPlaying.start()
 
         let root = RootView(appState: appState, viewModel: vm, systemMonitor: systemMonitor,
                             networkMonitor: networkMonitor, speedTester: speedTester,
-                            quickActions: quickActions, cleaner: cleaner, checklist: checklist, notes: notes, storyboards: storyboards, dates: dates, externalCalendar: externalCalendar, holidays: holidays, school: school, classMute: classMute, dictionary: dictionary,
+                            quickActions: quickActions, cleaner: cleaner, checklist: checklist, notes: notes, storyboards: storyboards, dates: dates, externalCalendar: externalCalendar, holidays: holidays, school: school, classMute: classMute, notchProgress: notchProgress, dictionary: dictionary,
                             calculator: calculator, translator: translator, timers: timers,
                             keepAwake: keepAwake, gemini: gemini, ideas: ideas, converter: converter, downloader: downloader, audioEditor: audioEditor, screenTools: screenTools, autoScroller: autoScroller, autoClicker: autoClicker, chatPrivacy: chatPrivacy, cctv: cctv, bridge: bridge,
                             nowPlaying: nowPlaying, miniPlayer: miniPlayer, sound: soundPanel,
@@ -252,6 +256,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         classMute.follow(school)
         classMute.start()
+        if env["ATFM_DEBUG_NOTCH_PROGRESS"] != nil {                                              // numbers only — never a lesson's name
+            notchProgress.trace = { NSLog("ATFM notch progress: %@", $0) }
+        }
+        notchProgress.start()
+        if let path = env["ATFM_DEBUG_NOTCH_PROGRESS_STILL"] {      // the line around the real notch, captured ATFM_DEBUG_NOTCH_PROGRESS_AT seconds in (2 unless given); "preview" in ATFM_DEBUG_NOTCH_PROGRESS runs the preview first
+            let wait = Double(env["ATFM_DEBUG_NOTCH_PROGRESS_AT"] ?? "") ?? 2
+            if env["ATFM_DEBUG_NOTCH_PROGRESS"]?.contains("preview") == true {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { MainActor.assumeIsolated { notchProgress.preview() } }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + wait) { MainActor.assumeIsolated { notchProgress.debugCapture(to: path) } }
+        }
         if let text = env["ATFM_DEBUG_TICKER_DEMO"] {       // run the star → text swap once; ATFM_DEBUG_TICKER_DIR keeps pictures of it
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                 MainActor.assumeIsolated {
@@ -612,6 +627,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         storyboards?.flush()
         soundPanel.stopAll()
         miniPlayer?.notch.shutdown()
+        notchProgress?.shutdown()
         ideas?.shutdown()
         dates?.flush()
         nowPlaying.stop()

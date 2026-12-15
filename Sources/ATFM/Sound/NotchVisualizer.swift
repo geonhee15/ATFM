@@ -38,6 +38,8 @@ final class NotchVisualizer {
     /// Listening for a while and not one sample came: macOS is not handing the audio over (permission).
     private(set) var starved = false
     private(set) var isPreviewing = false
+    /// The bars are on screen and moving: what else lives at the notch keeps out of the way meanwhile.
+    private(set) var isMoving = false
 
     /// What the overlay is painted with (unless it is the rainbow). Without a cover yet, "적응" uses the picked colour.
     var paint: RGBA { adaptive ? coverColor ?? color : color }
@@ -249,6 +251,8 @@ final class NotchVisualizer {
         stopWatching()
         policyTimer?.invalidate()
         policyTimer = nil
+        overlay?.stop()
+        noteMoving()
         window?.orderOut(nil)
     }
 
@@ -316,8 +320,14 @@ final class NotchVisualizer {
                 overlay?.stop()
                 overlay?.clear()
                 window?.orderOut(nil)
+                noteMoving()
             }
         }
+    }
+
+    private func noteMoving() {
+        let moving = overlay?.isAnimating == true
+        if isMoving != moving { isMoving = moving }
     }
 
     /// The tap is running but nothing moves: look at the spectrum five times a second until something does.
@@ -338,6 +348,7 @@ final class NotchVisualizer {
             idleTimer?.invalidate()
             idleTimer = nil
             overlay?.start()
+            noteMoving()
         }
     }
 
@@ -467,6 +478,7 @@ final class NotchVisualizer {
     private func rested() {
         guard !isPreviewing else { return }
         overlay?.stop()
+        noteMoving()
         if debugFrames > 0 {
             NSLog("ATFM notch: rested after %d frames in %.2f s · process CPU %.0f ms · listening %d", debugFrames,
                   ProcessInfo.processInfo.systemUptime - debugStart, (Self.cpuSeconds() - debugCPU) * 1000, isListening ? 1 : 0)
@@ -497,6 +509,7 @@ final class NotchVisualizer {
         idleTimer = nil
         showOverlay()
         overlay?.start()
+        noteMoving()
     }
 
     private func endPreview() {

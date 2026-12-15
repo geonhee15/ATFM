@@ -103,6 +103,7 @@ struct RootView: View {
     var holidays: HolidayStore
     var school: SchoolTicker
     var classMute: ClassMute
+    var notchProgress: NotchProgress
     var dictionary: DictionaryHub
     var calculator: CalculatorModel
     var translator: TranslatorModel
@@ -182,7 +183,7 @@ struct RootView: View {
                 case .player:
                     NowPlayingTabView(monitor: nowPlaying, controller: miniPlayer)
                 case .sound:
-                    SoundView(panel: sound, master: miniPlayer.systemVolume, notch: miniPlayer.notch, classMute: classMute, school: school)
+                    SoundView(panel: sound, master: miniPlayer.systemVolume, notch: miniPlayer.notch, classMute: classMute, school: school, notchProgress: notchProgress)
                 case .ai:
                     GeminiChatView(chat: gemini)
                 case .ideas:

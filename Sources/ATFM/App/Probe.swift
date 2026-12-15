@@ -183,6 +183,10 @@ enum Probe {
             MainActor.assumeIsolated { probeIdeas() }
             return
         }
+        if let mode = ProcessInfo.processInfo.environment["ATFM_PROBE_NOTCHPROGRESS"] {   // "1" · <file.png> — the line around the notch: which thing gets it, how much is left, how often it moves; the file gets a sheet of the line at several moments
+            MainActor.assumeIsolated { probeNotchProgress(mode) }
+            return
+        }
         if let mode = ProcessInfo.processInfo.environment["ATFM_PROBE_CLASSMUTE"] {   // "1" — the rules walked through made-up school days on an output in memory · "device" — what this Mac's output reports (nothing audible changes)
             MainActor.assumeIsolated { probeClassMute(mode) }
             return
