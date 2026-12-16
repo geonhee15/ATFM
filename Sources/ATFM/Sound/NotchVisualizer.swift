@@ -51,6 +51,7 @@ final class NotchVisualizer {
     @ObservationIgnored private var window: NotchOverlayWindow?
     @ObservationIgnored private var overlay: NotchOverlayView?
     @ObservationIgnored private var geometry: NotchGeometry?
+    @ObservationIgnored private var stretch = NotchStretch()
     @ObservationIgnored private var started = false
     @ObservationIgnored private var displayAsleep = false
     @ObservationIgnored private var policyTimer: Timer?
@@ -435,6 +436,7 @@ final class NotchVisualizer {
             view.settled = { [weak self] in self?.rested() }
             window.contentView = view
             window.setFullScreen(showsInFullScreen)
+            view.stretch = stretch
             self.window = window
             overlay = view
         }
@@ -442,12 +444,20 @@ final class NotchVisualizer {
         window?.orderFrontRegardless()
     }
 
-    /// The window frame and the drawing follow the notch (a display was added, removed or rescaled).
+    /// The title of a new song makes the notch wider for a moment (`NotchTitle`): the bars go out and come back
+    /// with it. Only noted here — the next frame looks at it, if there are frames at all.
+    func stretch(to side: CGFloat, _ move: NotchStretch.Move) {
+        stretch = stretch.next(to: side, move, at: CACurrentMediaTime())
+        overlay?.stretch = stretch
+    }
+
+    /// The window frame and the drawing follow the notch (a display was added, removed or rescaled). The window
+    /// always has room for the notch at its widest, so that it never has to change while the bars move.
     private func place() {
         guard let geometry, let window, let overlay else { window?.orderOut(nil); return }
-        let margin = NotchOverlayView.margin
-        let frame = NSRect(x: geometry.rect.minX - margin, y: geometry.rect.minY - margin,
-                           width: geometry.rect.width + margin * 2, height: geometry.rect.height + margin)
+        let margin = NotchOverlayView.margin, beside = margin + NotchOverlayView.widest
+        let frame = NSRect(x: geometry.rect.minX - beside, y: geometry.rect.minY - margin,
+                           width: geometry.rect.width + beside * 2, height: geometry.rect.height + margin)
         if window.frame != frame { window.setFrame(frame, display: false) }
         overlay.frame = NSRect(origin: .zero, size: frame.size)
         applyLook()
@@ -455,7 +465,7 @@ final class NotchVisualizer {
 
     private func applyLook() {
         guard let geometry, let overlay else { return }
-        overlay.configure(geometry: geometry, origin: CGPoint(x: NotchOverlayView.margin, y: NotchOverlayView.margin),
+        overlay.configure(geometry: geometry, origin: CGPoint(x: NotchOverlayView.margin + NotchOverlayView.widest, y: NotchOverlayView.margin),
                           look: style == .bars ? .bars : .wave,
                           color: CGColor(srgbRed: paint.r, green: paint.g, blue: paint.b, alpha: 1),
                           rainbow: rainbow, scale: size)
@@ -553,6 +563,10 @@ final class NotchVisualizer {
             time += 1.0 / 60
         }
     }
+
+    /// Debug: the overlay's window, for a picture of it together with the song's title; how far it is pulled out.
+    var debugWindowNumber: Int? { window.flatMap { $0.isVisible ? $0.windowNumber : nil } }
+    var debugPulled: CGFloat { overlay?.pulled ?? 0 }
 
     /// Debug: the overlay as the window server shows it (own-window capture, no screen recording permission;
     /// blank while the screen is locked) — or, with ATFM_SNAPSHOT_OFFSCREEN=1, the same shapes painted without

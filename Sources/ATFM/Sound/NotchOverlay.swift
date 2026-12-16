@@ -49,6 +49,8 @@ final class NotchOverlayView: NSView {
     static let reach: CGFloat = 20
     /// Room around the notch that the window needs for the largest size.
     static let margin: CGFloat = 44
+    /// How far the notch can be pulled out on each side (the title of a new song): the window leaves room for it.
+    static let widest: CGFloat = NotchTitleStage.wing
     private static let spacing: CGFloat = 5
     /// A bar is two round-ended strokes: a wide faint one under a narrow solid one reads as a glow.
     private static let barCoats: [(width: CGFloat, alpha: CGFloat)] = [(8, 0.24), (3, 1)]
@@ -60,6 +62,13 @@ final class NotchOverlayView: NSView {
 
     private var samples: [NotchGeometry.Sample] = []
     private var values: [CGFloat] = []
+    private var geometry: NotchGeometry?
+    private var origin = CGPoint.zero
+    /// The distance between two bars, which stays the same when the notch is pulled out: there are more of them then.
+    private var pitch: CGFloat = NotchOverlayView.spacing
+    /// How far the outline the bars stand on is pulled out on each side right now, and how it gets there.
+    private(set) var pulled: CGFloat = 0
+    var stretch = NotchStretch()
     private var look: Look = .bars
     private var color = CGColor(red: 0.24, green: 0.49, blue: 0.95, alpha: 1)
     private var rainbow = false
@@ -77,7 +86,8 @@ final class NotchOverlayView: NSView {
 
     /// Everything that is shown; hidden while there is nothing to show.
     private let stage = CALayer()
-    /// Bars: for each coat, one layer per sample.
+    /// Bars: for each coat, as many layers as there are samples when the notch is pulled out all the way. The
+    /// middle one belongs to the middle sample; the ones at both ends that are not needed are hidden.
     private var bars: [[CALayer]] = []
     /// Wave: the glow, the body and the rim.
     private let shapes = (0..<3).map { _ in CAShapeLayer() }
@@ -104,15 +114,44 @@ final class NotchOverlayView: NSView {
     /// `origin` is the notch's lower-left corner in this view.
     func configure(geometry: NotchGeometry, origin: CGPoint, look: Look, color: CGColor, rainbow: Bool, scale: CGFloat) {
         let count = max(9, Int(geometry.outlineLength / Self.spacing) | 1)      // odd: one bar in the very middle
-        samples = geometry.samples(count: count, origin: origin)
-        if values.count != samples.count { values = [CGFloat](repeating: 0, count: samples.count) }
-        span = origin.x...(origin.x + geometry.rect.width)
+        pitch = geometry.outlineLength / CGFloat(count - 1)
+        self.geometry = geometry
+        self.origin = origin
+        pulled = min(Self.widest, stretch.width(at: CACurrentMediaTime()))
+        follow()
         self.look = look
         self.color = color
         self.rainbow = rainbow
         self.scale = scale
         build()
         show()
+    }
+
+    /// Puts the samples on the outline as it is now. Each bar keeps its value; one that comes in at an end starts
+    /// with the value of the one that was there.
+    private func follow() {
+        guard let geometry else { return }
+        let outline = geometry.widened(by: pulled)
+        let corner = CGPoint(x: origin.x - pulled, y: origin.y)
+        samples = outline.samples(pitch: pitch, origin: corner)
+        span = corner.x...(corner.x + outline.rect.width)
+        let more = (samples.count - values.count) / 2
+        if values.isEmpty || (samples.count - values.count) % 2 != 0 {
+            values = [CGFloat](repeating: 0, count: samples.count)
+        } else if more > 0 {
+            values = [CGFloat](repeating: values[0], count: more) + values + [CGFloat](repeating: values[values.count - 1], count: more)
+        } else if more < 0 {
+            values = Array(values[(-more)..<(values.count + more)])
+        }
+    }
+
+    /// The outline is pulled out to `width` on each side; the layers are moved along with it.
+    func pull(to width: CGFloat) {
+        let width = min(Self.widest, max(0, width))
+        guard width != pulled, geometry != nil else { return }
+        pulled = width
+        follow()
+        arrange()
     }
 
     override func viewDidChangeBackingProperties() {
@@ -163,11 +202,18 @@ final class NotchOverlayView: NSView {
     func debugShownColor() -> String {
         let shown: CGColor?
         switch look {
-        case .bars: shown = bars.last?.first.flatMap { ($0.presentation() ?? $0).backgroundColor }
+        case .bars: shown = bars.last.flatMap { $0[$0.count / 2] }.flatMap { ($0.presentation() ?? $0).backgroundColor }
         case .wave: shown = (shapes[1].presentation() ?? shapes[1]).fillColor
         }
         guard let parts = shown?.converted(to: CGColorSpace(name: CGColorSpace.sRGB)!, intent: .defaultIntent, options: nil)?.components, parts.count >= 3 else { return "nothing" }
         return String(format: "#%02X%02X%02X", Int((parts[0] * 255).rounded()), Int((parts[1] * 255).rounded()), Int((parts[2] * 255).rounded()))
+    }
+
+    /// Debug: how many bars are showing, and how far the outermost feet are from the middle of the notch.
+    func debugShownBars() -> (bars: Int, left: CGFloat, right: CGFloat) {
+        let feet = (bars.last ?? []).filter { !$0.isHidden }.map(\.position.x)
+        let middle = origin.x + (geometry?.rect.width ?? 0) / 2
+        return (feet.count, (feet.min() ?? middle) - middle, (feet.max() ?? middle) - middle)
     }
 
     // MARK: Animation
@@ -202,6 +248,7 @@ final class NotchOverlayView: NSView {
         let now = link.targetTimestamp
         let dt = lastTime == 0 ? 1.0 / 60 : min(1.0 / 15, max(1.0 / 240, now - lastTime))
         lastTime = now
+        pull(to: stretch.width(at: now))
         advance(spectrum: spectrum?(dt) ?? [], dt: dt)
         if tallest < 0.012 {
             quiet += dt
@@ -307,24 +354,23 @@ final class NotchOverlayView: NSView {
         switch look {
         case .bars:
             // A round-ended stroke from `inset` inside the outline to the bar's length outside it is a layer
-            // with half its width as corner radius, standing on its end along the normal. Only its height changes.
+            // with half its width as corner radius, standing on its end along the normal (`arrange`). Only its
+            // height changes, unless the notch is being pulled out.
+            let length = geometry?.widened(by: Self.widest).outlineLength ?? 0
+            let most = max(samples.count, 2 * NotchGeometry.pointsPerSide(length: length, pitch: pitch) + 1)
             bars = Self.barCoats.map { coat in
-                samples.map { sample in
+                (0..<most).map { _ in
                     let bar = CALayer()
-                    let back = Self.inset + coat.width / 2
                     bar.anchorPoint = CGPoint(x: 0.5, y: 0)
-                    bar.position = CGPoint(x: sample.point.x - sample.normal.dx * back, y: sample.point.y - sample.normal.dy * back)
-                    bar.setAffineTransform(CGAffineTransform(rotationAngle: atan2(sample.normal.dy, sample.normal.dx) - .pi / 2))
                     bar.cornerRadius = coat.width / 2
-                    bar.backgroundColor = tint(at: sample.point.x).copy(alpha: coat.alpha)
+                    bar.backgroundColor = color.copy(alpha: coat.alpha)
                     bar.isHidden = true
                     stage.addSublayer(bar)
                     return bar
                 }
             }
         case .wave:
-            // One colour: the shapes are filled with it. Rainbow: the gradient, drawn once, shows through them.
-            let picture = rainbow ? rainbowPicture(pixels: pixels) : nil
+            // One colour: the shapes are filled with it. Rainbow: the gradient (`arrange`) shows through them.
             for (index, shape) in shapes.enumerated() {
                 let alpha = index < Self.waveCoats.count ? Self.waveCoats[index].alpha : 1
                 let paint = rainbow ? CGColor(gray: 0, alpha: 1) : color.copy(alpha: alpha)
@@ -343,7 +389,6 @@ final class NotchOverlayView: NSView {
                 if rainbow {
                     let sheet = sheets[index]
                     sheet.frame = bounds
-                    sheet.contents = picture
                     sheet.opacity = Float(alpha)
                     sheet.mask = shape
                     stage.addSublayer(sheet)
@@ -351,6 +396,38 @@ final class NotchOverlayView: NSView {
                     stage.addSublayer(shape)
                 }
             }
+        }
+        arrange()
+    }
+
+    /// The layer that belongs to the first sample: the samples sit in the middle of the layers there are.
+    private var firstBar: Int { max(0, ((bars.first?.count ?? 0) - samples.count) / 2) }
+
+    /// What depends on where the outline is: the foot and the direction of each bar, and the rainbow's ends.
+    private func arrange() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        switch look {
+        case .bars:
+            let first = firstBar
+            for (coat, layers) in zip(Self.barCoats, bars) {
+                let back = Self.inset + coat.width / 2
+                for (index, bar) in layers.enumerated() {
+                    guard samples.indices.contains(index - first) else {
+                        if !bar.isHidden { bar.isHidden = true }
+                        continue
+                    }
+                    let sample = samples[index - first]
+                    bar.position = CGPoint(x: sample.point.x - sample.normal.dx * back, y: sample.point.y - sample.normal.dy * back)
+                    bar.setAffineTransform(CGAffineTransform(rotationAngle: atan2(sample.normal.dy, sample.normal.dx) - .pi / 2))
+                    if rainbow { bar.backgroundColor = tint(at: sample.point.x).copy(alpha: coat.alpha) }
+                }
+            }
+        case .wave:
+            guard rainbow else { return }
+            let picture = rainbowPicture(pixels: window?.backingScaleFactor ?? 2)
+            for sheet in sheets { sheet.contents = picture }
         }
     }
 
@@ -373,8 +450,10 @@ final class NotchOverlayView: NSView {
         guard !isBlank else { return }
         switch look {
         case .bars:
+            let first = firstBar
             for (coat, layers) in zip(Self.barCoats, bars) {
-                for (index, bar) in layers.enumerated() {
+                for index in samples.indices where layers.indices.contains(index + first) {
+                    let bar = layers[index + first]
                     let length = barLength(index)
                     if bar.isHidden != (length == nil) { bar.isHidden = length == nil }
                     if let length { bar.bounds = CGRect(x: 0, y: 0, width: coat.width, height: Self.inset + length + coat.width) }

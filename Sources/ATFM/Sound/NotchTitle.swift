@@ -51,9 +51,8 @@ final class NotchTitleStage {
     /// The artist's colour: the one there is most of on the cover, when there is a cover.
     var accent: Color?
     var notch = CGSize(width: 185, height: 32)
-    /// How wide each side is when open.
-    var left: CGFloat = 0
-    var right: CGFloat = 0
+    /// How wide each side is when open — the same on both, so that the strip stays centred on the notch.
+    var side: CGFloat = 0
     var open = false
 
     static let titleFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
@@ -65,22 +64,23 @@ final class NotchTitleStage {
     /// The most one side can take: what the window leaves room for.
     static let wing: CGFloat = 10 + coverSize + 7 + titleLimit + 10
 
-    /// The two sides for a title and an artist: the cover and the title to the left of the notch, the artist to
-    /// the right. Without an artist the right side is only a rounded end.
-    static func widths(title: String, artist: String) -> (left: CGFloat, right: CGFloat) {
+    /// How wide both sides have to be for a title and an artist: what the fuller one needs. The cover and the title
+    /// go to the left of the notch and the artist to the right; without an artist the cover is alone on the left and
+    /// the title takes the right, so that neither side is an empty black bar.
+    static func side(title: String, artist: String) -> CGFloat {
         func width(_ text: String, _ font: NSFont, _ limit: CGFloat) -> CGFloat {
             min(limit, ceil(NSAttributedString(string: text, attributes: [.font: font]).size().width) + 1)
         }
-        let left = 10 + coverSize + 7 + width(title, titleFont, titleLimit) + 10
-        let right = artist.isEmpty ? 14 : 10 + width(artist, artistFont, artistLimit) + 12
-        return (left, right)
+        let title = width(title, titleFont, titleLimit)
+        if artist.isEmpty { return 10 + title + 12 }
+        return max(10 + coverSize + 7 + title + 10, 10 + width(artist, artistFont, artistLimit) + 12)
     }
 
     func set(title: String, artist: String, cover: NSImage?) {
         self.title = title
         self.artist = artist
         setCover(cover)
-        (left, right) = Self.widths(title: title, artist: artist)
+        side = Self.side(title: title, artist: artist)
     }
 
     func setCover(_ image: NSImage?) {
@@ -90,48 +90,59 @@ final class NotchTitleStage {
     }
 }
 
-/// The strip itself: the notch seems to grow sideways — black, as tall as the housing, with the cover and the
-/// title on its left and the artist on its right.
+/// The strip itself: the notch seems to grow sideways, equally far on both sides — black, as tall as the housing,
+/// with the cover and the title at its left end and the artist at its right end.
 struct NotchTitleView: View {
     var stage: NotchTitleStage
 
     var body: some View {
         HStack(spacing: 0) {
-            side(width: stage.left, edge: .leading) {
+            side(.leading) {
                 HStack(spacing: 7) {
                     cover
-                    Text(stage.title)
-                        .font(Font(NotchTitleStage.titleFont as CTFont))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                    if !stage.artist.isEmpty { title }
                 }
                 .padding(.leading, 10)
                 .padding(.trailing, 10)
             }
             .frame(width: NotchTitleStage.wing, alignment: .trailing)
             Color.black.frame(width: stage.notch.width)
-            side(width: stage.right, edge: .trailing) {
-                Text(stage.artist)
-                    .font(Font(NotchTitleStage.artistFont as CTFont))
-                    .foregroundStyle(stage.accent ?? Color.white.opacity(0.7))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .padding(.leading, 10)
-                    .padding(.trailing, 12)
+            side(.trailing) {
+                Group {
+                    if stage.artist.isEmpty {
+                        title
+                    } else {
+                        Text(stage.artist)
+                            .font(Font(NotchTitleStage.artistFont as CTFont))
+                            .foregroundStyle(stage.accent ?? Color.white.opacity(0.7))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+                .padding(.leading, 10)
+                .padding(.trailing, 12)
             }
             .frame(width: NotchTitleStage.wing, alignment: .leading)
         }
         .frame(height: stage.notch.height)
     }
 
-    /// One side: laid out at its full width and held against the notch, so that what opens is a window onto it —
-    /// the part next to the notch shows first.
-    private func side<Content: View>(width: CGFloat, edge: HorizontalEdge, @ViewBuilder content: () -> Content) -> some View {
+    private var title: some View {
+        Text(stage.title)
+            .font(Font(NotchTitleStage.titleFont as CTFont))
+            .foregroundStyle(.white)
+            .lineLimit(1)
+            .truncationMode(.tail)
+    }
+
+    /// One side: what it says sits at its outer end (room to spare is next to the notch, where it reads as a wider
+    /// notch), laid out at full width and held against the notch, so that what opens is a window onto it.
+    private func side<Content: View>(_ edge: HorizontalEdge, @ViewBuilder content: () -> Content) -> some View {
         let toNotch: Alignment = edge == .leading ? .trailing : .leading
+        let outward: Alignment = edge == .leading ? .leading : .trailing
         return content()
-            .frame(width: width, height: stage.notch.height, alignment: toNotch)
-            .frame(width: stage.open ? width : 0, height: stage.notch.height, alignment: toNotch)
+            .frame(width: stage.side, height: stage.notch.height, alignment: outward)
+            .frame(width: stage.open ? stage.side : 0, height: stage.notch.height, alignment: toNotch)
             .background(Color.black)
             .clipShape(UnevenRoundedRectangle(cornerRadii: RectangleCornerRadii(bottomLeading: edge == .leading ? 11 : 0, bottomTrailing: edge == .trailing ? 11 : 0)))
     }
@@ -158,7 +169,8 @@ struct NotchTitleView: View {
 /// and artist. It follows whatever the mini player follows (`NowPlayingMonitor`).
 ///
 /// What runs when: nothing but one observation on the track while it is switched on — no timer, no window.
-/// A new song puts up one small window for about three seconds and takes it away again.
+/// A new song puts up one small window for about three seconds and takes it away again. If the visualizer is
+/// moving, it is told to go out and back with the strip (`NotchVisualizer.stretch`).
 @MainActor
 @Observable
 final class NotchTitle {
@@ -191,7 +203,9 @@ final class NotchTitle {
 
     /// A song change arrives in pieces (the title, then the cover): wait this long for them.
     static let settleTime: TimeInterval = 0.6
+    /// The motion itself is in `NotchStretch.Move`: the visualizer's bars go the same way.
     static let openTime: TimeInterval = 0.42
+    static let changeTime: TimeInterval = 0.25
     static let holdTime: TimeInterval = 2.2
     static let closeTime: TimeInterval = 0.28
     private static let key = "notchTitleEnabled"
@@ -331,12 +345,14 @@ final class NotchTitle {
         let wasOpen = stage.open
         let still = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         if wasOpen {
-            withAnimation(still ? nil : .easeInOut(duration: 0.25)) { stage.set(title: title, artist: artist, cover: cover) }
+            let move: NotchStretch.Move = still ? .jump : .change
+            withAnimation(move.animation) { stage.set(title: title, artist: artist, cover: cover) }
+            if !headless { notch?.stretch(to: stage.side, move) }
         } else {
             stage.set(title: title, artist: artist, cover: cover)
         }
-        trace?(String(format: "show #%d: title %d chars · artist %d chars · cover %d → sides %.0f + %.0f pt%@", debugShown, title.count, artist.count,
-                      cover != nil ? 1 : 0, stage.left, stage.right, wasOpen ? " (was open)" : ""))
+        trace?(String(format: "show #%d: title %d chars · artist %d chars · cover %d → %.0f pt on each side%@", debugShown, title.count, artist.count,
+                      cover != nil ? 1 : 0, stage.side, wasOpen ? " (was open)" : ""))
         if !isShowing { isShowing = true }
         if !headless {
             if window == nil {
@@ -354,9 +370,12 @@ final class NotchTitle {
         }
         if !wasOpen {
             // On the next turn of the run loop, so that the closed strip is on screen first and has somewhere to open from.
-            DispatchQueue.main.async { [stage] in
+            let move: NotchStretch.Move = still ? .jump : .open
+            DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
-                    withAnimation(still ? nil : .spring(response: Self.openTime, dampingFraction: 0.84)) { stage.open = true }
+                    guard let self, self.isShowing else { return }       // taken away again in between
+                    withAnimation(move.animation) { self.stage.open = true }
+                    if !self.headless { self.notch?.stretch(to: self.stage.side, move) }
                 }
             }
         }
@@ -370,7 +389,9 @@ final class NotchTitle {
         leaving?.cancel()
         guard isShowing || stage.open else { return }
         let still = !animated || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        withAnimation(still ? nil : .easeIn(duration: Self.closeTime)) { stage.open = false }
+        let move: NotchStretch.Move = still ? .jump : .close
+        withAnimation(move.animation) { stage.open = false }
+        if !headless { notch?.stretch(to: 0, move) }
         let finish = { [weak self] in
             guard let self else { return }
             self.window?.orderOut(nil)
@@ -404,9 +425,13 @@ final class NotchTitle {
     /// while the screen is locked).
     func debugCapture(to path: String) {
         guard let window else { NSLog("ATFM notch title: no window to capture"); return }
-        NSLog("ATFM notch title: window %@ level %d visible %d · open %d · sides %.0f + %.0f", NSStringFromRect(window.frame), window.level.rawValue,
-              window.isVisible ? 1 : 0, stage.open ? 1 : 0, stage.left, stage.right)
-        guard let image = CGWindowListCreateImage(.null, .optionIncludingWindow, CGWindowID(window.windowNumber), [.boundsIgnoreFraming, .bestResolution]),
+        NSLog("ATFM notch title: window %@ level %d visible %d · open %d · %.0f pt on each side · visualizer pulled out %.1f pt", NSStringFromRect(window.frame), window.level.rawValue,
+              window.isVisible ? 1 : 0, stage.open ? 1 : 0, stage.side, notch?.debugPulled ?? 0)
+        // Our own windows only, front to back: the strip, then the visualizer's bars.
+        let numbers = [window.isVisible ? window.windowNumber : nil, notch?.debugWindowNumber].compactMap { $0 }
+        var pointers = numbers.map { UnsafeRawPointer(bitPattern: UInt($0)) }
+        guard let list = CFArrayCreate(nil, &pointers, pointers.count, nil),
+              let image = CGImage(windowListFromArrayScreenBounds: .null, windowArray: list, imageOption: [.boundsIgnoreFraming, .bestResolution]),
               let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else { NSLog("ATFM notch title: capture failed"); return }
         try? data.write(to: URL(fileURLWithPath: path))
         NSLog("ATFM notch title: still %d × %d px written", image.width, image.height)
