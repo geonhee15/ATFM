@@ -148,7 +148,7 @@ enum ClaudeAPI {
 
     /// No cookies, no cache, and no limit on the whole exchange — only on silence: the API keeps a stream alive
     /// with pings while the model thinks, so five quiet minutes mean the connection is gone.
-    private static let session: URLSession = {
+    static let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 300
         configuration.timeoutIntervalForResource = 24 * 3600

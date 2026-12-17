@@ -2,7 +2,7 @@
 
 맥을 쓰면서 "이거 하나 더 있었으면…" 싶었던 기능들을 메뉴 막대 앱 하나에 모아가는 프로젝트입니다.
 클립보드 기록으로 시작해서 체크리스트 · 메모(미니 메모·스토리보드) · 시스템/네트워크 모니터 · 빠른 동작 · 빠른 툴(화면 OCR·스포이드) ·
-쇼츠 자동 스크롤 · 오토클릭 · 파일 변환/다운로드 · 오디오 편집기 · 미니 플레이어 · 간편 AI · 아이디어 공장까지, 탭 하나씩 늘려가고 있습니다.
+쇼츠 자동 스크롤 · 오토클릭 · 파일 변환/다운로드 · 오디오 편집기 · 미니 플레이어 · 간편 AI · 아이디어 공장 · 화면을 보고 먼저 도와주는 ATFM Assistant까지, 탭 하나씩 늘려가고 있습니다.
 
 ## 스크린샷
 
@@ -49,6 +49,9 @@
     <td align="center"><img src="docs/screenshots/audio.png" width="230"><br><b>오디오 편집기</b><br><sub>파형에서 자르기 · 배속 · 볼륨/페이드 · 형식 변환</sub></td>
     <td align="center"><img src="docs/screenshots/autoclick.png" width="230"><br><b>오토클릭</b><br><sub>간격 · 버튼 · 위치 · 반복 · ⌘⌥⇧A</sub></td>
     <td align="center"><img src="docs/screenshots/ideas.png" width="230"><br><b>아이디어 공장</b><br><sub>Claude가 하나씩 · 메뉴 막대에서 ✓ / ✗ (샘플)</sub></td>
+  </tr>
+  <tr>
+    <td align="center" colspan="3"><img src="docs/screenshots/assistant.png" width="690"><br><b>ATFM Assistant</b><br><sub>막힌 것 같으면 "도와줄게" → "지금 상황 보니까 … 같은데 맞아?" → 답 (샘플)</sub></td>
   </tr>
 </table>
 
@@ -411,6 +414,33 @@
   - 화면이 잠겼거나 꺼져 있을 때, 10분 넘게 손대지 않았을 때(끌 수 있음)는 아이디어를 만들지 않음 — 볼 사람이 없으면 요청도 비용도 없음
   - 공장마다 요청 횟수와 정가 기준 추정 비용을 보여 줌. API 키는 로그인 키체인에, 공장과 보관함은 이 Mac에만 저장(`idea-factories.json`)
 
+- **ATFM Assistant** 탭: 화면을 조용히 지켜보다가 막힌 것 같을 때만 말을 거는 도우미. 아이디어 공장에 넣은 **Claude API 키**를 같이 씁니다
+  - **불러내기**: **⌘F1**이면 지금 화면을 보고 바로 "지금 상황 보니까 ___ 같은데 맞아?"로 시작. 상시 감시 중에 Claude가 스스로 나설 때는
+    오른쪽 위에 "도와줄게" 카드(응 / 아니)가 먼저 뜨고, 아니면 사라지고 응이면 같은 질문으로 커짐. 입력칸에 더 설명하거나, 아니를 누르고
+    상황을 직접 적어도 됨. 스스로 나선 카드는 키보드 입력을 가로채지 않고, 답이 없으면 25초 뒤 조용히 사라짐
+  - **모델은 Claude가 고름**: 화면 훑어보기는 Sonnet 5.5, 도움말은 상황을 본 Claude가 Sonnet 5.5 · Opus 5.5 · Fable 5.2 중에서 고르고 대화 도중에도
+    스스로 바꿈. 카드 위에 지금 모델과 이 대화의 추정 비용이 보임
+  - **할 수 있는 것**: 웹 검색 · 링크 읽기, 화면 다시 보기, 지난 노트 찾기, 기억하기, 체크리스트에 추가. 첨부는 이미지 · 영상 · PDF · 글 파일 ·
+    화면 일부 · 클립보드(⊕ 메뉴, 끌어다 놓기, ⌘V). 영상은 소리 없이 장면 사진 최대 12장으로 바꿔 보냄
+  - **대신 해 주기**(마우스 · 키보드): 직접 부탁했을 때만, 무엇을 할지 보여 주고 **허락**을 눌러야 시작. 하는 동안 마우스나 키보드를 건드리면 바로
+    멈추고, 최대 40단계. 비밀번호 칸 · 확인 창 · 시스템 설정 · 비밀번호 앱이 나오면 멈추고, 결제 · 보내기 · 지우기는 하지 않도록 지시해 둠.
+    손쉬운 사용 권한 필요
+  - **언제 볼까**(`WatchSense`): 10초마다 손이 쉬는 시간과 맨 앞 앱만 확인(요청 없음). 손이 40초 멈추거나, 앱을 1분에 7번 넘게 오가거나, 정해 둔 간격
+    (1 · 3 · 5 · 10분)이 되면 화면을 한 번 봄. 어떤 경우에도 1분에 한 번까지, 3분 넘게 자리를 비우면 쉼, 화면이 그대로면 보내지 않음
+  - **응 / 아니로 배우기**(`HelpPolicy`): Claude가 스스로 나선 제안의 답만 배움(⌘F1은 제외, 답하지 않은 것도 제외). 도움 종류 · 계기(멈춤 · 앱 오가기 등) · 앱마다
+    무게를 두는 작은 로지스틱 모델이 "지금 말을 걸까"를 정하고, 답마다 바로 고침. 아니가 이어지면 15분 → 2시간까지 쉬는 시간이 길어지고, 애매한
+    때도 가끔 물어봐서(12%) 바뀐 마음을 다시 배움. 지금까지의 답은 글로도 Claude에게 전해짐
+  - **기억**(`~/Library/Application Support/ATFM/Assistant/`): 감시한 날마다 날짜와 제목이 붙은 노트 하나(`days/2026-12-17.md`)에 시각별로 무엇을 했는지
+    쌓이고, 하루가 지나면 Claude가 정리해서 나에 대해 · 일하는 방식 · 하고 있는 일 · 도움 기준 · 해결한 것들 다섯 파일로 나눔. `MEMORY.md`가 전부를
+    가리키는 첫 장. 전부 평범한 마크다운이라 직접 고쳐도 되고, 고쳐 쓰기 전 내용은 `backup/`에 남음. 폴더는 본인만 열 수 있음(700)
+  - **끄고 켜기**: **⌘F9**(또는 탭 · 메뉴 막대 우클릭). 1시간 동안 손대지 않으면 저절로 꺼짐(잠자기 시간 포함). 처음에는 꺼져 있음
+  - **보내는 것과 보내지 않는 것**: 감시 중에는 화면 사진이 Anthropic API로 전송됨. 사진은 맥에 저장하지 않음. 메신저(카카오톡 · 메시지 · Discord ·
+    Telegram · WhatsApp · LINE)는 처음부터 제외 목록에 있고 앱을 더할 수 있음. 비밀번호 앱 · 시크릿 창 · 비밀번호 입력 중 · 잠긴 화면은 언제나 보지 않음.
+    제외한 앱의 창은 다른 앱을 볼 때도 사진에서 빠짐
+  - **비용**: 감시에는 하루 한도(기본 $1, $0.5 ~ $5 또는 없음)가 있어서 넘으면 다음 날까지 쉼. ⌘F1로 부른 도움은 한도와 상관없이 됨. 금액은 정가 기준 추정
+  - F1 · F9가 밝기 · 다음 곡으로 잡힌 키보드에서도 ⌘와 함께면 그대로 됨(손쉬운 사용 권한이 있을 때만 · 없으면 fn도 함께).
+    이때 ⌘ + 밝기 내리기의 원래 기능(외장 모니터 미러링 전환)은 대신 가로챔. 조합은 탭에서 바꿀 수 있음
+
 데이터는 `~/Library/Application Support/ATFM/clipboard.sqlite` 에 SQLite로 저장됩니다.
 
 ## 가볍게 돌아가도록
@@ -438,6 +468,8 @@
 - 아이디어 공장은 생각하는 동안 HTTPS 스트림 하나, 쉬는 동안 타이머 하나가 전부입니다(폴링 없음). 메뉴 막대에 뜰 때만 디스플레이 링크가 돌고
   (열기 0.55초 → 전구 1.6초 → 닫기 0.45초), 긴 글이 흐를 때는 한 번 조판해 둔 글자 칸만 30fps로 다시 그림 — 릴리스 빌드에서 잰 값으로
   아이디어 하나를 20초 띄우는 데 CPU 약 0.2초, 340pt를 흐르는 약 10초 동안은 코어 하나의 약 3%(조판을 매번 할 때는 약 6.5%)
+- ATFM Assistant는 켜 둔 동안 10초에 한 번 손이 쉬는 시간과 맨 앞 앱만 확인하고(한 번에 약 0.15 ms), 화면은 볼 이유가 있을 때만 찍습니다(한 장에
+  약 0.1 ~ 0.2초). 꺼 두면 타이머도 없습니다
 - 자동 스크롤은 브라우저 목록을 프로세스 목록 한 번으로 구하고, 바뀐 게 없으면 관찰 가능한 값을 다시 쓰지 않습니다
 - 캐시 상한: 앱 아이콘 400개, 가사 기억 80곡, 클립보드 썸네일 400개(NSCache)
 - 릴리스 빌드는 `-O -wmo -dead_strip`(모듈 전체 최적화 + 안 쓰는 코드 제거). 유휴(말풍선 닫힘) CPU 약 0.4%, 스레드 7개
@@ -492,6 +524,9 @@ Xcode가 있다면 `Package.swift` 를 열어서 빌드해도 됩니다.
 | `ATFM_DEBUG_CLAUDE_URL=http://127.0.0.1:<포트>` (+`ATFM_DEBUG_DATA_DIR`) | Claude API 대신 이 Mac의 대역 서버로 요청합니다(루프백 주소만, 스크래치 데이터일 때만). `ATFM_DEBUG_CLAUDE_KEY`가 가짜 키, `ATFM_DEBUG_IDEAS_RUN=1`이 루프의 한 줄 한 줄(요청 · 토큰 · 생각 시간 · 표시 · 답 · 프로세스 CPU)을 로그로, `ATFM_DEBUG_IDEAS_ANSWER=approve,reject,open,none`이 차례대로 ✓ ✗ 클릭을 대신하고, `ATFM_DEBUG_IDEAS_THINK` · `ATFM_DEBUG_IDEAS_HOLD`가 최소 생각 시간 · 머무는 시간(초)을 바꿉니다. 스크래치 실행은 실제 키를 읽지 않고 알림음도 내지 않습니다 |
 | `ATFM_DEBUG_IDEAS_SAMPLE=1` (+`ATFM_DEBUG_IDEAS_OPEN=1`, `ATFM_DEBUG_IDEAS_DRAFT="키워드"`) | 아이디어 공장 탭을 가짜 공장 둘로 채웁니다(스냅샷용). OPEN은 첫 공장의 보관함을 펼치고, DRAFT는 그 키워드로 "공장을 만들까요?" 카드를 띄웁니다. `ATFM_DEBUG_IDEAS_PLAN="open:4,ask:1,wait:2,error:6"`은 첫 공장의 그 번호 아이디어 밑에 계획 영역을 펼칩니다(wait는 쓰는 중, error는 실패한 모습 — 요청은 없음) |
 | `ATFM_DEBUG_IDEAS_GROW="plan:4,send:2,step:4,clear:4"` (+`ATFM_DEBUG_DATA_DIR`) | "키우기"를 마우스 없이 차례로 실행합니다(첫 공장의 아이디어 번호로) — plan은 계획 요청(`ATFM_DEBUG_CLAUDE_URL`의 대역 서버가 있을 때만 나감), send는 아이디어를 "언젠가"로, step은 첫걸음을 오늘 할 일로, clear는 계획 지우기. `ATFM_DEBUG_IDEAS_RUN=1`과 함께면 단계마다 "ATFM ideas: grow …"가 남고, 체크리스트도 지정 폴더의 것만 씀 |
+| `ATFM_PROBE_ASSISTANT=1\|eye ATFM --probe` | ATFM Assistant의 판단하는 부분을 **화면도 요청도 없이** 검사합니다 — 언제 볼지(가짜 하루), 응 / 아니로 배우기, 기억 파일, 단축키 이름, 미디어 키. `eye`는 화면 기록 권한이 이미 있을 때만 실제 화면을 메모리에서 한 번 찍어 크기 · 시간 · 밝기 단계 수만 출력합니다(저장 · 전송 없음) |
+| `ATFM_DEBUG_ASSISTANT=fill\|card:<단계>` (+`ATFM_DEBUG_DATA_DIR`, `ATFM_DEBUG_ASSISTANT_CARD=<png>`) | 탭을 가짜 기록으로 채우거나, 카드를 그 단계(looking · offer · guess · words · blind · talk · thinking · permission · problem)로 화면 밖에 그려 저장합니다. `card:offer,frames`는 커지는 장면 12장, `card:offer,hittest`는 투명한 부분의 클릭이 통과하는지 |
+| `ATFM_DEBUG_ASSISTANT_PLAY="watch;look:stall;yes;right:;say:글;no;tidy"` (+`ATFM_DEBUG_CLAUDE_URL`, `ATFM_DEBUG_DATA_DIR`) | 감시부터 대화 · 첨부 · 컴퓨터 조작(연습 모드, 실제 입력 없음) · 정리까지를 대역 서버로 차례로 실행하고 단계마다 상태를 로그로 남깁니다. 화면은 가짜 그림을 씁니다 |
 | `ATFM_DEBUG_IDEAS_ASK="아이디어\|또 하나"` (+`ATFM_DEBUG_TICKER_DIR`) | 메뉴 막대의 질문(전구 + 글자 + ✓ ✗)을 화면 밖에서 단계별로 그려 `ask-N.png`로 저장하고, ✓ ✗의 위치와 클릭 판정을 로그로 남깁니다 |
 | `ATFM_DEBUG_SCHOOL_SAMPLE=1` | "학교 시간 알림"을 캘린더 대신 가짜 블록 스케줄 하루로 돌립니다 (캘린더 권한 없이, 스냅샷용). `ATFM_DEBUG_SCHOOL_NOW="09:56"`(또는 `"2026-12-03 09:56"`)로 시계를 그 시각에 맞추고, `ATFM_DEBUG_SCHOOL_OPEN=today,names,settings`로 카드의 접힌 부분을 펼치고, `ATFM_DEBUG_SCHOOL_RUN=1`로 `ATFM_DEBUG_DATA_DIR` 실행에서도 실제 알림을 돌리며 차례마다 로그를 남깁니다. `ATFM_PROBE_SCHOOL=1\|en\|trace ATFM --probe`는 이름 줄이기 · 하루 구간 · 시각별 문구 · 하루 알림 횟수를 출력 |
 | `ATFM_PROBE_CLASSMUTE=1\|device ATFM --probe` | "수업 중 자동 음소거"의 규칙을 **메모리 안의 가짜 출력**으로 검사합니다 — 가짜 학교 하루를 통째로, 수업 중에 직접 소리를 켠 경우, 원래 음소거였던 경우, 헤드폰, 수업 중 장치 전환, 재생 중이라 되돌리지 못하는 경우, 재시작, 쉬는 날 · 직접 넣은 일정, 붙어 있는 수업, 잠들었다 깸, 헤드폰 구별표. `device`는 이 Mac의 출력이 알려 주는 값(전송 방식 · 음소거 가능 여부, 이름은 빼고)을 찍고 음소거 스위치에 **지금 값 그대로**를 다시 써 봅니다(소리는 바뀌지 않음) |
@@ -536,6 +571,7 @@ Sources/ATFM
 ├── Awake/       절전 방지 (IOPMAssertion, pmset disablesleep)
 ├── AI/          Gemini REST 클라이언트(SSE 스트리밍) + 대화 저장
 ├── Ideas/       아이디어 공장 (ClaudeAPI: Messages API 스트리밍 · IdeaPrompt: 프롬프트/중복 판별 · IdeaPlan: 승인한 아이디어의 세 줄 계획 · IdeaFactoryCenter: 공장 · 보관함 · 가동 루프 · IdeaChime: 합성한 알림음 · KeyVault: 키체인)
+├── Assistant/   ATFM Assistant (ScreenEye: 화면 찍기와 가릴 앱 · WatchSense: 언제 볼까 · HelpPolicy: 응/아니로 배우기 · AssistantMemory: 마크다운 기억 · AssistantSession: 대화와 도구 · AssistantHands: 컴퓨터 조작 · AssistantCard: 카드 창 · AssistantAPI/Prompt · AssistantCenter: 전체 흐름)
 ├── Sound/       사운드 (프로세스 오디오 탭 앱별 볼륨, 좌우 채널/팬, 사운드 필터 효과 체인과 대상 계획(SoundFilterPlan), 노치 비주얼라이저 오버레이, 노치 진행선(NotchProgress), 노치 곡 제목(NotchTitle)과 그 너비의 움직임(NotchStretch), SystemMuteOutput: 기본 출력의 음소거 스위치와 헤드폰 구별)
 ├── Convert/     파일 변환 (ImageIO · ffmpeg · AVFoundation 엔진, 변환 큐) + yt-dlp 다운로더
 ├── NowPlaying/  Now Playing 브리지 클라이언트, 미니 플레이어 패널, LRCLIB 가사

@@ -6,7 +6,7 @@ import Observation
 @Observable
 final class ToolHotkeys {
     enum Action: String, CaseIterable, Identifiable {
-        case captureText, pickColor, chatPrivacy, autoClick
+        case captureText, pickColor, chatPrivacy, autoClick, assistantHelp, assistantWatch
 
         var id: String { rawValue }
 
@@ -16,6 +16,8 @@ final class ToolHotkeys {
             case .pickColor: return "화면 색상 추출"
             case .chatPrivacy: return "채팅 프라이버시 켜기/끄기"
             case .autoClick: return "오토클릭 시작/정지"
+            case .assistantHelp: return "도움 부르기"
+            case .assistantWatch: return "상시 감시 켜기/끄기"
             }
         }
 
@@ -25,6 +27,8 @@ final class ToolHotkeys {
             case .pickColor: return KeyCombo(keyCode: 19, flags: [.command, .shift])     // ⌘⇧2
             case .chatPrivacy: return KeyCombo(keyCode: 11, flags: [.command, .option, .shift])   // ⌘⌥⇧B
             case .autoClick: return KeyCombo(keyCode: 0, flags: [.command, .option, .shift])      // ⌘⌥⇧A
+            case .assistantHelp: return KeyCombo(keyCode: 122, flags: [.command])                 // ⌘F1
+            case .assistantWatch: return KeyCombo(keyCode: 101, flags: [.command])                // ⌘F9
             }
         }
     }
@@ -36,6 +40,8 @@ final class ToolHotkeys {
     @ObservationIgnored var handlers: [Action: () -> Void] = [:]
     /// Makes the bubble the key window so the recorder sees key presses (set by AppDelegate).
     @ObservationIgnored var focusForRecording: (() -> Void)?
+    /// The same shortcuts when an F key arrives as a media key (see MediaKeyShortcuts).
+    @ObservationIgnored let mediaKeys = MediaKeyShortcuts()
     @ObservationIgnored private var registrations: [Action: UInt32] = [:]
     @ObservationIgnored private var monitor: Any?
 
@@ -82,11 +88,20 @@ final class ToolHotkeys {
             }
         }
         message = problems.isEmpty ? nil : problems.joined(separator: "\n")
+        guard ProcessInfo.processInfo.environment["ATFM_DEBUG_DATA_DIR"] == nil else { return }       // a debug run leaves the user's keys alone
+        mediaKeys.onKey = { [weak self] combo in
+            guard let self, self.recording == nil, let action = Action.allCases.first(where: { self.combo(for: $0) == combo }) else { return false }
+            DispatchQueue.main.async { self.handlers[action]?() }
+            return true
+        }
+        mediaKeys.combos = Action.allCases.map(combo(for:))
+        mediaKeys.refresh()             // the permission may have been given since
     }
 
     func unregisterAll() {
         for (_, id) in registrations { HotkeyCenter.shared.unregister(id) }
         registrations.removeAll()
+        mediaKeys.combos = []
     }
 
     // MARK: Editing

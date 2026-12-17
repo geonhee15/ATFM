@@ -183,6 +183,10 @@ enum Probe {
             MainActor.assumeIsolated { probeIdeas(); probeIdeaGrowth() }
             return
         }
+        if let mode = ProcessInfo.processInfo.environment["ATFM_PROBE_ASSISTANT"] {   // "1" — when the assistant looks, offers and learns, on made-up days (no screen, no request) · "eye" — one real picture, in memory only
+            MainActor.assumeIsolated { mode == "eye" ? probeAssistantEye() : probeAssistant() }
+            return
+        }
         if let mode = ProcessInfo.processInfo.environment["ATFM_PROBE_NOTCHTITLE"] {   // "1" · <file.png> — the song title beside the notch: which changes are announced, how wide the strip gets; the file gets a sheet of the strip with made-up songs
             MainActor.assumeIsolated { probeNotchTitle(mode) }
             return

@@ -1,0 +1,412 @@
+import SwiftUI
+
+/// The ATFM Assistant tab: switch the watching on and off, see what it has noted and learnt, and keep an eye
+/// on what it costs. The assistant itself speaks from its own card (`AssistantCardView`).
+struct AssistantView: View {
+    @Bindable var center: AssistantCenter
+    let hotkeys: ToolHotkeys
+    let openKey: () -> Void
+    @State private var memory: [MemoryFile: String] = [:]
+    @State private var showAllNotes = false
+    @State private var confirmForget = false
+    @State private var trusted = true
+    @State private var canSee = true
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        VStack(spacing: 10) {
+            header
+            ScrollView {
+                VStack(spacing: 10) {
+                    if !center.hasKey { keyCard }
+                    if !canSee { permissionCard("화면 기록 권한이 필요해요", "화면을 봐야 도와줄 수 있어요. 허용한 뒤 ATFM을 다시 실행해 주세요.", "Privacy_ScreenCapture") }
+                    watchCard
+                    shortcutCard
+                    if center.lacksAccessibility { permissionCard("대신 조작하려면 손쉬운 사용 권한이 필요해요", "대신 해 달라고 부탁할 때만 써요.", "Privacy_Accessibility") }
+                    notesCard
+                    learningCard
+                    memoryCard
+                    moneyCard
+                    hiddenCard
+                }
+                .padding(.bottom, 4)
+            }
+            .scrollIndicators(.never)
+        }
+        .padding(.horizontal, 20)
+        .onAppear(perform: refresh)
+        .onChange(of: center.memory.revision) { readMemory() }
+    }
+
+    private func refresh() {
+        center.refreshPermissions()
+        trusted = AssistantCenter.scratch || AXIsProcessTrusted()
+        if !AssistantCenter.scratch { hotkeys.mediaKeys.refresh() }         // the permission may have been given since
+        canSee = ScreenEye.isAllowed
+        readMemory()
+    }
+
+    private func readMemory() { memory = Dictionary(uniqueKeysWithValues: MemoryFile.allCases.map { ($0, center.memory.read($0)) }) }
+
+    // MARK: Header
+
+    private var header: some View {
+        HStack(spacing: 8) {
+            Text("ATFM Assistant").font(.system(size: 13, weight: .semibold)).foregroundStyle(.secondary)
+            if center.isWatching {
+                Text("감시 중").font(.system(size: 10, weight: .semibold)).foregroundStyle(Theme.accent)
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(Capsule().fill(Theme.accent.opacity(0.14)))
+            }
+            Spacer()
+            Menu {
+                Button { openKey() } label: { Label("Claude API 키 변경…", systemImage: "key") }
+                Button { NSWorkspace.shared.open(center.memory.prepareFolder()) } label: { Label("기억 폴더 열기", systemImage: "folder") }
+                Divider()
+                Button(role: .destructive) { confirmForget = true } label: { Label("기억과 학습 모두 지우기…", systemImage: "trash") }
+            } label: {
+                Image(systemName: "slider.horizontal.3").font(.system(size: 15, weight: .medium)).foregroundStyle(.secondary)
+                    .frame(width: 26, height: 26).contentShape(Rectangle())
+            }
+            .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+        }
+        .padding(.horizontal, 2)
+    }
+
+    private var keyCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("Claude API 키가 필요해요", systemImage: "key.fill").font(.system(size: 13, weight: .semibold))
+            Text("아이디어 공장과 같은 키를 써요. 거기에 넣으면 여기서도 바로 돼요.").font(.system(size: 11)).foregroundStyle(.secondary)
+            Button("아이디어 공장에서 키 넣기", action: openKey).controlSize(.small)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .card()
+    }
+
+    private func permissionCard(_ title: String, _ detail: String, _ pane: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "lock.shield").font(.system(size: 18)).foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).font(.system(size: 12, weight: .semibold))
+                Text(detail).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 4)
+            Button("설정 열기") {
+                if pane == "Privacy_ScreenCapture" { CGRequestScreenCaptureAccess() }
+                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") { NSWorkspace.shared.open(url) }
+            }
+            .controlSize(.small)
+        }
+        .padding(12)
+        .card()
+    }
+
+    // MARK: Watching
+
+    private var watchCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                Image(systemName: center.isWatching ? "eye.fill" : "eye.slash").font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(center.isWatching ? Theme.accent : Color.secondary).frame(width: 28)
+                    .contentTransition(.symbolEffect(.replace))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("상시 감시").font(.system(size: 14, weight: .semibold))
+                    Text(statusLine).font(.system(size: 11)).foregroundStyle(statusIsBad ? Color.orange : Color.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                Toggle("", isOn: Binding(get: { center.isWatching }, set: { center.setWatching($0, told: false) }))
+                    .toggleStyle(.switch).labelsHidden().disabled(!center.hasKey)
+            }
+            if case .trouble = center.rest { Button("다시 시도") { center.tryAgain() }.controlSize(.small) }
+            Divider().opacity(0.5)
+            HStack {
+                Text("훑어보는 간격").font(.system(size: 12))
+                Spacer()
+                Picker("", selection: $center.pace) { ForEach(LookPace.allCases) { Text($0.title).tag($0) } }
+                    .labelsHidden().fixedSize().controlSize(.small)
+            }
+            Toggle("1시간 동안 조용하면 저절로 끄기", isOn: $center.offAfterHour).font(.system(size: 12)).toggleStyle(.checkbox)
+            Text("켜 두면 화면 사진이 Claude(Anthropic)에게 가요. 사진은 맥에 저장하지 않고, 화면이 그대로면 보내지 않아요.")
+                .font(.system(size: 10.5)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14)
+        .card()
+    }
+
+    private var statusIsBad: Bool {
+        switch center.rest {
+        case .trouble, .limit, .notAllowed, .noKey: return center.isWatching
+        default: return false
+        }
+    }
+
+    private var statusLine: String {
+        guard center.isWatching else {
+            return center.wentQuietAt.map { "\(AssistantMemory.clock($0))에 1시간 동안 조용해서 저절로 꺼졌어요" } ?? "꺼져 있어요. 켜면 조용히 지켜보다가 필요해 보일 때만 말을 걸어요"
+        }
+        switch center.rest {
+        case .away: return "자리를 비운 것 같아서 쉬는 중"
+        case .locked: return "화면이 잠겨 있어서 쉬는 중"
+        case .secret: return "비밀번호를 입력하는 중이라 안 봐요"
+        case .privateWindow: return "시크릿 창이라 안 봐요"
+        case .hidden(let name): return "\(name)은(는) 안 보는 앱이라 쉬는 중"
+        case .limit: return "오늘 한도(\(DayLimit.title(center.dayLimit)))를 다 써서 내일까지 쉬어요"
+        case .noKey: return "Claude API 키가 없어요"
+        case .notAllowed: return "화면 기록 권한이 없어서 볼 수 없어요"
+        case .trouble(let words, let until): return "\(words) (\(AssistantMemory.clock(until))에 다시 해 봐요)"
+        case nil:
+            if center.isLooking { return "화면 보는 중…" }
+            return center.lastLook.map { "조용히 지켜보는 중 · 마지막으로 본 때 \(AssistantMemory.clock($0))" } ?? "조용히 지켜보는 중"
+        }
+    }
+
+    private var shortcutCard: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HotkeyRow(action: .assistantHelp, hotkeys: hotkeys)
+            HotkeyRow(action: .assistantWatch, hotkeys: hotkeys)
+            if let message = hotkeys.message { Text(message).font(.system(size: 11)).foregroundStyle(.red).padding(.horizontal, 14).padding(.bottom, 6) }
+            if !trusted {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("fn 없이 F키만으로 쓰려면 손쉬운 사용 권한이 필요해요. 지금은 fn을 함께 눌러 주세요.")
+                        .font(.system(size: 11)).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                    linkButton("설정 열기") { if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") { NSWorkspace.shared.open(url) } }
+                }
+                .padding(.horizontal, 14).padding(.bottom, 8)
+            }
+        }
+        .padding(.vertical, 4)
+        .card()
+    }
+
+    // MARK: Notes
+
+    private var notesCard: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("오늘의 감시 노트").font(.system(size: 13, weight: .semibold))
+                Spacer()
+                if let today = center.memory.today, !today.notes.isEmpty {
+                    linkButton("파일 열기") { NSWorkspace.shared.open(center.memory.url(day: today.day)) }
+                }
+            }
+            if let today = center.memory.today, !today.notes.isEmpty {
+                Text(today.title).font(.system(size: 12, weight: .semibold)).foregroundStyle(Theme.accent)
+                if !today.summary.isEmpty { Text(today.summary).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+                let shown = showAllNotes ? today.notes : Array(today.notes.suffix(4))
+                ForEach(shown.reversed()) { note in noteRow(note) }
+                if today.notes.count > 4 { linkButton(showAllNotes ? "접기" : "전부 보기 (\(today.notes.count))") { withAnimation(.snappy(duration: 0.2)) { showAllNotes.toggle() } } }
+            } else {
+                Text("아직 적은 것이 없어요. 감시를 켜면 본 것을 시간과 함께 적어 둬요.").font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+            let past = center.memory.catalog.filter { $0.day != center.memory.today?.day }.prefix(5)
+            if !past.isEmpty {
+                Divider().opacity(0.5)
+                ForEach(Array(past)) { day in
+                    Button { NSWorkspace.shared.open(center.memory.url(day: day.day)) } label: {
+                        HStack(spacing: 6) {
+                            Text(AssistantMemory.longDay(day.day).dropFirst(5)).monospacedDigit().foregroundStyle(.secondary)
+                            Text(day.title).lineLimit(1)
+                            Spacer(minLength: 4)
+                            Text("\(day.notes)").foregroundStyle(.tertiary)
+                        }
+                        .font(.system(size: 11)).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .card()
+    }
+
+    private func noteRow(_ note: WatchNote) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Text(AssistantMemory.clock(note.from)).font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 4) {
+                    if note.isHelp { Image(systemName: "sparkle").font(.system(size: 9)).foregroundStyle(Theme.accent) }
+                    Text(note.title).font(.system(size: 12, weight: .medium)).lineLimit(2)
+                }
+                if !note.detail.isEmpty { Text(note.detail).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(showAllNotes ? 8 : 2) }
+            }
+        }
+    }
+
+    // MARK: Learning
+
+    private var learningCard: some View {
+        let policy = center.policy
+        let lessons = policy.lessons(appName: center.appName)
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("언제 도울지 배운 것").font(.system(size: 13, weight: .semibold))
+            HStack(spacing: 14) {
+                count("응", policy.yes, Theme.accent)
+                count("아니", policy.no, .secondary)
+                count("무응답", policy.missed, Color.secondary.opacity(0.6))
+                Spacer()
+            }
+            if !lessons.welcome.isEmpty { lesson("hand.thumbsup", "반기는 때", lessons.welcome) }
+            if !lessons.unwelcome.isEmpty { lesson("hand.thumbsdown", "싫어하는 때", lessons.unwelcome) }
+            Text("Claude가 먼저 말을 걸었을 때의 대답에서만 배워요. 직접 부른 도움과 무응답은 세지 않아요.")
+                .font(.system(size: 10.5)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .card()
+    }
+
+    private func count(_ title: String, _ value: Int, _ color: Color) -> some View {
+        HStack(spacing: 4) {
+            Text("\(value)").font(.system(size: 16, weight: .semibold, design: .rounded)).monospacedDigit().foregroundStyle(color)
+            Text(title).font(.system(size: 11)).foregroundStyle(.secondary)
+        }
+    }
+
+    private func lesson(_ symbol: String, _ title: String, _ lines: [String]) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: symbol).font(.system(size: 10)).foregroundStyle(.secondary)
+            (Text("\(title): ").foregroundColor(.secondary) + Text(lines.joined(separator: ", "))).font(.system(size: 11)).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    // MARK: Memory
+
+    private var memoryCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("나에 대한 기억").font(.system(size: 13, weight: .semibold))
+                Spacer()
+                if center.isTidying {
+                    ProgressView().controlSize(.mini)
+                    Text("정리하는 중").font(.system(size: 11)).foregroundStyle(.secondary)
+                } else if center.hasKey, center.memory.today?.notes.isEmpty == false {
+                    linkButton("지금 정리") { center.tidyNow() }
+                }
+            }
+            ForEach(MemoryFile.allCases) { file in
+                let lines = (memory[file] ?? "").split(separator: "\n").filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+                Button { open(file) } label: {
+                    HStack(spacing: 6) {
+                        Text(file.title).font(.system(size: 12, weight: .medium)).frame(width: 84, alignment: .leading)
+                        Text(lines.first.map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "- ")) } ?? "아직 없음")
+                            .font(.system(size: 11)).foregroundStyle(lines.isEmpty ? .tertiary : .secondary).lineLimit(1)
+                        Spacer(minLength: 4)
+                        if lines.count > 1 { Text("\(lines.count)").font(.system(size: 11)).foregroundStyle(.tertiary) }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(lines.isEmpty)
+            }
+            if let problem = center.tidyProblem { Text(problem).font(.system(size: 11)).foregroundStyle(.orange) }
+            Text("하루치 노트를 모아 여기에 정리해요. 눌러서 열고 직접 고쳐도 돼요.").font(.system(size: 10.5)).foregroundStyle(.tertiary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .card()
+        .confirmationDialog("감시 노트와 기억, 학습한 것을 모두 지울까요?", isPresented: $confirmForget) {
+            Button("휴지통으로 옮기기", role: .destructive) { center.forgetEverything(); readMemory() }
+        } message: { Text("기억 폴더가 휴지통으로 가요. 비우기 전에는 되돌릴 수 있어요.") }
+    }
+
+    private func open(_ file: MemoryFile) { NSWorkspace.shared.open(center.memory.url(file)) }
+
+    // MARK: Money
+
+    private var moneyCard: some View {
+        let today = center.spentToday
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("사용한 비용 (어림)").font(.system(size: 13, weight: .semibold))
+                Spacer()
+                Text(String(format: "이번 달 $%.2f", center.spentThisMonth)).font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary)
+            }
+            if center.dayLimit > 0 { UsageBar(fraction: today.watching / center.dayLimit, color: Theme.accent, height: 6) }
+            Text(String(format: "오늘 지켜보기 $%.2f (%d번 봄) · 돕기 $%.2f", today.watching, today.looks, today.helping)).font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary)
+            HStack {
+                Text("지켜보기 한도").font(.system(size: 12))
+                Spacer()
+                Picker("", selection: $center.dayLimit) { ForEach(DayLimit.choices, id: \.self) { Text(DayLimit.title($0)).tag($0) } }
+                    .labelsHidden().fixedSize().controlSize(.small)
+            }
+            Text("한도에 닿으면 감시만 쉬고, 직접 부르는 도움은 계속 돼요.").font(.system(size: 10.5)).foregroundStyle(.tertiary)
+        }
+        .padding(14)
+        .card()
+    }
+
+    // MARK: Apps not to look at
+
+    private var hiddenCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("안 보는 앱").font(.system(size: 13, weight: .semibold))
+                Spacer()
+                Menu("추가") {
+                    ForEach(openApps) { app in Button(app.name) { center.hide(app) } }
+                }
+                .menuStyle(.button).controlSize(.small).fixedSize()
+            }
+            Text("이 앱이 앞에 있으면 보지 않고, 뒤에 있어도 사진에서 빼요. 암호 앱과 시크릿 창은 항상 빠져요.")
+                .font(.system(size: 10.5)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
+            FlowRow(spacing: 6) {
+                ForEach(center.hiddenApps) { app in
+                    HStack(spacing: 4) {
+                        Text(app.name).font(.system(size: 11))
+                        Button { center.unhide(app.id) } label: { Image(systemName: "xmark").font(.system(size: 8, weight: .bold)).foregroundStyle(.secondary) }.buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 8).padding(.vertical, 4)
+                    .background(Capsule().fill(Theme.chipFill(scheme)))
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .card()
+    }
+
+    /// Running apps that are not on the list yet.
+    private var openApps: [AssistantCenter.HiddenApp] {
+        guard !AssistantCenter.scratch else { return [] }
+        let hidden = center.hiddenIDs
+        return NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
+            .compactMap { app in app.bundleIdentifier.map { AssistantCenter.HiddenApp(id: $0, name: app.localizedName ?? $0) } }
+            .filter { !hidden.contains($0.id) && $0.id != Bundle.main.bundleIdentifier }
+            .sorted { $0.name < $1.name }
+    }
+
+    private func linkButton(_ title: String, _ action: @escaping () -> Void) -> some View {
+        Button(title, action: action).buttonStyle(.plain).font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.accent)
+    }
+}
+
+/// Chips that wrap onto the next line.
+struct FlowRow: Layout {
+    var spacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? 300
+        let spots = place(subviews, width: width)
+        return CGSize(width: width, height: spots.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for (view, point) in zip(subviews, place(subviews, width: bounds.width).points) {
+            view.place(at: CGPoint(x: bounds.minX + point.x, y: bounds.minY + point.y), proposal: .unspecified)
+        }
+    }
+
+    private func place(_ subviews: Subviews, width: CGFloat) -> (points: [CGPoint], height: CGFloat) {
+        var points: [CGPoint] = [], x: CGFloat = 0, y: CGFloat = 0, row: CGFloat = 0
+        for view in subviews {
+            let size = view.sizeThatFits(.unspecified)
+            if x > 0, x + size.width > width { x = 0; y += row + spacing; row = 0 }
+            points.append(CGPoint(x: x, y: y))
+            x += size.width + spacing
+            row = max(row, size.height)
+        }
+        return (points, y + row)
+    }
+}

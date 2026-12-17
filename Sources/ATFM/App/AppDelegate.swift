@@ -29,6 +29,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let keepAwake = KeepAwake()
     private var gemini: GeminiChat?
     private var ideas: IdeaFactoryCenter?
+    private var assistant: AssistantCenter?
+    private var assistantCard: AssistantCardController?
     private let converter = FileConverter()
     private let downloader = MediaDownloader()
     private let audioEditor = AudioEditor()
@@ -153,6 +155,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let ideas = IdeaFactoryCenter(directory: store.directory)
         ideas.copyToPasteboard = gemini.copyToPasteboard
         self.ideas = ideas
+        // "ATFM Assistant": watches the screen, learns when help is welcome, and speaks from its own card. Same key.
+        let assistant = AssistantCenter(directory: store.directory)
+        assistant.key = { [weak ideas] in ideas?.apiKey ?? "" }
+        self.assistant = assistant
+        let assistantCard = AssistantCardController(center: assistant)
+        assistantCard.copyToPasteboard = gemini.copyToPasteboard
+        self.assistantCard = assistantCard
         let miniPlayer = MiniPlayerController(monitor: nowPlaying)
         self.miniPlayer = miniPlayer
         miniPlayer.notch.start()
@@ -169,7 +178,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             networkMonitor: networkMonitor, speedTester: speedTester,
                             quickActions: quickActions, cleaner: cleaner, checklist: checklist, notes: notes, storyboards: storyboards, dates: dates, externalCalendar: externalCalendar, holidays: holidays, school: school, classMute: classMute, notchProgress: notchProgress, notchTitle: notchTitle, dictionary: dictionary,
                             calculator: calculator, translator: translator, timers: timers,
-                            keepAwake: keepAwake, gemini: gemini, ideas: ideas, converter: converter, downloader: downloader, audioEditor: audioEditor, screenTools: screenTools, autoScroller: autoScroller, autoClicker: autoClicker, chatPrivacy: chatPrivacy, cctv: cctv, bridge: bridge,
+                            keepAwake: keepAwake, gemini: gemini, ideas: ideas, assistant: assistant, converter: converter, downloader: downloader, audioEditor: audioEditor, screenTools: screenTools, autoScroller: autoScroller, autoClicker: autoClicker, chatPrivacy: chatPrivacy, cctv: cctv, bridge: bridge,
                             nowPlaying: nowPlaying, miniPlayer: miniPlayer, sound: soundPanel,
                             quit: { NSApp.terminate(nil) })
         mark("root view")
@@ -329,6 +338,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .pickColor: { [weak self] in self?.screenTools.pickColor() },
             .chatPrivacy: { [weak self] in self?.chatPrivacy.toggle() },
             .autoClick: { [weak self] in self?.autoClicker.toggle() },
+            .assistantHelp: { [weak self] in self?.assistant?.callForHelp() },
+            .assistantWatch: { [weak self] in self?.assistant?.toggleWatching() },
         ]
         audioEditor.notify = { [weak self] title, message in
             self?.screenTools.hud.show(.message("\(title) · \(message)", symbol: "waveform"), duration: 2.5)
@@ -350,6 +361,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+        assistant.notify = { [weak self] text, symbol in
+            self?.screenTools.hud.show(.message(text, symbol: symbol), duration: 2.2)
+        }
+        assistant.addToChecklist = { [weak checklist] text, someday in checklist?.add(text, someday: someday) }
+        runAssistantDebug(assistant, card: assistantCard)
+        assistant.start()
         cctv.notify = { [weak self] title, message in
             self?.screenTools.hud.show(.message("\(title) · \(message)", symbol: "web.camera"), duration: 2.5)
         }
@@ -656,6 +673,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         miniPlayer?.apply(appearance: appearance)
         miniPlayer?.apply(tint: theme.tint)
         screenTools.appearance = appearance
+        assistantCard?.appearance = appearance
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -679,6 +697,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         notchProgress?.shutdown()
         notchTitle?.shutdown()
         ideas?.shutdown()
+        assistant?.shutdown()
         dates?.flush()
         nowPlaying.stop()
     }
@@ -733,6 +752,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    @objc private func toggleAssistantWatching() { assistant?.toggleWatching() }
+    @objc private func callAssistant() { assistant?.callForHelp() }
+
+    /// ATFM_DEBUG_ASSISTANT, on scratch data only: "fill" (made-up notes and learning), "card:<state>" (a card in a
+    /// made-up state, beyond every display; ATFM_DEBUG_ASSISTANT_CARD=<png> keeps a picture of it).
+    private func runAssistantDebug(_ assistant: AssistantCenter, card: AssistantCardController) {
+        let env = ProcessInfo.processInfo.environment
+        guard AssistantCenter.scratch, let words = env["ATFM_DEBUG_ASSISTANT"] else { return }
+        assistant.trace = { NSLog("ATFM assistant: %@", $0) }
+        if let script = env["ATFM_DEBUG_ASSISTANT_PLAY"] { Task { await assistant.debugPlay(script) } }
+        for word in words.split(separator: ",").map(String.init) {
+            if word == "fill" { assistant.debugFill() }
+            if word == "frames", let path = env["ATFM_DEBUG_ASSISTANT_CARD"] {          // pictures of the card growing from the offer into the question
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                    MainActor.assumeIsolated {
+                        assistant.session?.acceptOffer()
+                        for frame in 0..<12 {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + Double(frame) * 0.055) {
+                                MainActor.assumeIsolated { card.debugSnapshot(to: path.replacingOccurrences(of: ".png", with: String(format: "-%02d.png", frame))) }
+                            }
+                        }
+                    }
+                }
+            }
+            if word == "hittest" {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { MainActor.assumeIsolated { card.debugHitTestOnScreen { NSLog("ATFM assistant: click test: %@", $0) } } }
+            }
+            if word.hasPrefix("card:") {
+                assistant.debugCard(String(word.dropFirst(5)))
+                if let path = env["ATFM_DEBUG_ASSISTANT_CARD"] {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { MainActor.assumeIsolated { card.debugSnapshot(to: path) } }
+                }
+            }
+        }
+    }
+
     @objc private func toggleFromMenu() {
         bubble?.toggle()
     }
@@ -745,6 +800,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         open.target = self
         menu.addItem(open)
         menu.addItem(.separator())
+        if let assistant, assistant.hasKey {
+            let watch = NSMenuItem(title: "상시 감시", action: #selector(toggleAssistantWatching), keyEquivalent: "")
+            watch.target = self
+            watch.state = assistant.isWatching ? .on : .off
+            menu.addItem(watch)
+            let help = NSMenuItem(title: "도움 부르기", action: #selector(callAssistant), keyEquivalent: "")
+            help.target = self
+            menu.addItem(help)
+            menu.addItem(.separator())
+        }
         menu.addItem(NSMenuItem(title: "ATFM 종료", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         statusItem.menu = menu
         statusItem.button?.performClick(nil)
