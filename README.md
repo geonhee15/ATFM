@@ -433,6 +433,11 @@
   - **기억**(`~/Library/Application Support/ATFM/Assistant/`): 감시한 날마다 날짜와 제목이 붙은 노트 하나(`days/2026-12-17.md`)에 시각별로 무엇을 했는지
     쌓이고, 하루가 지나면 Claude가 정리해서 나에 대해 · 일하는 방식 · 하고 있는 일 · 도움 기준 · 해결한 것들 다섯 파일로 나눔. `MEMORY.md`가 전부를
     가리키는 첫 장. 전부 평범한 마크다운이라 직접 고쳐도 되고, 고쳐 쓰기 전 내용은 `backup/`에 남음. 폴더는 본인만 열 수 있음(700)
+  - **직접 알려 주기**: 탭 맨 아래 입력칸에 이름, 다니는 곳, 좋아하는 것, 오늘 있었던 일을 적고 Enter. 여러 줄을 붙여 넣으면 한 줄씩 들어감.
+    "오늘 · 어제 · 내일" 같은 말이 있으면 그날의 일로, 아니면 **늘** 알아 둘 것으로 나뉘고, 꼬리표를 누르면 바뀜(우클릭으로 고치기 · 지우기).
+    `from-me.md`에 따로 저장되고 Claude는 이 파일을 읽기만 함 — 정리 때 고쳐 쓰지 않고, "기억과 학습 모두 지우기"에도 남음. 화면을 볼 때와
+    도울 때마다 기억의 맨 앞에 실려 가며(늘 알아 둘 것 전부 + 볼 때는 어제까지 · 도울 때는 지난 일주일의 일), 다른 기억과 어긋나면 이쪽을 믿도록 지시해 둠.
+    API 키 없이도 적어 둘 수 있음
   - **끄고 켜기**: **⌘F9**(또는 탭 · 메뉴 막대 우클릭). 1시간 동안 손대지 않으면 저절로 꺼짐(잠자기 시간 포함). 처음에는 꺼져 있음
   - **보내는 것과 보내지 않는 것**: 감시 중에는 화면 사진이 Anthropic API로 전송됨. 사진은 맥에 저장하지 않음. 메신저(카카오톡 · 메시지 · Discord ·
     Telegram · WhatsApp · LINE)는 처음부터 제외 목록에 있고 앱을 더할 수 있음. 비밀번호 앱 · 시크릿 창 · 비밀번호 입력 중 · 잠긴 화면은 언제나 보지 않음.
@@ -524,9 +529,9 @@ Xcode가 있다면 `Package.swift` 를 열어서 빌드해도 됩니다.
 | `ATFM_DEBUG_CLAUDE_URL=http://127.0.0.1:<포트>` (+`ATFM_DEBUG_DATA_DIR`) | Claude API 대신 이 Mac의 대역 서버로 요청합니다(루프백 주소만, 스크래치 데이터일 때만). `ATFM_DEBUG_CLAUDE_KEY`가 가짜 키, `ATFM_DEBUG_IDEAS_RUN=1`이 루프의 한 줄 한 줄(요청 · 토큰 · 생각 시간 · 표시 · 답 · 프로세스 CPU)을 로그로, `ATFM_DEBUG_IDEAS_ANSWER=approve,reject,open,none`이 차례대로 ✓ ✗ 클릭을 대신하고, `ATFM_DEBUG_IDEAS_THINK` · `ATFM_DEBUG_IDEAS_HOLD`가 최소 생각 시간 · 머무는 시간(초)을 바꿉니다. 스크래치 실행은 실제 키를 읽지 않고 알림음도 내지 않습니다 |
 | `ATFM_DEBUG_IDEAS_SAMPLE=1` (+`ATFM_DEBUG_IDEAS_OPEN=1`, `ATFM_DEBUG_IDEAS_DRAFT="키워드"`) | 아이디어 공장 탭을 가짜 공장 둘로 채웁니다(스냅샷용). OPEN은 첫 공장의 보관함을 펼치고, DRAFT는 그 키워드로 "공장을 만들까요?" 카드를 띄웁니다. `ATFM_DEBUG_IDEAS_PLAN="open:4,ask:1,wait:2,error:6"`은 첫 공장의 그 번호 아이디어 밑에 계획 영역을 펼칩니다(wait는 쓰는 중, error는 실패한 모습 — 요청은 없음) |
 | `ATFM_DEBUG_IDEAS_GROW="plan:4,send:2,step:4,clear:4"` (+`ATFM_DEBUG_DATA_DIR`) | "키우기"를 마우스 없이 차례로 실행합니다(첫 공장의 아이디어 번호로) — plan은 계획 요청(`ATFM_DEBUG_CLAUDE_URL`의 대역 서버가 있을 때만 나감), send는 아이디어를 "언젠가"로, step은 첫걸음을 오늘 할 일로, clear는 계획 지우기. `ATFM_DEBUG_IDEAS_RUN=1`과 함께면 단계마다 "ATFM ideas: grow …"가 남고, 체크리스트도 지정 폴더의 것만 씀 |
-| `ATFM_PROBE_ASSISTANT=1\|eye ATFM --probe` | ATFM Assistant의 판단하는 부분을 **화면도 요청도 없이** 검사합니다 — 언제 볼지(가짜 하루), 응 / 아니로 배우기, 기억 파일, 단축키 이름, 미디어 키. `eye`는 화면 기록 권한이 이미 있을 때만 실제 화면을 메모리에서 한 번 찍어 크기 · 시간 · 밝기 단계 수만 출력합니다(저장 · 전송 없음) |
+| `ATFM_PROBE_ASSISTANT=1\|eye ATFM --probe` | ATFM Assistant의 판단하는 부분을 **화면도 요청도 없이** 검사합니다 — 언제 볼지(가짜 하루), 응 / 아니로 배우기, 기억 파일, 직접 알려 주기(늘 / 오늘 짐작, 손으로 고친 파일 읽기, 요청에 넣는 범위), 단축키 이름, 미디어 키. `eye`는 화면 기록 권한이 이미 있을 때만 실제 화면을 메모리에서 한 번 찍어 크기 · 시간 · 밝기 단계 수만 출력합니다(저장 · 전송 없음) |
 | `ATFM_DEBUG_ASSISTANT=fill\|card:<단계>` (+`ATFM_DEBUG_DATA_DIR`, `ATFM_DEBUG_ASSISTANT_CARD=<png>`) | 탭을 가짜 기록으로 채우거나, 카드를 그 단계(looking · offer · guess · words · blind · talk · thinking · permission · problem)로 화면 밖에 그려 저장합니다. `card:offer,frames`는 커지는 장면 12장, `card:offer,hittest`는 투명한 부분의 클릭이 통과하는지 |
-| `ATFM_DEBUG_ASSISTANT_PLAY="watch;look:stall;yes;right:;say:글;no;tidy"` (+`ATFM_DEBUG_CLAUDE_URL`, `ATFM_DEBUG_DATA_DIR`) | 감시부터 대화 · 첨부 · 컴퓨터 조작(연습 모드, 실제 입력 없음) · 정리까지를 대역 서버로 차례로 실행하고 단계마다 상태를 로그로 남깁니다. 화면은 가짜 그림을 씁니다 |
+| `ATFM_DEBUG_ASSISTANT_PLAY="watch;look:stall;yes;right:;say:글;no;tell:글;tidy"` (+`ATFM_DEBUG_CLAUDE_URL`, `ATFM_DEBUG_DATA_DIR`) | 감시부터 대화 · 첨부 · 컴퓨터 조작(연습 모드, 실제 입력 없음) · 정리까지를 대역 서버로 차례로 실행하고 단계마다 상태를 로그로 남깁니다. 화면은 가짜 그림을 씁니다 |
 | `ATFM_DEBUG_IDEAS_ASK="아이디어\|또 하나"` (+`ATFM_DEBUG_TICKER_DIR`) | 메뉴 막대의 질문(전구 + 글자 + ✓ ✗)을 화면 밖에서 단계별로 그려 `ask-N.png`로 저장하고, ✓ ✗의 위치와 클릭 판정을 로그로 남깁니다 |
 | `ATFM_DEBUG_SCHOOL_SAMPLE=1` | "학교 시간 알림"을 캘린더 대신 가짜 블록 스케줄 하루로 돌립니다 (캘린더 권한 없이, 스냅샷용). `ATFM_DEBUG_SCHOOL_NOW="09:56"`(또는 `"2026-12-03 09:56"`)로 시계를 그 시각에 맞추고, `ATFM_DEBUG_SCHOOL_OPEN=today,names,settings`로 카드의 접힌 부분을 펼치고, `ATFM_DEBUG_SCHOOL_RUN=1`로 `ATFM_DEBUG_DATA_DIR` 실행에서도 실제 알림을 돌리며 차례마다 로그를 남깁니다. `ATFM_PROBE_SCHOOL=1\|en\|trace ATFM --probe`는 이름 줄이기 · 하루 구간 · 시각별 문구 · 하루 알림 횟수를 출력 |
 | `ATFM_PROBE_CLASSMUTE=1\|device ATFM --probe` | "수업 중 자동 음소거"의 규칙을 **메모리 안의 가짜 출력**으로 검사합니다 — 가짜 학교 하루를 통째로, 수업 중에 직접 소리를 켠 경우, 원래 음소거였던 경우, 헤드폰, 수업 중 장치 전환, 재생 중이라 되돌리지 못하는 경우, 재시작, 쉬는 날 · 직접 넣은 일정, 붙어 있는 수업, 잠들었다 깸, 헤드폰 구별표. `device`는 이 Mac의 출력이 알려 주는 값(전송 방식 · 음소거 가능 여부, 이름은 빼고)을 찍고 음소거 스위치에 **지금 값 그대로**를 다시 써 봅니다(소리는 바뀌지 않음) |
@@ -571,7 +576,7 @@ Sources/ATFM
 ├── Awake/       절전 방지 (IOPMAssertion, pmset disablesleep)
 ├── AI/          Gemini REST 클라이언트(SSE 스트리밍) + 대화 저장
 ├── Ideas/       아이디어 공장 (ClaudeAPI: Messages API 스트리밍 · IdeaPrompt: 프롬프트/중복 판별 · IdeaPlan: 승인한 아이디어의 세 줄 계획 · IdeaFactoryCenter: 공장 · 보관함 · 가동 루프 · IdeaChime: 합성한 알림음 · KeyVault: 키체인)
-├── Assistant/   ATFM Assistant (ScreenEye: 화면 찍기와 가릴 앱 · WatchSense: 언제 볼까 · HelpPolicy: 응/아니로 배우기 · AssistantMemory: 마크다운 기억 · AssistantSession: 대화와 도구 · AssistantHands: 컴퓨터 조작 · AssistantCard: 카드 창 · AssistantAPI/Prompt · AssistantCenter: 전체 흐름)
+├── Assistant/   ATFM Assistant (ScreenEye: 화면 찍기와 가릴 앱 · WatchSense: 언제 볼까 · HelpPolicy: 응/아니로 배우기 · AssistantMemory: 마크다운 기억과 직접 알려 준 것 · AssistantSession: 대화와 도구 · AssistantHands: 컴퓨터 조작 · AssistantCard: 카드 창 · AssistantAPI/Prompt · AssistantCenter: 전체 흐름)
 ├── Sound/       사운드 (프로세스 오디오 탭 앱별 볼륨, 좌우 채널/팬, 사운드 필터 효과 체인과 대상 계획(SoundFilterPlan), 노치 비주얼라이저 오버레이, 노치 진행선(NotchProgress), 노치 곡 제목(NotchTitle)과 그 너비의 움직임(NotchStretch), SystemMuteOutput: 기본 출력의 음소거 스위치와 헤드폰 구별)
 ├── Convert/     파일 변환 (ImageIO · ffmpeg · AVFoundation 엔진, 변환 큐) + yt-dlp 다운로더
 ├── NowPlaying/  Now Playing 브리지 클라이언트, 미니 플레이어 패널, LRCLIB 가사

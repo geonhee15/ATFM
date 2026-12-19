@@ -140,6 +140,48 @@ extension Probe {
             check("메인 파일이 모두를 가리킴", ((try? String(contentsOf: memory.mainFile, encoding: .utf8)) ?? "").contains("days/\(AssistantMemory.key(now)).md"))
         }
 
+        print("assistant probe: 직접 알려 주기")
+        do {
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("atfm-probe-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let memory = AssistantMemory(directory: folder)
+            let now = Date(), today = AssistantMemory.key(now)
+            func day(_ back: Double) -> String { AssistantMemory.key(now.addingTimeInterval(-86_400 * back)) }
+            let guesses = ["이름은 김하늘": ToldKind.always, "오늘 물리 발표했어": .today, "I had a test yesterday": .today, "밤에 주로 작업함": .always, "내일 1교시 수학 시험": .today, "한빛고 2학년": .always]
+            check("늘 / 오늘 짐작", guesses.allSatisfy { ToldKind.guess($0.key) == $0.value })
+            let added = memory.tell("이름은 김하늘\n\n- 한빛고등학교 2학년\n오늘 물리 수행평가 발표했어", at: now)
+            check("여러 줄은 한 줄씩, 늘과 오늘로 나뉨", added.map(\.day) == [nil, nil, today] && added[1].text == "한빛고등학교 2학년", "\(added.map { $0.day ?? "늘" })")
+            check("같은 말은 다시 들어가지 않음", memory.tell("이름은 김하늘", at: now).isEmpty && memory.told.count == 3)
+            let file = (try? String(contentsOf: memory.toldFile, encoding: .utf8)) ?? ""
+            check("파일: 늘 알아 둘 것과 날짜별", file.contains("## 늘 알아 둘 것\n\n- 이름은 김하늘\n- 한빛고등학교 2학년") && file.contains("## \(AssistantMemory.longDay(today))\n\n- 오늘 물리 수행평가 발표했어"))
+            check("다시 읽어도 같음", AssistantMemory.parseTold(file) == memory.told && AssistantMemory(directory: folder).told == memory.told)
+            let looking = memory.prompt(whileLooking: true, now: now), helping = memory.prompt(whileLooking: false, now: now)
+            check("화면을 볼 때도 도울 때도 맨 앞에 들어감", looking.hasPrefix("## 사용자가 직접 알려 준 것") && helping.hasPrefix("## 사용자가 직접 알려 준 것") && looking.contains("- 이름은 김하늘") && helping.contains("\(AssistantMemory.longDay(today))에 적음: 오늘 물리 수행평가 발표했어"))
+            // By hand: other bullets, a line without one, a heading of the user's own, an old day and a day last week.
+            let edited = "# 내가 직접 알려 준 것\n\n설명 줄은 항목이 아님\n\n## 늘 알아 둘 것\n\n- 이름은 김하늘\n* 고양이 두 마리\n줄표 없이 쓴 줄\n\n## 내 취향\n- 민트초코 좋아함\n\n## \(day(3)) 아무 말\n- 사흘 전 일\n\n## \(day(30))\n- 한 달 전 일\n"
+            try? edited.write(to: memory.toldFile, atomically: true, encoding: .utf8)
+            memory.readTold()
+            check("손으로 고친 파일을 너그럽게 읽음", memory.told.map(\.text) == ["이름은 김하늘", "고양이 두 마리", "줄표 없이 쓴 줄", "민트초코 좋아함", "사흘 전 일", "한 달 전 일"] && memory.told.map(\.day) == [nil, nil, nil, nil, day(3), day(30)], "\(memory.told.map(\.text))")
+            let week = memory.toldPrompt(whileLooking: false, now: now), glance = memory.toldPrompt(whileLooking: true, now: now)
+            check("도울 때는 지난 일주일, 볼 때는 어제까지, 오래된 날은 안 보냄", week.contains("사흘 전 일") && !week.contains("한 달 전 일") && !glance.contains("사흘 전 일") && glance.contains("민트초코"))
+            check("찾기에서는 오래된 것도 나옴", memory.search("한 달").contains("[직접 알려 줌 · \(AssistantMemory.longDay(day(30)))] 한 달 전 일"))
+            let turned = memory.retag(ToldLine(text: "민트초코 좋아함", day: nil), at: now)
+            check("꼬리표 바꾸기: 늘 → 오늘 → 늘", turned?.day == today && memory.retag(turned!, at: now)?.day == nil && memory.told.filter { $0.text == "민트초코 좋아함" }.count == 1)
+            memory.untell(ToldLine(text: "사흘 전 일", day: day(3)))
+            check("지우기", !memory.told.contains { $0.text == "사흘 전 일" } && !((try? String(contentsOf: memory.toldFile, encoding: .utf8)) ?? "").contains("사흘 전 일"))
+            check("너무 긴 줄은 \(AssistantMemory.longestToldLine)자까지", memory.tell(String(repeating: "가", count: 900), kind: .always, at: now).first?.text.count == AssistantMemory.longestToldLine)
+            for number in 0..<40 { memory.tell("늘 알아 둘 긴 사실 \(number)번 " + String(repeating: "나", count: 180), kind: .always, at: now) }
+            check("요청에 넣는 양에 한도가 있고, 넘치면 알려 줌", memory.toldPrompt(whileLooking: false, now: now).count < 6400 && memory.toldPrompt(whileLooking: true, now: now).count < 2600 && memory.toldOverflow > 0, "\(memory.toldPrompt(whileLooking: false, now: now).count)자 · 넘침 \(memory.toldOverflow)자")
+            memory.note(title: "일", detail: "내용", app: "Xcode", dayTitle: "제목", at: now)
+            memory.add("관찰한 사실", to: .aboutMe)
+            check("정리는 이 파일을 건드릴 수 없음", !MemoryFile.allCases.contains { memory.url($0) == memory.toldFile } && memory.toldText(day: day(30)).contains("그날 직접 적은 일:\n- 한 달 전 일"))
+            let kept = memory.told
+            memory.erase()
+            check("기억을 모두 지워도 직접 알려 준 것은 남음", memory.told == kept && memory.read(.aboutMe).isEmpty && memory.today == nil && AssistantMemory(directory: folder).told == kept)
+            for line in memory.told { memory.untell(line) }
+            check("다 지우면 파일도 없어짐", memory.told.isEmpty && !FileManager.default.fileExists(atPath: memory.toldFile.path) && memory.prompt(whileLooking: true, now: now).hasPrefix("## 나에 대해"))
+        }
+
         print("assistant probe: 읽기와 손")
         do {
             check("빈칸 다듬기", ScreenLook.blank("\"문서를 읽는 중인 것 같은데 맞아?\"") == "문서를 읽는 중인 것" && ScreenLook.blank("빌드가 안 되는 것 같아.") == "빌드가 안 되는 것", "\(ScreenLook.blank("빌드가 안 되는 것 같아."))")

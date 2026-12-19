@@ -33,9 +33,32 @@ enum MemoryFile: String, CaseIterable, Identifiable {
     }
 }
 
+/// One thing the user wrote down about themselves: something that always holds, or something of one day.
+struct ToldLine: Identifiable, Equatable {
+    var text: String
+    /// nil: worth knowing always. Otherwise the day it was written on, "2026-12-19".
+    var day: String?
+    var id: String { "\(day ?? "always")|\(text)" }
+}
+
+enum ToldKind {
+    case always, today
+
+    /// Words that tie a sentence to a day. Times of day are left out on purpose: "밤에 주로 작업함" is a habit.
+    private static let dayWords = ["오늘", "방금", "아까", "어제", "그저께", "내일", "모레", "이번 주", "이번주", "다음 주", "다음주", "지난주", "지난 주",
+                                   "today", "yesterday", "tomorrow", "tonight", "this morning", "this week", "next week", "last week"]
+
+    /// A first guess the user can turn round with one click.
+    static func guess(_ text: String) -> ToldKind {
+        let text = text.lowercased()
+        return dayWords.contains { text.contains($0) } ? .today : .always
+    }
+}
+
 /// What the assistant remembers, on disk in its own folder:
 ///
 ///     MEMORY.md            the main file: what there is, and a line for every day
+///     from-me.md           what the user wrote about themselves in the tab: read by Claude, never rewritten by it
 ///     about-me.md …        the long-term memory, one file per subject (the user may edit these)
 ///     days/2026-12-17.md   that day's watch notes (written from the .json next to it)
 ///     backup/              the last versions of the long-term files
@@ -57,6 +80,8 @@ final class AssistantMemory {
     private(set) var catalog: [DayLine] = []
     /// Goes up when one of the long-term files changes.
     private(set) var revision = 0
+    /// The user's own words about themselves: what always holds first, then day by day, the newest day first.
+    private(set) var told: [ToldLine] = []
 
     @ObservationIgnored let folder: URL
     @ObservationIgnored private let daysFolder: URL
@@ -65,6 +90,10 @@ final class AssistantMemory {
     /// How much of one long-term file goes into a request.
     static let longestFile = 2600
     static let longestFileWhileLooking = 1200
+    /// How much of what the user wrote goes into a request — what always holds, and what was written on the last days.
+    static let longestTold = (always: 4000, recent: 2000)
+    static let longestToldWhileLooking = (always: 1500, recent: 800)
+    static let longestToldLine = 500
 
     init(directory: URL) {
         folder = directory.appendingPathComponent("Assistant", isDirectory: true)
@@ -73,6 +102,7 @@ final class AssistantMemory {
         if let data = try? Data(contentsOf: folder.appendingPathComponent("catalog.json")),
            let lines = try? JSONDecoder().decode([DayLine].self, from: data) { catalog = lines }
         today = load(Self.key(Date()))
+        told = Self.parseTold((try? String(contentsOf: toldFile, encoding: .utf8)) ?? "")
     }
 
     // MARK: Dates
@@ -149,16 +179,152 @@ final class AssistantMemory {
         for old in kept.dropLast(8) { try? manager.removeItem(at: backupFolder.appendingPathComponent(old)) }
     }
 
-    /// The memory as it goes into a request.
-    func prompt(whileLooking: Bool) -> String {
+    /// The memory as it goes into a request: the user's own words first.
+    func prompt(whileLooking: Bool, now: Date = Date()) -> String {
         let limit = whileLooking ? Self.longestFileWhileLooking : Self.longestFile
         let files: [MemoryFile] = whileLooking ? [.aboutMe, .projects, .whenToHelp] : MemoryFile.allCases
         var parts: [String] = []
+        let own = toldPrompt(whileLooking: whileLooking, now: now)
+        if !own.isEmpty { parts.append(own) }
         for file in files {
             let text = read(file)
             parts.append("## \(file.title)\n\(text.isEmpty ? "(아직 아는 것이 없음)" : String(text.prefix(limit)))")
         }
         return parts.joined(separator: "\n\n")
+    }
+
+    // MARK: What the user wrote themselves
+
+    var toldFile: URL { folder.appendingPathComponent("from-me.md") }
+    static let toldTitle = "내가 직접 알려 준 것"
+
+    /// From disk again: the user may have edited the file by hand.
+    func readTold() {
+        let lines = Self.parseTold((try? String(contentsOf: toldFile, encoding: .utf8)) ?? "")
+        if lines != told { told = lines }
+    }
+
+    /// Takes what was typed: every line of it becomes an item, for good or for today (guessed unless said).
+    /// Returns what was new.
+    @discardableResult
+    func tell(_ words: String, kind: ToldKind? = nil, at now: Date = Date()) -> [ToldLine] {
+        readTold()
+        var lines = told, added: [ToldLine] = []
+        for piece in words.split(whereSeparator: \.isNewline) {
+            let text = Self.cleanTold(String(piece))
+            guard !text.isEmpty else { continue }
+            let line = ToldLine(text: text, day: (kind ?? ToldKind.guess(text)) == .today ? Self.key(now) : nil)
+            guard !lines.contains(line) else { continue }
+            lines.append(line)
+            added.append(line)
+        }
+        if !added.isEmpty { writeTold(lines) }
+        return added
+    }
+
+    func untell(_ line: ToldLine) {
+        readTold()
+        let lines = told.filter { $0 != line }
+        if lines != told { writeTold(lines) }
+    }
+
+    /// "늘" becomes "오늘" and the other way round. Returns the line as it is now.
+    @discardableResult
+    func retag(_ line: ToldLine, at now: Date = Date()) -> ToldLine? {
+        readTold()
+        guard told.contains(line) else { return nil }
+        let turned = ToldLine(text: line.text, day: line.day == nil ? Self.key(now) : nil)
+        var lines = told.filter { $0 != line && $0 != turned }
+        lines.append(turned)
+        writeTold(lines)
+        return turned
+    }
+
+    private func writeTold(_ lines: [ToldLine]) {
+        let lines = Self.ordered(lines)
+        if lines.isEmpty {
+            try? FileManager.default.removeItem(at: toldFile)
+        } else {
+            makeFolders()
+            try? Self.renderTold(lines).write(to: toldFile, atomically: true, encoding: .utf8)
+        }
+        told = lines
+        revision += 1
+        writeIndex()
+    }
+
+    nonisolated static func cleanTold(_ text: String) -> String {
+        let words = text.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        return String(words.trimmingCharacters(in: CharacterSet(charactersIn: " -•*")).prefix(longestToldLine))
+    }
+
+    /// What always holds first, then the days, the newest first; within each, the order they were written in.
+    nonisolated static func ordered(_ lines: [ToldLine]) -> [ToldLine] {
+        let days = Set(lines.compactMap(\.day)).sorted(by: >)
+        return lines.filter { $0.day == nil } + days.flatMap { day in lines.filter { $0.day == day } }
+    }
+
+    nonisolated static func renderTold(_ lines: [ToldLine]) -> String {
+        var out = ["# \(toldTitle)", "", "ATFM Assistant 탭에서 적은 것이에요. Claude는 이 파일을 읽기만 하고 고치지 않아요. 직접 고쳐도 돼요.", ""]
+        let always = lines.filter { $0.day == nil }
+        if !always.isEmpty { out += ["## 늘 알아 둘 것", ""] + always.map { "- \($0.text)" } + [""] }
+        for day in Set(lines.compactMap(\.day)).sorted(by: >) {
+            out += ["## \(longDay(day))", ""] + lines.filter { $0.day == day }.map { "- \($0.text)" } + [""]
+        }
+        return out.joined(separator: "\n")
+    }
+
+    /// Reads the file back, forgiving about how it was edited: a heading that begins with a date opens that day,
+    /// any other heading means "always", and a plain line under a heading counts like one with a dash.
+    nonisolated static func parseTold(_ text: String) -> [ToldLine] {
+        var lines: [ToldLine] = [], day: String?, inSection = false
+        for raw in text.components(separatedBy: .newlines) {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("#") {
+                guard line.hasPrefix("## ") else { continue }           // the title of the file
+                inSection = true
+                let start = String(line.dropFirst(3).trimmingCharacters(in: .whitespaces).prefix(10))
+                day = start.count == 10 && keyFormat.date(from: start) != nil ? start : nil
+                continue
+            }
+            let isItem = line.hasPrefix("- ") || line.hasPrefix("* ") || line.hasPrefix("• ")
+            guard !line.isEmpty, isItem || inSection else { continue }  // the words under the title are no item
+            let item = ToldLine(text: cleanTold(line), day: day)
+            if !item.text.isEmpty, !lines.contains(item) { lines.append(item) }
+        }
+        return ordered(lines)
+    }
+
+    /// The user's own words as they go into a request: all of what always holds, and what was written on the
+    /// last days (today and yesterday while only looking, a week when helping) with the day it was written on.
+    func toldPrompt(whileLooking: Bool, now: Date = Date()) -> String {
+        readTold()
+        let limit = whileLooking ? Self.longestToldWhileLooking : Self.longestTold
+        let since = Self.key(now.addingTimeInterval(-86_400 * (whileLooking ? 1 : 6)))
+        let always = Self.fit(told.filter { $0.day == nil }.map { "- \($0.text)" }, into: limit.always)
+        let recent = Self.fit(told.filter { ($0.day ?? "") >= since && ($0.day ?? "") <= Self.key(now) }.map { "- \(Self.longDay($0.day ?? ""))에 적음: \($0.text)" }, into: limit.recent)
+        guard !always.isEmpty || !recent.isEmpty else { return "" }
+        var out = ["## 사용자가 직접 알려 준 것 (손수 적은 것이라 아래의 다른 기억보다 믿을 만함)"]
+        out += always
+        if !recent.isEmpty { out += ["최근에 직접 적은 일:"] + recent }
+        return out.joined(separator: "\n")
+    }
+
+    /// For tidying a day: what always holds, and what the user wrote on that day.
+    func toldText(day: String) -> String {
+        readTold()
+        let always = told.filter { $0.day == nil }.map { "- \($0.text)" }, thatDay = told.filter { $0.day == day }.map { "- \($0.text)" }
+        guard !always.isEmpty || !thatDay.isEmpty else { return "" }
+        return (always + (thatDay.isEmpty ? [] : ["그날 직접 적은 일:"] + thatDay)).joined(separator: "\n")
+    }
+
+    /// How much of what always holds does not fit into a request for help any more, in characters.
+    var toldOverflow: Int { max(0, told.filter { $0.day == nil }.reduce(0) { $0 + $1.text.count + 3 } - Self.longestTold.always) }
+
+    private nonisolated static func fit(_ lines: [String], into limit: Int) -> [String] {
+        var kept: [String] = [], used = 0
+        for line in lines where used + line.count + 1 <= limit { kept.append(line); used += line.count + 1 }
+        return kept
     }
 
     // MARK: Days
@@ -244,6 +410,7 @@ final class AssistantMemory {
     /// The main file: what is where.
     private func writeIndex() {
         var lines = ["# ATFM Assistant 기억", "", "이 파일은 저절로 다시 쓰여요. 아래 범주별 파일은 직접 고쳐도 돼요.", "", "## 범주", ""]
+        if FileManager.default.fileExists(atPath: toldFile.path) { lines.append("- [\(Self.toldTitle)](from-me.md) — 탭에서 손수 적은 것. Claude는 읽기만 함") }
         for file in MemoryFile.allCases where FileManager.default.fileExists(atPath: url(file).path) {
             lines.append("- [\(file.title)](\(file.fileName)) — \(file.about)")
         }
@@ -265,6 +432,10 @@ final class AssistantMemory {
         guard !words.isEmpty else { return "찾을 낱말이 없음" }
         func score(_ text: String) -> Int { let text = text.lowercased(); return words.reduce(0) { $0 + (text.contains($1) ? 1 : 0) } }
         var hits: [(score: Int, line: String)] = []
+        for line in told {
+            let points = score(line.text)
+            if points > 0 { hits.append((points * 2 + 1, "[직접 알려 줌 · \(line.day.map(Self.longDay) ?? "늘")] \(line.text)")) }
+        }
         for file in MemoryFile.allCases {
             for line in read(file).split(separator: "\n") {
                 let points = score(String(line))
@@ -301,10 +472,14 @@ final class AssistantMemory {
         return folder
     }
 
+    /// Forgets what was watched and learnt. What the user wrote themselves stays: that is theirs to take out.
     func erase() {
+        readTold()
+        let own = told
         try? FileManager.default.trashItem(at: folder, resultingItemURL: nil)
         today = nil
         catalog = []
         revision += 1
+        if !own.isEmpty { writeTold(own) }
     }
 }

@@ -473,10 +473,10 @@ final class AssistantCenter {
 
     private func tidy(_ day: WatchDay) async throws {
         let files = Dictionary(uniqueKeysWithValues: MemoryFile.allCases.map { ($0, memory.read($0)) })
-        let told = offers.filter { AssistantMemory.key($0.at) == day.day }
+        let answered = offers.filter { AssistantMemory.key($0.at) == day.day }
         let model = AssistantModel.opus
         let call = AssistantAPI.Call(apiKey: key(), model: model, effort: "medium", system: AssistantPrompt.tidySystem,
-                                     messages: [["role": "user", "content": AssistantPrompt.tidyText(day: day, files: files, offers: told)]],
+                                     messages: [["role": "user", "content": AssistantPrompt.tidyText(day: day, files: files, offers: answered, told: memory.toldText(day: day.day))]],
                                      schema: AssistantPrompt.tidySchema, maxTokens: 20000, caches: false)
         trace?("tidy \(day.notes.count) notes")
         let reply = try await AssistantAPI.send(call)
@@ -548,6 +548,7 @@ final class AssistantCenter {
         memory.write("- 맥 유틸리티 앱을 Swift로 만드는 걸 좋아함\n- 한국어로 짧게 답하는 걸 좋아함", to: .aboutMe)
         memory.write("- 오류 화면 앞에서 멈췄을 때는 반김\n- 사파리에서 탭을 옮겨 다닐 때는 싫어함", to: .whenToHelp)
         memory.write("- ATFM 노치 기능: 양쪽 같은 너비로 넓어지는 동작까지 끝남", to: .projects)
+        memory.tell("이름은 김하늘\n한빛고등학교 2학년\n말 놓는 게 편해\n오늘 물리 수행평가 발표했어\n내일 1교시에 수학 쪽지 시험")
         spent[day] = Spent(watching: 0.31, helping: 0.12, looks: 38)
         isWatching = true
         lastLook = ago(2)
@@ -595,6 +596,7 @@ final class AssistantCenter {
             case "solved": if let session { end(session, solved: true) }
             case "close": if let session { end(session) }
             case "tidy": tidyNow()
+            case "tell": trace?("told \(memory.tell(rest).map { "\($0.day == nil ? "늘" : "오늘"): \($0.text)" })")
             case "limit": dayLimit = Double(rest) ?? 1
             default: continue
             }

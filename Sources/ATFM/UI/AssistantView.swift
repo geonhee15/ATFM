@@ -11,11 +11,19 @@ struct AssistantView: View {
     @State private var confirmForget = false
     @State private var trusted = true
     @State private var canSee = true
+    /// What is being typed into the box at the bottom, and where it would go if not guessed.
+    @State private var telling = ProcessInfo.processInfo.environment["ATFM_DEBUG_ASSISTANT_TELLING"] ?? ""
+    @State private var tellAs: ToldKind?
+    @State private var showAllTold = false
+    @State private var freshlyTold: Set<String> = []
+    @State private var toldJump = 0
+    @FocusState private var tellFocused: Bool
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         VStack(spacing: 10) {
             header
+            ScrollViewReader { scroller in
             ScrollView {
                 VStack(spacing: 10) {
                     if !center.hasKey { keyCard }
@@ -28,10 +36,14 @@ struct AssistantView: View {
                     memoryCard
                     moneyCard
                     hiddenCard
+                    toldCard.id("told")
                 }
                 .padding(.bottom, 4)
             }
             .scrollIndicators(.never)
+            .onChange(of: toldJump) { withAnimation(.snappy(duration: 0.25)) { scroller.scrollTo("told", anchor: .bottom) } }
+            }
+            composer
         }
         .padding(.horizontal, 20)
         .onAppear(perform: refresh)
@@ -43,6 +55,7 @@ struct AssistantView: View {
         trusted = AssistantCenter.scratch || AXIsProcessTrusted()
         if !AssistantCenter.scratch { hotkeys.mediaKeys.refresh() }         // the permission may have been given since
         canSee = ScreenEye.isAllowed
+        center.memory.readTold()                // the file may have been edited by hand
         readMemory()
     }
 
@@ -308,10 +321,122 @@ struct AssistantView: View {
         .card()
         .confirmationDialog("감시 노트와 기억, 학습한 것을 모두 지울까요?", isPresented: $confirmForget) {
             Button("휴지통으로 옮기기", role: .destructive) { center.forgetEverything(); readMemory() }
-        } message: { Text("기억 폴더가 휴지통으로 가요. 비우기 전에는 되돌릴 수 있어요.") }
+        } message: { Text("기억 폴더가 휴지통으로 가요. 비우기 전에는 되돌릴 수 있어요. 직접 알려 준 것은 그대로 남아요.") }
     }
 
     private func open(_ file: MemoryFile) { NSWorkspace.shared.open(center.memory.url(file)) }
+
+    // MARK: What the user tells about themselves
+
+    /// The box at the bottom of the tab: type, Enter, and it is in.
+    private var composer: some View {
+        let empty = telling.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let kind = tellAs ?? ToldKind.guess(telling)
+        return HStack(alignment: .center, spacing: 8) {
+            Image(systemName: "person.crop.circle.badge.plus").font(.system(size: 15))
+                .foregroundStyle(empty ? Color.secondary : Theme.accent)
+            TextField("나에 대해 알려 주기 · 이름, 오늘 있던 일…", text: $telling, axis: .vertical)
+                .textFieldStyle(.plain).font(.system(size: 13)).lineLimit(1...4)
+                .focused($tellFocused)
+                .onSubmit(tell)
+            if !empty {
+                Button { tellAs = kind == .always ? .today : .always } label: { toldTag(kind == .always ? "늘" : "오늘", strong: kind == .always) }
+                    .buttonStyle(.plain)
+                    .help(kind == .always ? "늘 기억할 것으로 들어가요. 누르면 오늘 있었던 일로" : "오늘 있었던 일로 들어가요. 누르면 늘 기억할 것으로")
+            }
+            Button(action: tell) {
+                Image(systemName: "arrow.up.circle.fill").font(.system(size: 19))
+                    .foregroundStyle(empty ? Color.secondary.opacity(0.5) : Theme.accent)
+            }
+            .buttonStyle(.plain).disabled(empty)
+        }
+        .padding(.horizontal, 12).padding(.vertical, 9)
+        .card()
+    }
+
+    private func tell() {
+        let words = telling.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !words.isEmpty else { return }
+        let added = withAnimation(.snappy(duration: 0.25)) { center.memory.tell(words, kind: tellAs) }
+        telling = ""
+        tellAs = nil
+        tellFocused = true
+        freshlyTold = Set(added.map(\.id))
+        toldJump += 1
+        let marked = freshlyTold
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
+            if freshlyTold == marked { withAnimation(.easeOut(duration: 0.6)) { freshlyTold = [] } }
+        }
+    }
+
+    private func toldTag(_ title: String, strong: Bool) -> some View {
+        Text(title).font(.system(size: 10, weight: .semibold)).monospacedDigit()
+            .foregroundStyle(strong ? Theme.accent : Color.secondary)
+            .padding(.horizontal, 6).padding(.vertical, 2).frame(minWidth: 30)
+            .background(Capsule().fill(strong ? Theme.accent.opacity(0.14) : Theme.chipFill(scheme)))
+            .contentShape(Capsule())
+    }
+
+    /// What was told so far: what always holds, then today's. Older days stay behind "전부 보기".
+    private var toldCard: some View {
+        let all = center.memory.told, todayKey = AssistantMemory.key(Date())
+        let always = all.filter { $0.day == nil }, today = all.filter { $0.day == todayKey }, older = all.filter { $0.day != nil && $0.day != todayKey }
+        let folded = always.count > 8 || !older.isEmpty
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text("내가 알려 준 것").font(.system(size: 13, weight: .semibold))
+                if !all.isEmpty { Text("\(all.count)").font(.system(size: 11)).monospacedDigit().foregroundStyle(.tertiary) }
+                Spacer()
+                if !all.isEmpty { linkButton("파일 열기") { NSWorkspace.shared.open(center.memory.toldFile) } }
+            }
+            if all.isEmpty {
+                Text("이름, 다니는 곳, 좋아하는 것, 오늘 있었던 일처럼 Claude가 알아 두면 좋은 걸 아래 칸에 적고 Enter를 눌러 주세요.")
+                    .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } else {
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(showAllTold ? always : Array(always.suffix(8))) { toldRow($0, todayKey) }
+                    ForEach(today) { toldRow($0, todayKey) }
+                    if showAllTold { ForEach(older) { toldRow($0, todayKey) } }
+                }
+                if folded { linkButton(showAllTold ? "접기" : "전부 보기 (\(all.count))") { withAnimation(.snappy(duration: 0.2)) { showAllTold.toggle() } } }
+            }
+            if center.memory.toldOverflow > 0 {
+                Text("늘 알아 둘 것이 너무 길어서 뒤쪽 \(center.memory.toldOverflow)자쯤은 전해지지 않아요. 조금 줄여 주세요.")
+                    .font(.system(size: 11)).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+            }
+            Text("여기 적은 것은 Claude가 화면을 보거나 도울 때마다 함께 읽어요(Anthropic으로 전송). 비밀번호 같은 건 적지 마세요. 꼬리표를 누르면 늘 ↔ 오늘이 바뀌어요.")
+                .font(.system(size: 10.5)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .card()
+    }
+
+    private func toldRow(_ line: ToldLine, _ todayKey: String) -> some View {
+        let turn = line.day == nil ? "오늘 있었던 일로 바꾸기" : "늘 기억할 것으로 바꾸기"
+        return HStack(alignment: .firstTextBaseline, spacing: 7) {
+            Button { withAnimation(.snappy(duration: 0.2)) { _ = center.memory.retag(line) } } label: {
+                toldTag(line.day == nil ? "늘" : line.day == todayKey ? "오늘" : String((line.day ?? "").dropFirst(5)), strong: line.day == nil)
+            }
+            .buttonStyle(.plain).help(turn)
+            Text(line.text).font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            Button { withAnimation(.snappy(duration: 0.2)) { center.memory.untell(line) } } label: {
+                Image(systemName: "xmark").font(.system(size: 8, weight: .bold)).foregroundStyle(.tertiary).frame(width: 16, height: 16).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).help("지우기")
+        }
+        .padding(.horizontal, 6).padding(.vertical, 2)
+        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Theme.accent.opacity(freshlyTold.contains(line.id) ? 0.13 : 0)))
+        .padding(.horizontal, -6)
+        .contextMenu {
+            Button("고치기") { telling = line.text; tellAs = line.day == nil ? .always : .today; center.memory.untell(line); tellFocused = true }
+            Button(turn) { _ = center.memory.retag(line) }
+            Divider()
+            Button("지우기", role: .destructive) { center.memory.untell(line) }
+        }
+        .transition(.opacity)
+    }
 
     // MARK: Money
 
