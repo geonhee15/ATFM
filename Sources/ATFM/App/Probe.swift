@@ -183,6 +183,10 @@ enum Probe {
             MainActor.assumeIsolated { probeIdeas(); probeIdeaGrowth() }
             return
         }
+        if ProcessInfo.processInfo.environment["ATFM_PROBE_PALETTE"] != nil {   // the command palette's finding and reading on made-up things (no window, nothing done)
+            MainActor.assumeIsolated { probePalette() }
+            return
+        }
         if let mode = ProcessInfo.processInfo.environment["ATFM_PROBE_ASSISTANT"] {   // "1" — when the assistant looks, offers and learns, on made-up days (no screen, no request) · "eye" — one real picture, in memory only
             MainActor.assumeIsolated { mode == "eye" ? probeAssistantEye() : probeAssistant() }
             return

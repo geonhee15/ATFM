@@ -22,6 +22,7 @@ final class AppState {
     @ObservationIgnored var applyAppearance: ((AppearanceMode) -> Void)?
     @ObservationIgnored var resizeBubble: ((BubbleResizeDelta) -> Void)?
     @ObservationIgnored var resetBubbleSize: (() -> Void)?
+    @ObservationIgnored var openPalette: (() -> Void)?
     private static let appearanceKey = "appearanceMode"
 
     init() {

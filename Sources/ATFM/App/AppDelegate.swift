@@ -49,6 +49,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let soundPanel = SoundPanel()
     private let nowPlaying = NowPlayingMonitor()
     private var miniPlayer: MiniPlayerController?
+    private let palette = CommandPalette()
+    private var palettePanel: PalettePanelController?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let launchStart = Date()
@@ -340,6 +342,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .autoClick: { [weak self] in self?.autoClicker.toggle() },
             .assistantHelp: { [weak self] in self?.assistant?.callForHelp() },
             .assistantWatch: { [weak self] in self?.assistant?.toggleWatching() },
+            .palette: { [weak self] in self?.palettePanel?.toggle() },
         ]
         audioEditor.notify = { [weak self] title, message in
             self?.screenTools.hud.show(.message("\(title) · \(message)", symbol: "waveform"), duration: 2.5)
@@ -417,6 +420,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appState.applyAppearance = { [weak self] _ in self?.applyLook() }
         ThemeManager.shared.onChange = { [weak self] _ in self?.applyLook() }
         self.bubble = bubble
+        setUpPalette()
         applyLook()
         NSLog("ATFM: appearance mode %@, theme %@ (bundle %@)", appState.appearanceMode.rawValue,
               ThemeManager.shared.current.rawValue, Bundle.main.bundleIdentifier ?? "nil")
@@ -674,6 +678,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         miniPlayer?.apply(tint: theme.tint)
         screenTools.appearance = appearance
         assistantCard?.appearance = appearance
+        palettePanel?.appearance = appearance
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -792,6 +797,292 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         bubble?.toggle()
     }
 
+    // MARK: - 명령 팔레트
+
+    @objc private func openPaletteFromMenu() {
+        // After the menu has gone: it would take the keyboard back from the palette on its way out.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in MainActor.assumeIsolated { self?.palettePanel?.show() } }
+    }
+
+    private func setUpPalette() {
+        let panel = PalettePanelController(palette: palette)
+        palettePanel = panel
+        palette.world = { [weak self] in self?.paletteWorld() ?? PaletteWorld() }
+        appState.openPalette = { [weak panel] in panel?.show() }
+        if CommandPalette.scratch {
+            // A run on scratch data writes down what it would have done, and does none of it.
+            palette.trace = { NSLog("ATFM palette: %@", $0) }
+            palette.perform = { NSLog("ATFM palette: would do %@", $0.description) }
+            runPaletteDebug(panel)
+        } else {
+            palette.perform = { [weak self] action in self?.performPalette(action) }
+        }
+    }
+
+    /// What the commands are written from: read when the palette opens, nothing kept.
+    private func paletteWorld() -> PaletteWorld {
+        var world = PaletteWorld()
+        world.timerRunning = timers.timerRunning
+        world.timerPaused = timers.timerPaused
+        world.timerFinished = timers.timerFinished
+        world.timerDuration = timers.duration
+        world.stopwatchRunning = timers.stopwatchRunning
+        world.stopwatchHasTime = timers.stopwatchElapsed() > 0
+        world.awake = keepAwake.isActive
+        world.watching = assistant?.isWatching ?? false
+        world.privacyOn = chatPrivacy.isEnabled
+        world.autoClickRunning = autoClicker.isRunning
+        world.autoScrollOn = autoScroller.isEnabled
+        world.backlightAvailable = quickActions.keyboardBacklightAvailable
+        world.hiddenFilesShown = FinderPrefs.showsHiddenFiles
+        world.desktopIconsHidden = !FinderPrefs.desktopIconsVisible
+        world.appearance = appState.appearanceMode
+        world.theme = ThemeManager.shared.current
+        world.miniPlayerOn = miniPlayer?.isEnabled ?? false
+        if !CommandPalette.scratch, let volume = miniPlayer?.systemVolume, volume.isAvailable { world.muted = volume.isMuted }
+        world.calcDegrees = calculator.degrees
+        world.clips = viewModel?.items ?? []
+        world.notes = notes?.notes ?? []
+        world.todos = checklist?.items ?? []
+        return world
+    }
+
+    private func performPalette(_ action: PaletteAction) {
+        guard action.needsClearScreen else { return doPalette(action) }
+        // Picking from the screen starts once the palette is gone and the keyboard is back where it was.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in MainActor.assumeIsolated { self?.doPalette(action) } }
+    }
+
+    /// The one place where a chosen row becomes something done.
+    private func doPalette(_ action: PaletteAction) {
+        func say(_ text: String, _ symbol: String) { screenTools.hud.show(.message(text, symbol: symbol), duration: 1.8) }
+        func short(_ text: String) -> String { text.count > 28 ? String(text.prefix(28)) + "…" : text }
+        func reveal(_ tab: AppTab) {
+            appState.select(tab)
+            if bubble?.isVisible != true { bubble?.show() }
+        }
+        func showNotes(_ section: String) {
+            UserDefaults.standard.set(section, forKey: "memoSection")
+            NotificationCenter.default.post(name: .atfmMemoSection, object: section)
+        }
+        /// A quick action tells of trouble in its own tab; the palette has to pass it on.
+        func quick(_ done: String, _ symbol: String, _ work: () -> Void) {
+            let before = quickActions.status
+            work()
+            if let status = quickActions.status, status != before, status.isError { say(status.text, "exclamationmark.triangle") } else { say(done, symbol) }
+        }
+        switch action {
+        case .openTab(let tab):
+            reveal(tab)
+        case .openSection(let tab, let section):
+            switch tab {
+            case .timers: UserDefaults.standard.set(section, forKey: "timersSection")
+            case .notes: showNotes(section)
+            case .dictionary: if let wanted = DictionaryHub.Section(rawValue: section) { dictionary.section = wanted }
+            default: break
+            }
+            reveal(tab)
+        case .startTimer(let seconds):
+            timers.resetTimer()
+            timers.setDuration(seconds)
+            timers.startTimer()
+            say("\(PaletteParser.words(for: seconds)) 타이머 시작", "timer")
+        case .timerStart:
+            let resumed = timers.timerPaused
+            if timers.timerFinished { timers.resetTimer() }
+            timers.startTimer()
+            say(resumed ? "타이머 계속" : "\(PaletteParser.words(for: timers.remaining())) 타이머 시작", "play.circle")
+        case .timerPause:
+            timers.pauseTimer()
+            say("타이머 일시 정지 · \(TimerCenter.format(timers.remaining(), showFraction: false)) 남음", "pause.circle")
+        case .timerReset:
+            timers.resetTimer()
+            say("타이머를 지웠어요", "arrow.counterclockwise.circle")
+        case .timerAddMinute:
+            timers.addMinute()
+            say("1분 더 · \(TimerCenter.format(timers.remaining(), showFraction: false)) 남음", "plus.circle")
+        case .stopwatchToggle:
+            timers.stopwatchToggle()
+            say(timers.stopwatchRunning ? "스톱워치 시작" : "스톱워치 멈춤 · \(TimerCenter.format(timers.stopwatchElapsed(), showFraction: false))", "stopwatch")
+        case .stopwatchReset:
+            timers.stopwatchReset()
+            say("스톱워치를 지웠어요", "arrow.counterclockwise")
+        case .keepAwake(let on):
+            keepAwake.setActive(on)
+            say(on ? "절전 방지 켬" : "절전 방지 끔", on ? "moon.zzz.fill" : "moon.zzz")
+        case .captureText:
+            screenTools.captureText()
+        case .pickColor:
+            screenTools.pickColor()
+        case .assistantHelp:
+            assistant?.callForHelp()
+        case .assistantWatch(let on):
+            if let assistant, assistant.isWatching != on { assistant.toggleWatching() }
+        case .chatPrivacy(let on):
+            chatPrivacy.setEnabled(on)
+        case .autoClick(let on):
+            if autoClicker.isRunning != on { autoClicker.toggle() }
+        case .autoScroll(let on):
+            autoScroller.setEnabled(on)
+            say(on ? "자동 스크롤 켬" : "자동 스크롤 끔", "play.square.stack")
+        case .lockScreen:
+            let before = quickActions.status
+            quickActions.lockScreen()
+            if let status = quickActions.status, status != before, status.isError { say(status.text, "exclamationmark.triangle") }
+        case .screenSaver:
+            quickActions.startScreenSaver()
+        case .sleepDisplay:
+            let before = quickActions.status
+            quickActions.sleepDisplay()
+            if let status = quickActions.status, status != before, status.isError { say(status.text, "exclamationmark.triangle") }
+        case .keyboardBacklight(let on):
+            quick(on ? "키보드 백라이트 켬" : "키보드 백라이트 끔", "keyboard") { quickActions.setKeyboardBacklight(on) }
+        case .hiddenFiles(let on):
+            quick(on ? "숨김 파일을 보여요" : "숨김 파일을 가려요", "eye.square") { quickActions.setShowHiddenFiles(on) }
+        case .desktopIcons(let hidden):
+            quick(hidden ? "데스크탑 아이콘을 숨겼어요" : "데스크탑 아이콘을 보여요", "menubar.dock.rectangle") { quickActions.setDesktopIconsHidden(hidden) }
+        case .ejectAll:
+            quickActions.ejectAll()
+            if let status = quickActions.status { say(status.text, status.isError ? "exclamationmark.triangle" : "eject") }
+        case .appearance(let mode):
+            appState.setAppearance(mode)
+            say("ATFM 모양: \(mode.title)", "circle.lefthalf.filled")
+        case .theme(let theme):
+            ThemeManager.shared.set(theme)
+            say("테마: \(theme.title)", "paintpalette")
+        case .playPause:
+            nowPlaying.togglePlayPause()
+        case .nextTrack:
+            nowPlaying.next()
+        case .previousTrack:
+            nowPlaying.previous()
+        case .miniPlayer(let on):
+            miniPlayer?.setEnabled(on)
+            say(on ? "미니 플레이어 켬" : "미니 플레이어 끔", "music.note.list")
+        case .mute(let on):
+            miniPlayer?.systemVolume.setMuted(on)
+            say(on ? "음소거" : "음소거를 풀었어요", on ? "speaker.slash.fill" : "speaker.wave.2.fill")
+        case .speedTest:
+            reveal(.network)
+            speedTester.run()
+        case .newNote(let text):
+            guard let notes else { return }
+            if text.isEmpty {
+                _ = notes.addNote()
+                showNotes("notes")
+                reveal(.notes)
+            } else {
+                // Jotted down without leaving what is open in the tab.
+                let open = notes.selectedID
+                _ = notes.addNote()
+                notes.update(text: text)
+                if let open, notes.notes.contains(where: { $0.id == open }) { notes.select(open) }
+                say("메모로 저장: \(short(text))", "note.text.badge.plus")
+            }
+        case .addTodo(let text, let someday):
+            checklist?.add(text, someday: someday)
+            say((someday ? "언젠가 할 일에 추가: " : "체크리스트에 추가: ") + short(text), "checklist")
+        case .toggleTodo(let id):
+            guard let checklist, let item = checklist.items.first(where: { $0.id == id }) else { return }
+            checklist.toggle(id)
+            say((item.isDone ? "다시 할 일로: " : "끝냄: ") + short(item.text), item.isDone ? "circle" : "checkmark.circle.fill")
+        case .openNote(let id):
+            notes?.select(id)
+            showNotes("notes")
+            reveal(.notes)
+        case .copyClip(let id):
+            guard let viewModel, let item = viewModel.items.first(where: { $0.id == id }) else { return }
+            viewModel.copyToPasteboard(item)
+            say("복사했어요 · ⌘V로 붙여 넣기", "doc.on.clipboard")
+        case .copyText(let text):
+            gemini?.copyToPasteboard?(text)
+            say("\(short(text)) 복사했어요", "equal.circle")
+        case .tell(let text):
+            let added = assistant?.memory.tell(text) ?? []
+            say(added.isEmpty ? "이미 적혀 있어요" : added[0].day == nil ? "기억했어요 · 늘 알아 둘 것" : "기억했어요 · 그날의 일", "person.text.rectangle")
+        case .lookUp(let text):
+            dictionary.section = DictionaryHub.isLatin(text) ? .english : .korean
+            dictionary.query = text
+            dictionary.lookup()
+            reveal(.dictionary)
+        case .translate(let text):
+            translator.sourceText = text
+            reveal(.translate)
+            // Once the tab is there to carry the request out.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                MainActor.assumeIsolated { if self?.translator.canTranslate == true { self?.translator.translate() } }
+            }
+        case .askAI(let text):
+            gemini?.draft = text
+            reveal(.ai)
+        case .quit:
+            NSApp.terminate(nil)
+        }
+    }
+
+    /// ATFM_DEBUG_PALETTE, on scratch data only: steps separated by ";" — "fill" (made-up copied texts, notes and
+    /// things to do), "open", "type:<글>", "down" · "up" · "tab", "run", "close", "shot:<png>" (a picture of the card,
+    /// which stays beyond every display), "wait:<초>". What it finds and what it would do go to the log.
+    private func runPaletteDebug(_ panel: PalettePanelController) {
+        guard let script = ProcessInfo.processInfo.environment["ATFM_DEBUG_PALETTE"] else { return }
+        monitor?.stop()             // nothing copied while this runs may end up among the made-up things
+        let steps = script.components(separatedBy: ";").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            for step in steps {
+                guard let self else { return }
+                let parts = step.split(separator: ":", maxSplits: 1).map(String.init)
+                let word = parts[0], value = parts.count > 1 ? parts[1] : ""
+                switch word {
+                case "fill": self.fillPaletteSample()
+                case "open": panel.show()
+                case "close": self.palette.close()
+                case "type":
+                    self.palette.query = value
+                    let rows = self.palette.results.prefix(8).map { "[\($0.kind.rawValue)] \($0.title)" }.joined(separator: " | ")
+                    NSLog("ATFM palette: \"%@\" → %d rows: %@", value, self.palette.results.count, rows)
+                case "down": panel.handle(keyCode: 125, flags: [])
+                case "up": panel.handle(keyCode: 126, flags: [])
+                case "tab": panel.handle(keyCode: 48, flags: [])
+                case "run":
+                    NSLog("ATFM palette: enter on \"%@\"", self.palette.selected?.title ?? "(nothing)")
+                    self.palette.run()
+                    NSLog("ATFM palette: open after run = %d", self.palette.isOpen ? 1 : 0)
+                case "shot":
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    panel.debugSnapshot(to: value)
+                case "wait": try? await Task.sleep(nanoseconds: UInt64((Double(value) ?? 1) * 1_000_000_000))
+                default: NSLog("ATFM palette: unknown step %@", step)
+                }
+                try? await Task.sleep(nanoseconds: 300_000_000)
+            }
+            NSLog("ATFM palette: script done")
+        }
+    }
+
+    /// Made-up things to look through, written into the scratch folder's own stores.
+    private func fillPaletteSample() {
+        guard CommandPalette.scratch, let viewModel, let checklist, let notes else { return }
+        let now = Date()
+        let copied: [(String, String, TimeInterval)] = [
+            ("https://example.com/atfm/release-notes", "Safari", 40),
+            ("회의록 초안: 다음 주 화요일까지 발표 자료 정리", "메모", 600),
+            ("let palette = CommandPalette()", "Xcode", 3_600),
+            ("서울특별시 가나구 다라로 123", "지도", 7_200),
+            ("회의실 예약 번호 A-2417", "Mail", 90_000),
+        ]
+        for (text, app, ago) in copied.reversed() {
+            viewModel.ingest(CapturedClip(payload: .text(text), source: SourceApp(name: app, bundleID: nil, path: nil), date: now.addingTimeInterval(-ago)))
+        }
+        for text in ["발표 자료 초안 쓰기", "우유 사기", "회의 안건 정리해서 보내기"] { checklist.add(text) }
+        checklist.add("기타 줄 갈기", someday: true)
+        for text in ["독서 기록\n이번 달에 읽은 책 정리\n회의 때 추천받은 책도 적기", "여행 준비물\n충전기, 여권, 우산"] {
+            _ = notes.addNote()
+            notes.update(text: text)
+        }
+        NSLog("ATFM palette: filled — %d copied, %d to do, %d notes", viewModel.items.count, checklist.items.count, notes.notes.count)
+    }
+
     private func showContextMenu() {
         guard let statusItem else { return }
         let menu = NSMenu()
@@ -799,6 +1090,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let open = NSMenuItem(title: title, action: #selector(toggleFromMenu), keyEquivalent: "")
         open.target = self
         menu.addItem(open)
+        let find = NSMenuItem(title: "명령 팔레트  \(screenTools.hotkeys.combo(for: .palette).display)", action: #selector(openPaletteFromMenu), keyEquivalent: "")
+        find.target = self
+        menu.addItem(find)
         menu.addItem(.separator())
         if let assistant, assistant.hasKey {
             let watch = NSMenuItem(title: "상시 감시", action: #selector(toggleAssistantWatching), keyEquivalent: "")

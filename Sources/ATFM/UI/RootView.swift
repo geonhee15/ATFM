@@ -199,7 +199,7 @@ struct RootView: View {
                         appState.select(.ideas)
                     }
                 case .settings:
-                    SettingsView(vm: viewModel, appState: appState)
+                    SettingsView(vm: viewModel, appState: appState, hotkeys: screenTools.hotkeys)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)

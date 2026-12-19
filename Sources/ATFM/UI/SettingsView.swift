@@ -4,6 +4,7 @@ import ServiceManagement
 struct SettingsView: View {
     @Bindable var vm: ClipboardViewModel
     var appState: AppState
+    var hotkeys: ToolHotkeys
     @AppStorage(SettingsKey.maxItems) private var maxItems = 2000
     @AppStorage(SettingsKey.moveDuplicatesToTop) private var moveDuplicatesToTop = true
     @AppStorage(SettingsKey.captureImages) private var captureImages = true
@@ -16,6 +17,8 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 16) {
                 sectionTitle("기록")
                 historyCard
+                sectionTitle("명령 팔레트")
+                paletteCard
                 sectionTitle("일반")
                 generalCard
                 sectionTitle("정보")
@@ -39,6 +42,21 @@ struct SettingsView: View {
             toggleRow("이미지 저장", "복사한 이미지도 기록에 남깁니다", $captureImages)
             rowDivider
             toggleRow("파일 복사 저장", "Finder에서 복사한 파일 경로를 기록", $captureFiles)
+        }
+        .card()
+    }
+
+    private var paletteCard: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HotkeyRow(action: .palette, hotkeys: hotkeys)
+            if let message = hotkeys.message, hotkeys.recording == nil {
+                Text(message).font(.system(size: 10.5)).foregroundStyle(.orange).padding(.horizontal, 14).padding(.bottom, 8)
+            }
+            rowDivider
+            SettingsRow(title: "어디서든 한 줄로", subtitle: "탭 · 동작 · 클립보드 · 메모 · 할 일 찾기. 예: 타이머 25분, 12*3, ㅋㄹㅂㄷ") {
+                Button("열기") { appState.openPalette?() }
+                    .controlSize(.small)
+            }
         }
         .card()
     }

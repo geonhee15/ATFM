@@ -2,7 +2,7 @@
 
 맥을 쓰면서 "이거 하나 더 있었으면…" 싶었던 기능들을 메뉴 막대 앱 하나에 모아가는 프로젝트입니다.
 클립보드 기록으로 시작해서 체크리스트 · 메모(미니 메모·스토리보드) · 시스템/네트워크 모니터 · 빠른 동작 · 빠른 툴(화면 OCR·스포이드) ·
-쇼츠 자동 스크롤 · 오토클릭 · 파일 변환/다운로드 · 오디오 편집기 · 미니 플레이어 · 간편 AI · 아이디어 공장 · 화면을 보고 먼저 도와주는 ATFM Assistant까지, 탭 하나씩 늘려가고 있습니다.
+쇼츠 자동 스크롤 · 오토클릭 · 파일 변환/다운로드 · 오디오 편집기 · 미니 플레이어 · 간편 AI · 아이디어 공장 · 화면을 보고 먼저 도와주는 ATFM Assistant까지, 탭 하나씩 늘려가고 있습니다. 탭이 많아져도 **명령 팔레트**(⌘⇧Space) 한 줄이면 어디든 바로 갑니다.
 
 ## 스크린샷
 
@@ -52,6 +52,9 @@
   </tr>
   <tr>
     <td align="center" colspan="3"><img src="docs/screenshots/assistant.png" width="690"><br><b>ATFM Assistant</b><br><sub>막힌 것 같으면 "도와줄게" → "지금 상황 보니까 … 같은데 맞아?" → 답 (샘플)</sub></td>
+  </tr>
+  <tr>
+    <td align="center" colspan="3"><img src="docs/screenshots/palette.png" width="520"><br><b>명령 팔레트</b><br><sub>⌘⇧Space — 탭 · 동작 · 할 일 · 메모 · 클립보드를 한 줄로 (샘플)</sub></td>
   </tr>
 </table>
 
@@ -445,6 +448,20 @@
   - **비용**: 감시에는 하루 한도(기본 $1, $0.5 ~ $5 또는 없음)가 있어서 넘으면 다음 날까지 쉼. ⌘F1로 부른 도움은 한도와 상관없이 됨. 금액은 정가 기준 추정
   - F1 · F9가 밝기 · 다음 곡으로 잡힌 키보드에서도 ⌘와 함께면 그대로 됨(손쉬운 사용 권한이 있을 때만 · 없으면 fn도 함께).
     이때 ⌘ + 밝기 내리기의 원래 기능(외장 모니터 미러링 전환)은 대신 가로챔. 조합은 탭에서 바꿀 수 있음
+- **명령 팔레트**: 어느 앱에서든 **⌘⇧Space**(설정에서 바꿀 수 있음 · 메뉴 막대 우클릭 메뉴에도 있음)를 누르면 화면 가운데에 한 줄이 뜨고,
+  ATFM 전체를 거기서 찾고 실행합니다. ATFM을 앞으로 가져오지 않고 키보드만 잠깐 받았다가, Esc · 바깥 클릭 · 단축키 다시 · 실행하면 바로 돌려줌
+  - **탭으로 가기**: 탭 25개 전부, 그리고 탭 안의 화면(스톱워치 · 스토리보드 · 주기율표). 다른 이름으로도 찾음(clip, todo, 잠자기, 와이파이 …)
+  - **탭을 열지 않고 하기**: 타이머 시작 · 일시 정지 · 1분 더 · 지우기, 스톱워치, 절전 방지, 채팅 프라이버시, 상시 감시 · 도움 부르기, 오토클릭,
+    자동 스크롤, 미니 플레이어, 음소거, 재생 / 다음 곡 / 이전 곡, 화면 텍스트 복사, 화면 색상 추출, 화면 잠금, 화면 보호기, 디스플레이 끄기,
+    키보드 백라이트, 숨김 파일, 데스크탑 아이콘, 외장 디스크 추출, 인터넷 속도 측정, 새 메모, ATFM 모양 · 테마. 켜고 끄는 것은 지금 상태에 맞춰
+    "켜기" 또는 "끄기" 하나만 나오고, 결과는 화면 위 HUD로 알려 줌
+  - **한 줄이 곧 명령**: `타이머 25분` · `1시간 반` · `10m` → 그 길이로 바로 시작. `12*3` · `sqrt(16)+1` · `= 7` → 답이 첫 줄에 나오고 Enter로 복사
+    (1,024로 보여 주고 1024로 복사). `할 일 우유 사기` · `언젠가 …` · `메모 …` · `기억 …`(Assistant에게 알려 주기) · `사전 …` · `번역 …` · `ai …`
+  - **넣어 둔 것 찾기**: 할 일(Enter로 끝냄 표시), 메모(찾은 줄을 보여 주고 Enter로 열기), 복사 기록(최근 1,500개에서 Enter로 다시 복사).
+    아무것도 못 찾은 글은 체크리스트 · 메모 · 사전 · 번역으로 보낼 수 있음
+  - **한글을 치는 대로**: 글자를 자판 단위로 풀어서 맞추기 때문에 `ㅋ` → `크` → `클` → `클ㄹ` → `클립`처럼 조합 중에도 계속 같은 것을 가리키고,
+    초성만 쳐도 됨(`ㅋㄹㅂㄷ` → 클립보드, `ㅎㅁ ㅈㄱ` → 화면 잠금). 영문은 띄엄띄엄 쳐도 됨(`clp`)
+  - 아무것도 치지 않으면 최근에 쓴 것 다섯 개가 위에 오고, 자주 고른 것은 같은 글자에서 더 위로 올라옴. ↑ ↓ · ⌃N ⌃P · ⇥로 이동, Enter로 실행
 
 데이터는 `~/Library/Application Support/ATFM/clipboard.sqlite` 에 SQLite로 저장됩니다.
 
@@ -475,6 +492,8 @@
   아이디어 하나를 20초 띄우는 데 CPU 약 0.2초, 340pt를 흐르는 약 10초 동안은 코어 하나의 약 3%(조판을 매번 할 때는 약 6.5%)
 - ATFM Assistant는 켜 둔 동안 10초에 한 번 손이 쉬는 시간과 맨 앞 앱만 확인하고(한 번에 약 0.15 ms), 화면은 볼 이유가 있을 때만 찍습니다(한 장에
   약 0.1 ~ 0.2초). 꺼 두면 타이머도 없습니다
+- 명령 팔레트는 닫혀 있는 동안 하는 일이 없습니다(전역 단축키 하나뿐). 열 때 앱 상태를 한 번 읽고, 복사 기록은 첫 글자를 칠 때 한 번만 풀어 둡니다 —
+  복사한 글 1,500개 기준 처음 약 50 ms, 그다음부터 글자 하나에 약 4 ms(디버그 빌드에서 잰 값)
 - 자동 스크롤은 브라우저 목록을 프로세스 목록 한 번으로 구하고, 바뀐 게 없으면 관찰 가능한 값을 다시 쓰지 않습니다
 - 캐시 상한: 앱 아이콘 400개, 가사 기억 80곡, 클립보드 썸네일 400개(NSCache)
 - 릴리스 빌드는 `-O -wmo -dead_strip`(모듈 전체 최적화 + 안 쓰는 코드 제거). 유휴(말풍선 닫힘) CPU 약 0.4%, 스레드 7개
@@ -530,6 +549,8 @@ Xcode가 있다면 `Package.swift` 를 열어서 빌드해도 됩니다.
 | `ATFM_DEBUG_IDEAS_SAMPLE=1` (+`ATFM_DEBUG_IDEAS_OPEN=1`, `ATFM_DEBUG_IDEAS_DRAFT="키워드"`) | 아이디어 공장 탭을 가짜 공장 둘로 채웁니다(스냅샷용). OPEN은 첫 공장의 보관함을 펼치고, DRAFT는 그 키워드로 "공장을 만들까요?" 카드를 띄웁니다. `ATFM_DEBUG_IDEAS_PLAN="open:4,ask:1,wait:2,error:6"`은 첫 공장의 그 번호 아이디어 밑에 계획 영역을 펼칩니다(wait는 쓰는 중, error는 실패한 모습 — 요청은 없음) |
 | `ATFM_DEBUG_IDEAS_GROW="plan:4,send:2,step:4,clear:4"` (+`ATFM_DEBUG_DATA_DIR`) | "키우기"를 마우스 없이 차례로 실행합니다(첫 공장의 아이디어 번호로) — plan은 계획 요청(`ATFM_DEBUG_CLAUDE_URL`의 대역 서버가 있을 때만 나감), send는 아이디어를 "언젠가"로, step은 첫걸음을 오늘 할 일로, clear는 계획 지우기. `ATFM_DEBUG_IDEAS_RUN=1`과 함께면 단계마다 "ATFM ideas: grow …"가 남고, 체크리스트도 지정 폴더의 것만 씀 |
 | `ATFM_PROBE_ASSISTANT=1\|eye ATFM --probe` | ATFM Assistant의 판단하는 부분을 **화면도 요청도 없이** 검사합니다 — 언제 볼지(가짜 하루), 응 / 아니로 배우기, 기억 파일, 직접 알려 주기(늘 / 오늘 짐작, 손으로 고친 파일 읽기, 요청에 넣는 범위), 단축키 이름, 미디어 키. `eye`는 화면 기록 권한이 이미 있을 때만 실제 화면을 메모리에서 한 번 찍어 크기 · 시간 · 밝기 단계 수만 출력합니다(저장 · 전송 없음) |
+| `ATFM_PROBE_PALETTE=1 ATFM --probe` | 명령 팔레트의 판단하는 부분을 **창도 키 입력도 없이** 가짜 데이터로 검사합니다 — 조합 중인 한글 · 초성 · 다른 이름으로 찾기, 시간 길이와 계산식 읽기, 한 줄 명령, 넣어 둔 것의 순서, 상태에 따른 켜기/끄기, 고르기와 최근에 쓴 것, 속도. 고른 것은 실행하지 않고 이름만 적습니다 |
+| `ATFM_DEBUG_PALETTE="fill;open;type:글;down;run;shot:<png>;close"` (+`ATFM_DEBUG_DATA_DIR`) | 팔레트를 마우스 · 키보드 없이 차례로 움직입니다(가짜 복사 기록 · 할 일 · 메모 채우기, 열기, 치기, ↑↓, Enter, 그림 저장). 창은 화면 밖에 있고 키보드를 받지 않으며, 고른 것은 로그에만 적고 실행하지 않습니다 |
 | `ATFM_DEBUG_ASSISTANT=fill\|card:<단계>` (+`ATFM_DEBUG_DATA_DIR`, `ATFM_DEBUG_ASSISTANT_CARD=<png>`) | 탭을 가짜 기록으로 채우거나, 카드를 그 단계(looking · offer · guess · words · blind · talk · thinking · permission · problem)로 화면 밖에 그려 저장합니다. `card:offer,frames`는 커지는 장면 12장, `card:offer,hittest`는 투명한 부분의 클릭이 통과하는지 |
 | `ATFM_DEBUG_ASSISTANT_PLAY="watch;look:stall;yes;right:;say:글;no;tell:글;tidy"` (+`ATFM_DEBUG_CLAUDE_URL`, `ATFM_DEBUG_DATA_DIR`) | 감시부터 대화 · 첨부 · 컴퓨터 조작(연습 모드, 실제 입력 없음) · 정리까지를 대역 서버로 차례로 실행하고 단계마다 상태를 로그로 남깁니다. 화면은 가짜 그림을 씁니다 |
 | `ATFM_DEBUG_IDEAS_ASK="아이디어\|또 하나"` (+`ATFM_DEBUG_TICKER_DIR`) | 메뉴 막대의 질문(전구 + 글자 + ✓ ✗)을 화면 밖에서 단계별로 그려 `ask-N.png`로 저장하고, ✓ ✗의 위치와 클릭 판정을 로그로 남깁니다 |
@@ -577,6 +598,7 @@ Sources/ATFM
 ├── AI/          Gemini REST 클라이언트(SSE 스트리밍) + 대화 저장
 ├── Ideas/       아이디어 공장 (ClaudeAPI: Messages API 스트리밍 · IdeaPrompt: 프롬프트/중복 판별 · IdeaPlan: 승인한 아이디어의 세 줄 계획 · IdeaFactoryCenter: 공장 · 보관함 · 가동 루프 · IdeaChime: 합성한 알림음 · KeyVault: 키체인)
 ├── Assistant/   ATFM Assistant (ScreenEye: 화면 찍기와 가릴 앱 · WatchSense: 언제 볼까 · HelpPolicy: 응/아니로 배우기 · AssistantMemory: 마크다운 기억과 직접 알려 준 것 · AssistantSession: 대화와 도구 · AssistantHands: 컴퓨터 조작 · AssistantCard: 카드 창 · AssistantAPI/Prompt · AssistantCenter: 전체 흐름)
+├── Palette/     명령 팔레트 (PaletteText: 한글을 자판 단위로 풀어 맞추기 · PaletteParser: 시간 길이 · 계산식 · 한 줄 명령 · PaletteItems: 명령 목록과 넣어 둔 것 · CommandPalette: 순서 매기기와 최근에 쓴 것 · PalettePanel: 창과 키)
 ├── Sound/       사운드 (프로세스 오디오 탭 앱별 볼륨, 좌우 채널/팬, 사운드 필터 효과 체인과 대상 계획(SoundFilterPlan), 노치 비주얼라이저 오버레이, 노치 진행선(NotchProgress), 노치 곡 제목(NotchTitle)과 그 너비의 움직임(NotchStretch), SystemMuteOutput: 기본 출력의 음소거 스위치와 헤드폰 구별)
 ├── Convert/     파일 변환 (ImageIO · ffmpeg · AVFoundation 엔진, 변환 큐) + yt-dlp 다운로더
 ├── NowPlaying/  Now Playing 브리지 클라이언트, 미니 플레이어 패널, LRCLIB 가사
