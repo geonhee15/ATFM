@@ -316,3 +316,38 @@ struct MarkView: View {
         }
     }
 }
+
+extension ScreenMarks {
+    /// The last whole picture of the screen the model was given, and the Mac at that moment.
+    typealias Shown = (picture: ScreenPicture, front: String, windows: [HandsWindow])
+
+    /// Draws what the model pointed at (`marks` of point_at_screen, in pixels of the picture it last saw) — but
+    /// only where the screen is still what the model saw: a ring around the wrong thing is worse than none.
+    /// Returns what to tell the model.
+    static func point(_ list: [[String: Any]]?, shown: Shown?, world: HandsWorld, hiding: Set<String>, board: ScreenMarks? = nil) -> (refused: Bool, words: String) {
+        let board = board ?? .shared
+        guard let shown else { return (true, "가장 최근에 받은 전체 화면 사진이 없거나 오래됨. 화면을 다시 본 뒤에 표시할 것") }
+        guard let list, !list.isEmpty else { return (true, "marks가 비어 있음") }
+        guard !world.isLocked, !world.isTypingSecret else { return (true, "지금은 화면에 표시하지 않음") }
+        guard world.frontApp == shown.front else { return (true, "그 사진을 찍은 뒤로 앞에 있는 앱이 바뀌어서 표시하지 않음. 화면을 다시 보고 표시할 것") }
+        let windows = world.windows(), scale = shown.picture.bounds.width / CGFloat(max(1, shown.picture.width))
+        var marks: [ScreenMark] = []
+        for (index, entry) in list.prefix(4).enumerated() {
+            guard let x = (entry["x"] as? NSNumber)?.doubleValue, let y = (entry["y"] as? NSNumber)?.doubleValue, let center = shown.picture.point(x: x, y: y) else {
+                return (true, "\(index + 1)번의 x, y가 사진(\(shown.picture.width) × \(shown.picture.height)) 밖임")
+            }
+            let label = (entry["label"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\n", with: " ")
+            guard !label.isEmpty else { return (true, "\(index + 1)번에 label이 없음") }
+            let window = HandsWindow.top(at: center, in: windows)
+            guard HandsWindow.same(window, HandsWindow.top(at: center, in: shown.windows)) else {
+                return (true, "\(index + 1)번 자리의 창이 사진을 찍은 뒤로 움직이거나 닫혀서 표시하지 않음. 화면을 다시 보고 표시할 것")
+            }
+            let width = min(shown.picture.bounds.width, CGFloat(max(0, (entry["width"] as? NSNumber)?.doubleValue ?? 0)) * scale)
+            let height = min(shown.picture.bounds.height, CGFloat(max(0, (entry["height"] as? NSNumber)?.doubleValue ?? 0)) * scale)
+            marks.append(ScreenMark(target: CGRect(x: center.x - width / 2, y: center.y - height / 2, width: width, height: height),
+                                    label: String(label.prefix(28)), number: index + 1, window: window))
+        }
+        board.show(marks, world: world, hiding: hiding)
+        return (false, "화면에 \(marks.count)개 표시함. 같은 내용을 글로 길게 되풀이하지 말 것")
+    }
+}

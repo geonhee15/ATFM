@@ -196,7 +196,7 @@ enum Probe {
             return
         }
         if let mode = ProcessInfo.processInfo.environment["ATFM_PROBE_ASSISTANT"] {   // "1" — when the assistant looks, offers and learns, on made-up days (no screen, no request) · "eye" — one real picture, in memory only · "feed" — the live feed and the ear on made-up frames and made-up sound (nothing read from the screen, nothing played) · "stream" — the real feed for a few seconds, numbers only
-            MainActor.assumeIsolated { mode == "hands" ? probeAssistantHands() : mode == "windows" ? probeAssistantWindows() : mode.hasPrefix("marks:") ? probeAssistantMarks(to: String(mode.dropFirst(6))) : mode == "eye" ? probeAssistantEye() : mode == "feed" ? probeAssistantFeed() : mode == "stream" ? probeAssistantStream() : probeAssistant() }
+            MainActor.assumeIsolated { mode == "live" ? probeAssistantLive() : mode == "hands" ? probeAssistantHands() : mode == "windows" ? probeAssistantWindows() : mode.hasPrefix("marks:") ? probeAssistantMarks(to: String(mode.dropFirst(6))) : mode == "eye" ? probeAssistantEye() : mode == "feed" ? probeAssistantFeed() : mode == "stream" ? probeAssistantStream() : probeAssistant() }
             return
         }
         if let mode = ProcessInfo.processInfo.environment["ATFM_PROBE_NOTCHTITLE"] {   // "1" · <file.png> — the song title beside the notch: which changes are announced, how wide the strip gets; the file gets a sheet of the strip with made-up songs

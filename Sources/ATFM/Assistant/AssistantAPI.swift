@@ -81,6 +81,18 @@ struct AssistantStream {
     private(set) var finished = false
     private var arguments: [Int: String] = [:]
     private var order: [Int: Int] = [:]             // the stream's block index → place in `content`
+    private var handed: Set<String> = []
+    /// The place in `content` of the block that ended last.
+    private var ended: Int?
+
+    /// The client tool call this event completed, if it completed one: it can be run while the rest of the
+    /// answer is still on its way. Each call is handed over once; a tool the API runs itself is none of ours.
+    mutating func finishedCall(_ event: Event) -> AssistantMessage.ToolCall? {
+        guard case .called = event, let ended, message.content.indices.contains(ended), message.content[ended]["type"] as? String == "tool_use",
+              let id = message.content[ended]["id"] as? String, let call = message.toolCalls.first(where: { $0.id == id }),
+              handed.insert(id).inserted else { return nil }
+        return call
+    }
 
     mutating func consume(line: String) -> Event? {
         guard line.hasPrefix("data:"),
@@ -119,6 +131,7 @@ struct AssistantStream {
             guard let index = object["index"] as? Int, let place = order[index] else { return nil }
             let kind = message.content[place]["type"] as? String ?? ""
             guard kind == "tool_use" || kind == "server_tool_use" else { return nil }
+            ended = place
             if let raw = arguments[index], !raw.isEmpty {
                 if let input = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any] {
                     message.content[place]["input"] = input
@@ -183,6 +196,12 @@ enum AssistantAPI {
         var maxTokens = 16000
         /// Whether the next request will come soon enough to read this one's beginning from the API's cache.
         var caches = true
+        /// How the model thinks; nil leaves it to the model (adaptive). The live bar answers without thinking first
+        /// where the model allows it: Haiku takes "disabled", Sonnet "between_tools", Opus neither.
+        var thinking: [String: Any]?
+        /// False: a request this model's filter declines is not handed to another one. (A request with
+        /// "between_tools" cannot be: only Sonnet 5.5 takes that setting.)
+        var fallback = true
     }
 
     static func body(_ call: Call) -> [String: Any] {
@@ -192,11 +211,11 @@ enum AssistantAPI {
         if call.caches { system["cache_control"] = ["type": "ephemeral"] }
         var body: [String: Any] = [
             "model": call.model.rawValue, "max_tokens": call.maxTokens, "stream": true,
-            "thinking": ["type": "adaptive"], "output_config": output,
+            "thinking": call.thinking ?? ["type": "adaptive"], "output_config": output,
             "system": [system], "messages": call.messages,
         ]
         // A request one model's safety filter declines is handed to another within the same call.
-        if call.model.hasFallback { body["fallbacks"] = "default" }
+        if call.model.hasFallback, call.fallback { body["fallbacks"] = "default" }
         if !call.tools.isEmpty {
             body["tools"] = call.tools
             if call.caches { body["cache_control"] = ["type": "ephemeral"] }      // a conversation: cache up to its end
@@ -210,13 +229,14 @@ enum AssistantAPI {
         http.setValue("application/json", forHTTPHeaderField: "Content-Type")
         http.setValue(call.apiKey, forHTTPHeaderField: "x-api-key")
         http.setValue(ClaudeAPI.version, forHTTPHeaderField: "anthropic-version")
-        if call.model.hasFallback { http.setValue(ClaudeAPI.fallbackBeta, forHTTPHeaderField: "anthropic-beta") }
+        if call.model.hasFallback, call.fallback { http.setValue(ClaudeAPI.fallbackBeta, forHTTPHeaderField: "anthropic-beta") }
         http.httpBody = try JSONSerialization.data(withJSONObject: body(call))
         return http
     }
 
     @MainActor
-    static func send(_ call: Call, onEvent: ((AssistantStream.Event) -> Void)? = nil) async throws -> AssistantMessage {
+    static func send(_ call: Call, onEvent: ((AssistantStream.Event) -> Void)? = nil,
+                     onCall: ((AssistantMessage.ToolCall) -> Void)? = nil) async throws -> AssistantMessage {
         let (bytes, response) = try await ClaudeAPI.session.bytes(for: try urlRequest(call))
         guard let http = response as? HTTPURLResponse else { throw ClaudeError.badResponse }
         guard http.statusCode == 200 else {
@@ -229,7 +249,10 @@ enum AssistantAPI {
         }
         var stream = AssistantStream()
         for try await line in bytes.lines {
-            if let event = stream.consume(line: line) { onEvent?(event) }
+            if let event = stream.consume(line: line) {
+                onEvent?(event)
+                if let onCall, let call = stream.finishedCall(event) { onCall(call) }
+            }
             if stream.finished || stream.failure != nil { break }
         }
         try Task.checkCancellation()

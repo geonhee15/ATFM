@@ -461,6 +461,9 @@ final class AssistantEar: NSObject, SNResultsObserving, @unchecked Sendable {
 @available(macOS 26.0, *)
 final class SpeechWriter: @unchecked Sendable {
     var onLine: (@Sendable (String) -> Void)?
+    /// What is being said right now, as far as it is written down: replaced by the next draft, then by a line.
+    /// Only a writer made with `drafts` sends these (the live bar's, which shows the words while they are spoken).
+    var onDraft: (@Sendable (String) -> Void)?
     var onFail: (@Sendable (String) -> Void)?
 
     private let transcriber: SpeechTranscriber
@@ -471,8 +474,8 @@ final class SpeechWriter: @unchecked Sendable {
     private var converter: AVAudioConverter?
     private var reader: Task<Void, Never>?
 
-    private static func module(_ locale: Locale) -> SpeechTranscriber {
-        SpeechTranscriber(locale: locale, transcriptionOptions: [], reportingOptions: [], attributeOptions: [])
+    private static func module(_ locale: Locale, drafts: Bool = false) -> SpeechTranscriber {
+        SpeechTranscriber(locale: locale, transcriptionOptions: [], reportingOptions: drafts ? [.volatileResults] : [], attributeOptions: [])
     }
 
     /// Whether this language can be written down here, and under which of the system's names for it.
@@ -494,8 +497,8 @@ final class SpeechWriter: @unchecked Sendable {
         try await request.downloadAndInstall()
     }
 
-    init(locale: Locale) {
-        transcriber = Self.module(locale)
+    init(locale: Locale, drafts: Bool = false) {
+        transcriber = Self.module(locale, drafts: drafts)
         analyzer = SpeechAnalyzer(modules: [transcriber])
     }
 
@@ -511,7 +514,8 @@ final class SpeechWriter: @unchecked Sendable {
             do {
                 for try await result in results {
                     let text = String(result.text.characters).trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !text.isEmpty { self?.onLine?(text) }
+                    guard !text.isEmpty else { continue }
+                    if result.isFinal { self?.onLine?(text) } else { self?.onDraft?(text) }
                 }
             } catch {
                 if !Task.isCancelled { self?.onFail?("받아 적다가 멈췄어요") }

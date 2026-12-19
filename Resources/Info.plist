@@ -48,7 +48,9 @@
 	<key>NSAudioCaptureUsageDescription</key>
 	<string>미니 플레이어의 비주얼라이저가 재생 중인 소리의 크기를 읽습니다. 녹음하거나 저장하지 않습니다.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>ATFM Assistant가 맥에서 재생되는 소리 속의 말을 이 맥 안에서 글로 받아 적습니다. 소리는 저장하거나 밖으로 보내지 않습니다.</string>
+	<string>ATFM Assistant가 맥에서 재생되는 소리 속의 말과, 라이브 바에 하는 말을 이 맥 안에서 글로 받아 적습니다. 소리는 저장하거나 밖으로 보내지 않습니다.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>ATFM Assistant의 라이브 바를 깨워 둔 동안, 말로 한 부탁을 이 맥 안에서 글로 받아 적습니다. 소리는 저장하거나 밖으로 보내지 않고, 재우면 마이크가 꺼집니다.</string>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>휴지통 비우기 같은 Finder 동작을 실행하려면 필요합니다.</string>
 	<key>NSServices</key>

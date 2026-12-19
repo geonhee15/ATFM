@@ -1,0 +1,907 @@
+import AppKit
+import AVFoundation
+import Observation
+
+/// The live bar: it floats at the top of the screen, the user talks to it (or types), and it answers with a
+/// line of text and with the mouse and keyboard.
+///
+/// One utterance is one turn, and a turn is as short as it can be made:
+/// - the words and a fresh picture of the screen go out in ONE request — no "let me look first" round trip;
+/// - the model answers without thinking first where it can (`LiveSpeed`), with text, with actions, or both;
+/// - every action is carried out the moment its block has arrived, while the rest of the answer is still
+///   streaming in, so the first click does not wait for the last one to be written;
+/// - when the actions are done, the screen as it came to rest goes back with their results, and the model
+///   either goes on or says in a sentence what it did.
+///
+/// What keeps that safe is the same as for every use of the hands, and none of it waits for the model: any
+/// touch of the mouse or keyboard ends the turn and lets go of what is held; a new utterance cuts the turn off;
+/// "멈춰" is recognised on the Mac itself; a password field, a system prompt or an app the user left out means
+/// hands off; and before something that cannot be undone the model has to ask (`confirm`).
+///
+/// Nothing runs while the bar is asleep: no microphone, no picture, no request. Waking it is the user's doing
+/// (⌘F1 or a click), and it goes back to sleep by itself when nobody has talked to it for a while.
+@MainActor
+@Observable
+final class LiveTalk {
+    enum Phase: Equatable { case asleep, idle, hearing, thinking, working, asking }
+
+    /// Why a turn cannot go on, in the bar's own words.
+    enum Problem: Error { case noKey, locked }
+
+    // MARK: What the bar shows
+
+    private(set) var phase = Phase.asleep
+    /// What is being said right now, as far as it is written down.
+    private(set) var heard = ""
+    /// The words the turn at hand answers.
+    private(set) var said = ""
+    private(set) var reply = ""
+    /// What the hands are doing.
+    private(set) var activity = ""
+    /// A question that waits for yes or no.
+    private(set) var question: String?
+    /// A grey line: why it stopped, what is missing.
+    private(set) var note: String?
+    private(set) var level: Float = 0
+    private(set) var mic = VoiceState.off
+    /// The model that has taken a turn over from the usual one, while it has.
+    private(set) var takenOverBy: AssistantModel?
+    private(set) var focusRequests = 0
+    /// What speaking needs that is not there (asked without any prompt, for the settings).
+    private(set) var missing: VoiceState.Need?
+    /// Fetching the language's transcriber: 0...1 while it is under way.
+    private(set) var fetching: Double?
+    private(set) var fetchProblem: String?
+    var draft = ""
+    var isTyping = false
+
+    // MARK: Settings
+
+    /// The bar stays on screen (asleep, as a small pill) when nobody is talking to it.
+    var stays: Bool { didSet { keep(stays, "liveStays"); changed?() } }
+    var speed: LiveSpeed { didSet { keep(speed.rawValue, "liveSpeed") } }
+    var pace: AssistantHands.Pace { didSet { keep(pace.rawValue, "livePace") } }
+    /// The microphone is on while the bar is awake. Off: typing only.
+    var listens: Bool { didSet { keep(listens, "liveListens"); if listens != oldValue, isAwake { restartVoice() } } }
+    var patience: VoicePatience { didSet { keep(patience.rawValue, "livePatience"); pushVoiceSettings() } }
+    /// Ask before the first action of every turn, not only before the ones that cannot be undone.
+    var asksFirst: Bool { didSet { keep(asksFirst, "liveAsksFirst") } }
+    /// What is done with words heard while the Mac itself is playing something out loud.
+    var loudMode: LoudMode { didSet { keep(loudMode.rawValue, "liveLoudMode") } }
+
+    var isAwake: Bool { phase != .asleep }
+    /// Too much of what was heard was not meant for the bar: until it is called by its name (or written to), spoken words are let pass.
+    private(set) var nameOnly = false
+    @ObservationIgnored private var strangers = 0
+    var isBusy: Bool { phase == .thinking || phase == .working || phase == .asking }
+    var isOnScreen: Bool { isAwake || stays }
+    var hasCard: Bool { !reply.isEmpty || question != nil || note != nil }
+
+    /// The bar has to be put on screen or taken away, or wants the keyboard.
+    @ObservationIgnored var changed: (() -> Void)?
+    @ObservationIgnored var trace: ((String) -> Void)?
+    /// The way to the model; the checks put a scripted one here.
+    @ObservationIgnored var ask: (AssistantAPI.Call, @escaping (AssistantStream.Event) -> Void, @escaping (AssistantMessage.ToolCall) -> Void) async throws -> AssistantMessage
+        = { call, onEvent, onCall in try await AssistantAPI.send(call, onEvent: onEvent, onCall: onCall) }
+    /// Whether the Mac itself is playing something (what the microphone hears may be that).
+    @ObservationIgnored var isPlaying: () -> Bool = {
+        let me = ProcessInfo.processInfo.processIdentifier
+        return AudioProcesses.list().contains { $0.isRunningOutput && $0.pid != me } && VoiceRoute.playsAloud()
+    }
+
+    static let mostRounds = 16
+    /// Spoken words in a row that were not meant for the bar before it only answers to its name: a room full of
+    /// talk must not turn into a request for every sentence.
+    static let strangersAllowed = 3
+    /// Nobody said anything for this long: the microphone goes off and the bar back to sleep.
+    static let sleepsAfter: TimeInterval = 600
+    /// An answer stays in the bar this long after it is finished.
+    static let replyStays: TimeInterval = 25
+
+    @ObservationIgnored unowned let center: AssistantCenter
+    @ObservationIgnored private let world: HandsWorld
+    /// Waits are cut short where nothing real happens (made-up data, the checks).
+    @ObservationIgnored private let quick: Bool
+    @ObservationIgnored private var turn: Task<Void, Never>?
+    @ObservationIgnored private var turnID = 0
+    @ObservationIgnored private var hands: AssistantHands?
+    @ObservationIgnored private var pending: CheckedContinuation<Bool, Never>?
+    @ObservationIgnored private var history: [AssistantPrompt.LiveExchange] = []
+    @ObservationIgnored private var raw = ""
+    @ObservationIgnored private var freshText = true
+    @ObservationIgnored private var stopNote: String?
+    @ObservationIgnored private var lastWords = Date()
+    @ObservationIgnored private var replyDone = Date.distantFuture
+    @ObservationIgnored private var hovered = false
+    @ObservationIgnored private var clock: Timer?
+    @ObservationIgnored private var voice: AnyObject?
+    @ObservationIgnored private var voiceID = 0
+    /// A real microphone is only ever opened by the installed app: never on made-up data, never for a made-up Mac.
+    @ObservationIgnored private let opensMicrophone: Bool
+    /// How the hands go about it; the checks set their own.
+    @ObservationIgnored var handsOptions: AssistantHands.Options?
+    /// Where marks are drawn; the checks use a board that draws nothing.
+    @ObservationIgnored var board: ScreenMarks = .shared
+    @ObservationIgnored private(set) var stats = Stats()
+
+    /// What a turn took, for the measurements.
+    struct Stats: Equatable {
+        var turns = 0, requests = 0, actions = 0
+        /// From the words to the first input posted, and to the end of the turn (the last turn that acted).
+        var firstAction: TimeInterval?, done: TimeInterval?
+        var dollars = 0.0
+    }
+
+    init(center: AssistantCenter, world: HandsWorld? = nil, quick: Bool = AssistantHands.dry) {
+        self.center = center
+        self.world = world ?? SystemWorld.shared
+        self.quick = quick
+        opensMicrophone = world == nil && !AssistantCenter.scratch
+        let defaults = UserDefaults.standard, scratch = AssistantCenter.scratch
+        stays = scratch ? true : defaults.object(forKey: "liveStays") as? Bool ?? true
+        speed = LiveSpeed(rawValue: scratch ? "" : defaults.string(forKey: "liveSpeed") ?? "") ?? .balanced
+        pace = AssistantHands.Pace(rawValue: scratch ? "" : defaults.string(forKey: "livePace") ?? "") ?? .balanced
+        listens = scratch ? true : defaults.object(forKey: "liveListens") as? Bool ?? true
+        patience = VoicePatience(rawValue: scratch ? "" : defaults.string(forKey: "livePatience") ?? "") ?? .normal
+        asksFirst = scratch ? false : defaults.bool(forKey: "liveAsksFirst")
+        loudMode = LoudMode(rawValue: scratch ? "" : defaults.string(forKey: "liveLoudMode") ?? "") ?? .call
+    }
+
+    private func keep(_ value: Any, _ key: String) { if !AssistantCenter.scratch { UserDefaults.standard.set(value, forKey: key) } }
+
+    // MARK: Awake and asleep
+
+    /// ⌘F1, or a click on the sleeping pill.
+    func toggle() { isAwake ? sleep() : wake() }
+
+    func wake() {
+        guard !isAwake else { return }
+        phase = .idle
+        note = center.hasKey ? nil : "먼저 아이디어 공장 탭에서 Claude API 키를 넣어 줘"
+        lastWords = Date()
+        strangers = 0
+        nameOnly = false
+        trace?("live: awake")
+        restartVoice()
+        clock?.invalidate()
+        clock = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.tick() } }
+        changed?()
+    }
+
+    func sleep() {
+        guard isAwake else { return }
+        halt()
+        // What is left of the turn ends on its own; it must not wake the bar again when it does.
+        turnID += 1
+        turn = nil
+        hands = nil
+        question = nil
+        takenOverBy = nil
+        stopVoice()
+        clock?.invalidate()
+        clock = nil
+        phase = .asleep
+        heard = ""
+        said = ""
+        reply = ""
+        note = nil
+        activity = ""
+        level = 0
+        isTyping = false
+        draft = ""
+        if !history.isEmpty {
+            // One line for the day's notes; the words themselves are not kept.
+            let acted = history.filter { !$0.did.isEmpty }.count
+            center.memory.note(title: "라이브 바로 \(history.count)번 물어봄", detail: acted > 0 ? "그중 \(acted)번은 대신 조작" : "", app: "", dayTitle: "", at: Date(), isHelp: true)
+            history = []
+        }
+        trace?("live: asleep")
+        changed?()
+    }
+
+    /// ATFM is quitting.
+    func shutdown() {
+        halt()
+        stopVoice()
+        clock?.invalidate()
+    }
+
+    private func tick() {
+        guard isAwake else { return }
+        let now = Date()
+        if !isBusy, phase != .hearing, !isTyping, now.timeIntervalSince(lastWords) > Self.sleepsAfter {
+            trace?("live: quiet for long, going to sleep")
+            sleep()
+            return
+        }
+        if !isBusy, !hovered, !reply.isEmpty || note != nil, now.timeIntervalSince(replyDone) > Self.replyStays {
+            reply = ""
+            note = nil
+            said = ""
+        }
+        checkMicrophone()
+    }
+
+    /// The pointer is over the bar: what it says stays.
+    func hover(_ inside: Bool) {
+        hovered = inside
+        if !inside, replyDone != .distantFuture { replyDone = max(replyDone, Date().addingTimeInterval(-Self.replyStays + 6)) }
+    }
+
+    func dismiss() {
+        guard !isBusy else { return }
+        reply = ""
+        note = nil
+        said = ""
+    }
+
+    // MARK: Words
+
+    /// The text field of the bar.
+    func send() {
+        let words = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !words.isEmpty else { return }
+        draft = ""
+        // The keyboard goes back to the app the user was in before anything is done there: what Claude types must not land in the bar.
+        endTyping()
+        take(words, spoken: false)
+    }
+
+    /// An utterance, spoken or typed.
+    func take(_ words: String, spoken: Bool) {
+        let words = String(words.trimmingCharacters(in: .whitespacesAndNewlines).prefix(4000))
+        guard !words.isEmpty else { return }
+        if !isAwake { wake() }
+        // Only what was meant for the bar keeps it awake (see the end of a turn): talk in the room does not.
+        if !spoken {
+            lastWords = Date()
+            strangers = 0
+            nameOnly = false
+        }
+        // A question that waits takes a plain yes or no; anything else is a new request and answers it with no.
+        if pending != nil {
+            switch VoiceWords.verdict(words) {
+            case .yes: return settle(true)
+            case .no: return settle(false)
+            case .other: break
+            }
+        }
+        if VoiceWords.isStop(words) {
+            if isBusy { stop("멈췄어") }
+            return
+        }
+        guard center.hasKey else {
+            note = "먼저 아이디어 공장 탭에서 Claude API 키를 넣어 줘"
+            replyDone = Date()
+            return
+        }
+        begin(words, spoken: spoken)
+    }
+
+    /// The stop button, Esc, or "멈춰".
+    func stop(_ words: String = "멈췄어") {
+        guard isBusy else { return }
+        trace?("live: stopped by the user")
+        stopNote = words
+        halt()
+    }
+
+    /// Ends the turn at hand: the request, the hands, a question that waits.
+    private func halt() {
+        turn?.cancel()
+        hands?.releaseAll("halt")
+        if let pending {
+            self.pending = nil
+            pending.resume(returning: false)
+        }
+    }
+
+    private func begin(_ words: String, spoken: Bool) {
+        let old = turn
+        var cut: String?
+        if old != nil, isBusy {
+            let did = hands.flatMap { $0.stats.actions > 0 ? $0.summary : nil } ?? "아직 아무것도 하지 않음"
+            cut = "\"\(String(said.prefix(120)))\" — 그때까지 한 것: \(did)"
+            trace?("live: cut by new words")
+            stopNote = ""
+            halt()
+        }
+        turnID += 1
+        let id = turnID
+        said = words
+        reply = ""
+        raw = ""
+        note = nil
+        question = nil
+        activity = ""
+        takenOverBy = nil
+        phase = .thinking
+        replyDone = .distantFuture
+        let loud = spoken && isPlaying()
+        turn = Task { [weak self] in
+            // The turn before has let go of everything before this one looks at the screen.
+            await old?.value
+            guard let self, !Task.isCancelled, self.turnID == id else { return }
+            await self.run(words, spoken: spoken, loud: loud, cut: cut, id: id)
+        }
+    }
+
+    // MARK: A turn
+
+    private func run(_ words: String, spoken: Bool, loud: Bool, cut: String?, id: Int) async {
+        let began = Date()
+        stopNote = nil
+        stats.turns += 1
+        let hands = AssistantHands(world: world, options: handsOptions ?? .current, quick: quick)
+        hands.pace = pace
+        hands.hidden = center.hiddenIDs
+        hands.trace = trace
+        hands.onStep = { [weak self] step in if self?.turnID == id { self?.activity = step } }
+        hands.onTrip = { [weak self] stop in
+            guard let self, self.turnID == id else { return }
+            self.trace?("live: the watch ended the turn (\(stop))")
+            if self.stopNote == nil { self.stopNote = Self.words(for: stop) }
+            self.turn?.cancel()
+        }
+        self.hands = hands
+        var firstPost: Date?
+        hands.onPost = { if firstPost == nil { firstPost = Date() } }
+        var answer = "", problem: String?
+        do {
+            answer = try await converse(words, spoken: spoken, loud: loud, cut: cut, hands: hands)
+        } catch {
+            if let stopNote { problem = stopNote }
+            else if Task.isCancelled || error is CancellationError { problem = "" }
+            else if let stop = error as? AssistantHands.Stop {
+                problem = Self.words(for: stop)
+                if stop == .notAllowed { center.needsAccessibility() }
+            }
+            else if let trouble = error as? Problem { problem = trouble == .noKey ? "먼저 아이디어 공장 탭에서 Claude API 키를 넣어 줘" : "화면이 잠겨 있어서 아무것도 하지 않았어" }
+            else { problem = AssistantAPI.words(for: error) }
+        }
+        hands.release()
+        let acted = hands.stats.actions > 0
+        if acted {
+            stats.actions += hands.stats.actions
+            stats.firstAction = firstPost.map { $0.timeIntervalSince(began) }
+            stats.done = Date().timeIntervalSince(began)
+            trace?(String(format: "live turn: first action %.3f s, done %.3f s, %d actions", stats.firstAction ?? -1, stats.done ?? -1, hands.stats.actions))
+        }
+        // A turn that new words cut off leaves the bar to the turn that follows.
+        guard turnID == id else {
+            if isAwake, acted || !answer.isEmpty { remember(words, answer, hands, cut: "끼어들어서 끊김", at: began) }
+            return
+        }
+        self.hands = nil
+        turn = nil
+        pending = nil
+        question = nil
+        activity = ""
+        takenOverBy = nil
+        let silent = answer.trimmingCharacters(in: .whitespacesAndNewlines) == "∅" || (answer.isEmpty && problem == nil && !acted)
+        if silent {
+            // Not meant for the bar: nothing is shown and nothing is remembered.
+            reply = ""
+            said = ""
+            trace?("live: not addressed")
+            if spoken {
+                strangers += 1
+                if strangers >= Self.strangersAllowed, !nameOnly {
+                    nameOnly = true
+                    note = "나한테 하는 말이 아닌 것 같아서, 이제 \"클로드\"라고 부를 때만 들을게"
+                    trace?("live: name only from here")
+                }
+            }
+        } else {
+            strangers = 0
+            lastWords = Date()
+            reply = answer.hasPrefix("∅") ? "" : answer
+            if let problem, !problem.isEmpty { note = problem }
+            remember(words, reply, hands, cut: problem.map { $0.isEmpty ? "중간에 멈춤" : $0 } ?? "", at: began)
+        }
+        phase = .idle
+        replyDone = Date()
+    }
+
+    private func remember(_ words: String, _ answer: String, _ hands: AssistantHands, cut: String, at: Date) {
+        history.append(AssistantPrompt.LiveExchange(words: words, reply: answer, did: hands.stats.actions > 0 ? hands.summary : "", cut: cut, at: at))
+        if history.count > 12 { history.removeFirst(history.count - 12) }
+    }
+
+    static func words(for stop: AssistantHands.Stop) -> String {
+        switch stop {
+        case .touched: return "네가 직접 하길래 멈췄어"
+        case .secret: return "비밀번호 칸이나 시스템 창이 나와서 멈췄어. 여기는 직접 해 줘"
+        case .notAllowed: return "손쉬운 사용 권한이 없어서 대신 누를 수 없어"
+        case .blind: return "화면 기록 권한이 없어서 화면을 볼 수 없어"
+        case .tooLong: return "너무 오래 걸려서 멈췄어"
+        case .unsteady: return "화면이 계속 바뀌어서 멈췄어"
+        }
+    }
+
+    /// One round's bookkeeping, shared between the stream that hands calls over and the runner that carries them out.
+    @MainActor
+    private final class Round {
+        var results: [String: [String: Any]] = [:]
+        var handed: Set<String> = []
+        var failed = false
+        /// Computer calls carried out or refused in this answer.
+        var seen = 0
+        var lastAction: AssistantMessage.ToolCall?
+        var stop: Error?
+        var next: AssistantModel?
+        var allowed = false
+        /// The models this answer's model may pass the turn up to.
+        var above: [AssistantModel] = []
+    }
+
+    private func converse(_ words: String, spoken: Bool, loud: Bool, cut: String?, hands: AssistantHands) async throws -> String {
+        let key = center.key()
+        guard !key.isEmpty else { throw Problem.noKey }
+        guard !world.isLocked else { throw Problem.locked }
+        let hidden = center.hiddenIDs
+
+        // The screen, in the same breath as the words. Where the hands must not go, it is looked at only.
+        var handsOff: String?, blind: String?, picture: ScreenPicture?
+        var shownOnly: ScreenMarks.Shown?
+        let front = world.frontApp
+        if world.isTypingSecret {
+            handsOff = "비밀번호 입력칸이 열려 있어서 화면을 보지 않았고, 대신 조작하지도 않음. 사용자가 직접 해야 함"
+            blind = "비밀번호 입력칸이 열려 있어서 지금 화면은 보지 않았습니다."
+        } else if AssistantHands.guarded.union(hidden).contains(front) {
+            handsOff = "지금 앞에 있는 것은 대신 조작하지 않는 화면임 (시스템 설정, 시스템 확인 창, 비밀번호 앱, 사용자가 빼 둔 앱). 사용자가 직접 해야 함"
+            if ScreenEye.alwaysHidden.union(hidden).contains(front) {
+                blind = "지금 앞에 있는 앱은 사용자가 보지 않기로 한 앱이라 화면은 보지 않았습니다."
+            } else if let seen = try? await world.look(display: nil, width: AssistantHands.pictureWidth, hiding: hidden) {
+                picture = seen
+                shownOnly = (seen, front, world.windows())
+            }
+        } else {
+            do { picture = try await hands.see() } catch AssistantHands.Stop.blind {
+                blind = "화면 기록 권한이 없어서 지금 화면은 보지 못했습니다. 화면을 봐야 답할 수 있으면 시스템 설정 → 개인정보 보호 및 보안 → 화면 기록에서 ATFM을 켜 달라고 말합니다."
+                handsOff = "화면을 볼 수 없어서 대신 조작하지 않음"
+            }
+        }
+        try Task.checkCancellation()
+        if picture == nil, blind == nil { blind = "지금 화면은 찍지 못했습니다." }
+
+        let scene = quick ? front : { () -> String in
+            let scene = ScreenEye.scene()
+            return scene.appName + (scene.windowTitle.isEmpty ? "" : " — \(String(scene.windowTitle.prefix(80)))")
+        }()
+        let all = world.displays
+        var opening = AssistantPrompt.liveOpening(words: words, spoken: spoken, loud: loud, scene: scene, history: history, cut: cut,
+                                                  problem: blind, now: Date())
+        if let picture {
+            opening += " (\(picture.width) × \(picture.height)"
+            if all.count > 1, let index = all.firstIndex(where: { $0.id == picture.display }) { opening += ", 디스플레이 \(all.count)개 중 \(index + 1)번. 다른 디스플레이는 switch_display로 봄" }
+            opening += ")"
+        }
+        var first: [[String: Any]] = [["type": "text", "text": opening]]
+        if let picture { first.append(picture.block) }
+        var messages: [[String: Any]] = [["role": "user", "content": first]]
+
+        var setup = speed
+        let memory = center.memory.prompt(whileLooking: false)
+        let options = handsOptions ?? AssistantHands.Options.current
+        var retried = false, recovered = false
+        var rounds = 0
+        while rounds < Self.mostRounds {
+            rounds += 1
+            try Task.checkCancellation()
+            if phase != .working { phase = .thinking }
+            let call = AssistantAPI.Call(apiKey: key, model: setup.model, effort: setup.effort, system: AssistantPrompt.liveSystem(memory: memory, speed: setup),
+                                         messages: messages, tools: AssistantPrompt.liveTools(speed: setup, zoom: options.zooms, displays: all.count),
+                                         maxTokens: 6000, thinking: setup.thinking, fallback: setup.fallback)
+            trace?("live asks \(setup.model.word) · \(messages.count) messages")
+            let round = Round()
+            round.above = setup.above
+            let (stream, feed) = AsyncStream<AssistantMessage.ToolCall>.makeStream()
+            // Carries the calls out one by one, as they arrive — while the answer is still streaming in.
+            let runner = Task { @MainActor [weak self] in
+                for await call in stream {
+                    guard let self, round.stop == nil, !Task.isCancelled else { continue }
+                    await self.carryOut(call, round: round, hands: hands, handsOff: handsOff, shownOnly: shownOnly)
+                }
+            }
+            freshText = true
+            let reply: AssistantMessage
+            do {
+                reply = try await withTaskCancellationHandler {
+                    try await ask(call, { [weak self] event in self?.show(event) }, { call in
+                        round.handed.insert(call.id)
+                        feed.yield(call)
+                    })
+                } onCancel: {
+                    runner.cancel()
+                }
+                // What the stream did not hand over one by one (an answer that came whole): now, in order.
+                for call in reply.toolCalls where !round.handed.contains(call.id) { feed.yield(call) }
+                feed.finish()
+            } catch {
+                feed.finish()
+                await runner.value
+                if let stop = round.stop { throw stop }
+                guard !Task.isCancelled, AssistantHands.isPassing(error) else { throw error }
+                stats.requests += 1
+                if round.seen == 0, !retried {
+                    // Nothing was done yet: the same request once more.
+                    retried = true
+                    rounds -= 1
+                    trace?("live: request failed; trying again")
+                    activity = "연결이 끊겨서 다시 시도하는 중"
+                    try await Task.sleep(nanoseconds: quick ? 30_000_000 : 1_200_000_000)
+                    activity = ""
+                    continue
+                }
+                guard round.seen > 0, !recovered, handsOff == nil else { throw error }
+                // The answer broke off after some of its actions were carried out. It is never sent again as it
+                // was: the model is told what happened and shown the screen as it is now.
+                recovered = true
+                trace?("live: answer broke off after \(round.seen) action(s); looking again")
+                let seen = try await hands.see()
+                var tail = messages[messages.count - 1]["content"] as? [[String: Any]] ?? []
+                tail.append(["type": "text", "text": "(방금 답은 오다가 연결이 끊겼습니다. 끊기기 전에 그 답의 동작 \(round.seen)개가 이미 실행됐습니다: \(hands.summary). 같은 동작을 되풀이하지 말고, 지금 화면(\(seen.width) × \(seen.height))을 보고 남은 일만 이어서 하세요.)"])
+                tail.append(seen.block)
+                messages[messages.count - 1]["content"] = tail
+                continue
+            }
+            await withTaskCancellationHandler { await runner.value } onCancel: { runner.cancel() }
+            stats.requests += 1
+            let cost = reply.usage.dollars(setup.model)
+            stats.dollars += cost
+            center.charge(cost, help: true)
+            if let stop = round.stop { throw stop }
+            try Task.checkCancellation()
+
+            let calls = reply.toolCalls
+            // Cut off at the length limit: a half-finished call cannot stay in the conversation unanswered.
+            if reply.stopReason == "max_tokens", !calls.isEmpty { throw ClaudeError.stream(type: "max_tokens", message: "") }
+            let content = reply.replay
+            guard !content.isEmpty else { throw ClaudeError.empty(stopReason: reply.stopReason) }
+            messages.append(["role": "assistant", "content": content])
+            if calls.isEmpty {
+                if reply.stopReason == "pause_turn" { continue }
+                return reply.text
+            }
+            var results: [[String: Any]] = calls.map { call in
+                round.results[call.id] ?? ["type": "tool_result", "tool_use_id": call.id, "is_error": true, "content": "Not executed."]
+            }
+            // The screen once it has come to rest, on the last action's result.
+            if handsOff == nil, options.observes, !round.failed, let last = round.lastAction, !AssistantHands.lookers.contains(last.name),
+               let index = calls.firstIndex(where: { $0.id == last.id }) {
+                let before = results[index]["content"] as? [[String: Any]] ?? []
+                results[index]["content"] = before + (try await hands.aftermath(of: round.seen))
+            }
+            messages.append(["role": "user", "content": results])
+            if let next = round.next, next != setup.model {
+                setup = LiveSpeed.speed(of: next)
+                takenOverBy = next
+                activity = "\(next.title)에게 넘기는 중"
+                trace?("live: handed over to \(next.word)")
+            }
+        }
+        throw AssistantHands.Stop.tooLong
+    }
+
+    /// One tool call of an answer. Its result is kept for the request that follows.
+    private func carryOut(_ call: AssistantMessage.ToolCall, round: Round, hands: AssistantHands, handsOff: String?, shownOnly: ScreenMarks.Shown?) async {
+        var result: [String: Any] = ["type": "tool_result", "tool_use_id": call.id]
+        if let toolset = call.toolset { result["toolset_name"] = toolset }
+        func say(_ text: String) { result["content"] = text }
+        func refuse(_ text: String) { result["is_error"] = true; result["content"] = text }
+        func text(_ key: String) -> String { (call.input[key] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
+        defer { round.results[call.id] = result }
+
+        if call.toolset == "computer" || call.name == "switch_display" {
+            if let handsOff { return refuse(handsOff) }
+            do {
+                if !hands.isHolding {
+                    if asksFirst, !round.allowed, !AssistantHands.lookers.contains(call.name) {
+                        guard await confirm("대신 조작해도 돼?") else {
+                            round.failed = true
+                            return refuse("사용자가 지금은 대신 조작하지 말라고 함. 조작하지 말고, 직접 하는 방법을 짧게 말할 것")
+                        }
+                        round.allowed = true
+                    }
+                    if isTyping { endTyping() }
+                    phase = .working
+                    changed?()                  // the bar lets clicks through from here on
+                    try await hands.hold()
+                }
+                phase = .working
+                var failed = round.failed
+                result = try await hands.result(for: call, first: round.seen == 0, failed: &failed)
+                round.failed = failed
+                round.seen += 1
+                round.lastAction = call
+            } catch {
+                round.stop = error
+                refuse("Stopped.")
+            }
+            return
+        }
+        guard !call.broken else { return refuse("인자가 올바른 JSON이 아님. 다시 부를 것") }
+        trace?("live tool \(call.name)")
+        switch call.name {
+        case "point_at_screen":
+            activity = "화면에 표시하는 중"
+            board.trace = trace
+            let pointed = ScreenMarks.point(call.input["marks"] as? [[String: Any]], shown: hands.shown ?? shownOnly, world: world, hiding: center.hiddenIDs, board: board)
+            pointed.refused ? refuse(pointed.words) : say(pointed.words)
+        case "confirm":
+            let action = text("action")
+            guard !action.isEmpty else { return refuse("action이 비어 있음") }
+            // The user's hand may go to the button: the Mac is given back while the question is up.
+            hands.release()
+            if await confirm(action) {
+                round.allowed = true
+                say("사용자가 허락함. 이어서 할 것")
+            } else {
+                say("사용자가 허락하지 않음. 그 동작은 하지 말고, 하지 않았다고 한 문장으로 말할 것")
+            }
+        case "remember":
+            guard let file = MemoryFile(rawValue: text("category")), !text("fact").isEmpty else { return refuse("category 또는 fact가 올바르지 않음") }
+            center.memory.add(String(text("fact").prefix(300)), to: file)
+            say("기억함")
+        case "search_notes":
+            activity = "기억 찾아보는 중"
+            say(center.memory.search(text("query")))
+        case "add_to_checklist":
+            guard !text("text").isEmpty, let add = center.addToChecklist else { return refuse("넣을 내용이 없음") }
+            add(text("text"), call.input["someday"] as? Bool ?? false)
+            say("체크리스트에 넣음")
+        case "listen":
+            let seconds = (call.input["seconds"] as? NSNumber)?.doubleValue ?? 60
+            guard center.isWatching, center.listens else { return say("들은 것이 없음: 상시 감시의 \"나오는 소리도 듣기\"가 꺼져 있음. 켜 두면 그때부터 들을 수 있다고 알려 줄 것") }
+            say(center.heardReport(seconds: seconds) ?? "지난 \(Int(min(max(seconds, 10), 300)))초 동안 들린 소리가 없음")
+        case "hand_over":
+            guard let next = AssistantModel(word: text("to")), round.above.contains(next) else { return refuse("넘길 수 없는 모델") }
+            round.next = next
+            say("\(next.title)가 이어받음. 지금까지의 화면과 결과를 보고 이어서 답할 것")
+        default:
+            refuse("\(call.name)은 여기서 쓸 수 없음")
+        }
+    }
+
+    private func confirm(_ words: String) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        question = words
+        phase = .asking
+        trace?("live: asking")
+        let yes = await withCheckedContinuation { pending = $0 }
+        question = nil
+        if !Task.isCancelled { phase = yes ? .working : .thinking }
+        return yes
+    }
+
+    /// 응 / 아니 — by the buttons, by voice, or typed.
+    func settle(_ yes: Bool) {
+        guard let pending else { return }
+        self.pending = nil
+        lastWords = Date()
+        trace?("live: answered \(yes ? "yes" : "no")")
+        pending.resume(returning: yes)
+    }
+
+    private func show(_ event: AssistantStream.Event) {
+        switch event {
+        case .text(let piece):
+            if freshText {
+                freshText = false
+                raw = ""
+            }
+            raw += piece
+            // "∅" means the words were not for the bar: it never shows.
+            let shown = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            reply = shown.hasPrefix("∅") ? "" : shown
+        case .began(let kind, let name):
+            if kind == "server_tool_use" { activity = name == "web_fetch" ? "페이지 읽는 중" : "웹에서 찾는 중" }
+        case .called:
+            break
+        }
+    }
+
+    // MARK: The microphone
+
+    private func restartVoice() {
+        stopVoice()
+        guard listens else { return mic = .off }
+        // A run on made-up data never opens a microphone: its words come from a script.
+        guard opensMicrophone else { return mic = .on }
+        guard #available(macOS 26.0, *) else { return mic = .needs(.newerMac) }
+        mic = .starting
+        voiceID += 1
+        let id = voiceID
+        let voice = MicVoice()
+        voice.onEvent = { [weak self] event in
+            guard let self, self.voiceID == id else { return }
+            self.heardFromMicrophone(event)
+        }
+        self.voice = voice
+        let language = Locale(identifier: center.earLanguage.rawValue), settings = voiceSettings
+        Task { [weak self] in
+            let state = await voice.start(language: language, settings: settings)
+            guard let self, self.voiceID == id, self.isAwake else { return voice.stop() }
+            self.mic = state
+            if state != .on { self.voice = nil }
+            self.trace?("live: microphone \(state)")
+        }
+    }
+
+    private func stopVoice() {
+        voiceID += 1
+        if #available(macOS 26.0, *), let voice = voice as? MicVoice { voice.stop() }
+        voice = nil
+        mic = .off
+        level = 0
+        heard = ""
+        if phase == .hearing { phase = .idle }
+    }
+
+    private var voiceSettings: VoiceTurns.Settings {
+        var settings = VoiceTurns.Settings()
+        settings.endPause = patience.seconds
+        return settings
+    }
+
+    private func pushVoiceSettings() {
+        if #available(macOS 26.0, *), let voice = voice as? MicVoice { voice.update(voiceSettings) }
+    }
+
+    /// The microphone button of the bar.
+    func toggleListening() { listens.toggle() }
+
+    /// After the user allowed the microphone or fetched the language model.
+    func retryVoice() { if isAwake { restartVoice() } }
+
+    /// What speaking would need, found out without asking for anything: the settings show it before the bar is ever woken.
+    func checkVoice() {
+        guard opensMicrophone else { return }
+        guard #available(macOS 26.0, *) else { return missing = .newerMac }
+        let status = AVCaptureDevice.authorizationStatus(for: .audio)
+        if status == .denied || status == .restricted { return missing = .microphone }
+        let language = Locale(identifier: center.earLanguage.rawValue)
+        Task { [weak self] in
+            let (state, _) = await SpeechWriter.check(language)
+            self?.missing = state == .ready ? nil : state == .unsupported ? .language : .model
+        }
+    }
+
+    /// "받기": the language's transcriber comes from Apple, and only when the user asks for it.
+    func fetchModel() {
+        guard opensMicrophone, fetching == nil, #available(macOS 26.0, *) else { return }
+        fetching = 0
+        fetchProblem = nil
+        let language = Locale(identifier: center.earLanguage.rawValue)
+        Task { [weak self] in
+            do {
+                try await SpeechWriter.install(language) { done in
+                    Task { @MainActor in if self?.fetching != nil { self?.fetching = done } }
+                }
+                self?.fetching = nil
+                self?.missing = nil
+                self?.retryVoice()
+            } catch {
+                self?.fetching = nil
+                self?.fetchProblem = "모델을 받지 못했어요"
+            }
+        }
+    }
+
+    /// While another app has the microphone (a call, a meeting, a recording), the bar does not listen in.
+    private func checkMicrophone() {
+        guard #available(macOS 26.0, *), let voice = voice as? MicVoice else { return }
+        var reason = AssistantEar.reasonNotToListen(hidden: [])
+        if reason == nil, loudMode == .none, isPlaying() { reason = "맥에서 소리가 나는 동안에는 듣지 않아요" }
+        switch (mic, reason) {
+        case (.on, let reason?):
+            voice.setGate(true)
+            mic = .paused(reason.contains("마이크") ? "다른 앱이 마이크를 쓰는 중이라 듣지 않아요" : reason)
+            level = 0
+        case (.paused, nil):
+            voice.setGate(false)
+            mic = .on
+        default:
+            break
+        }
+    }
+
+    /// What the microphone side heard. Also the way in for a scripted voice.
+    func heardFromMicrophone(_ event: VoiceEvent) {
+        guard isAwake else { return }
+        switch event {
+        case .level(let value):
+            level = value
+        case .began:
+            heard = ""
+            if phase == .idle { phase = .hearing }
+        case .draft(let text):
+            heard = text
+            // "멈춰" does not wait for the pause after it.
+            if isBusy, VoiceWords.isStop(text) { stop("멈췄어") }
+        case .said(let text):
+            heard = ""
+            if phase == .hearing { phase = .idle }
+            trace?("live: heard \(text.count) characters")
+            // While the Mac itself is talking, only what is plainly meant for the bar gets through: its name, "stop"
+            // while it works, yes or no while it asks. Anything else would have a video interrupt the work.
+            if nameOnly || (loudMode != .all && isPlaying()) {
+                let direct = VoiceWords.calls(text) || (isBusy && VoiceWords.isStop(text)) || (pending != nil && VoiceWords.verdict(text) != .other)
+                guard direct else { return trace?("live: not called by name") ?? () }
+                if VoiceWords.calls(text) {
+                    strangers = 0
+                    nameOnly = false
+                }
+            }
+            take(text, spoken: true)
+        case .dropped:
+            heard = ""
+            if phase == .hearing { phase = .idle }
+        case .failed(let words):
+            mic = .failed(words)
+            if phase == .hearing { phase = .idle }
+        }
+    }
+
+    // MARK: Debug
+
+    /// The bar in one of its states, on made-up words: for pictures of it.
+    func debugShow(_ name: String) {
+        guard AssistantCenter.scratch else { return }
+        if name == "asleep" { return }
+        wake()
+        note = nil
+        let asked = "사파리에서 한빛고등학교 급식 메뉴 찾아서 메모에 적어 줘"
+        switch name {
+        case "hearing":
+            phase = .hearing
+            heard = "사파리에서 한빛고등학교 급식 메뉴 찾아서"
+            level = 0.7
+        case "thinking":
+            said = asked
+            phase = .thinking
+        case "working":
+            said = asked
+            phase = .working
+            activity = "글자를 입력하는 중"
+        case "ask":
+            said = "이 메일 하늘이한테 보내 줘"
+            phase = .asking
+            question = "이 메일을 김하늘에게 보낼게"
+        case "reply":
+            said = asked
+            reply = "오늘 급식은 **제육볶음 · 미역국 · 깍두기**야. 메모 앱 맨 위에 적어 놨어."
+        case "code":
+            said = "이 폴더에서 png만 세는 명령어 알려 줘"
+            reply = "이거 한 줄이면 돼:\n```\nls *.png | wc -l\n```\n하위 폴더까지 세려면 `find`를 써."
+        case "stopped":
+            said = asked
+            note = "네가 직접 하길래 멈췄어"
+        case "mic":
+            mic = .needs(.microphone)
+        case "typing":
+            isTyping = true
+            draft = "어디 눌러야 저장돼?"
+        default: break
+        }
+        replyDone = .distantFuture
+        changed?()
+    }
+
+    // MARK: Typing
+
+    /// The bar was clicked: it takes the keyboard for a line.
+    func startTyping() {
+        if !isAwake { wake() }
+        isTyping = true
+        focusRequests += 1
+        changed?()
+    }
+
+    func endTyping() {
+        guard isTyping else { return }
+        isTyping = false
+        changed?()
+    }
+}

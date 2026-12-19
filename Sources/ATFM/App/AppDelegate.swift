@@ -31,6 +31,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var ideas: IdeaFactoryCenter?
     private var assistant: AssistantCenter?
     private var assistantCard: AssistantCardController?
+    private var liveBar: LiveBarController?
     private let converter = FileConverter()
     private let downloader = MediaDownloader()
     private let audioEditor = AudioEditor()
@@ -170,6 +171,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let assistantCard = AssistantCardController(center: assistant)
         assistantCard.copyToPasteboard = gemini.copyToPasteboard
         self.assistantCard = assistantCard
+        // The live bar: floats at the top of the screen, is talked to, answers in text and with the mouse and keyboard.
+        let liveBar = LiveBarController(talk: assistant.talk)
+        liveBar.copy = gemini.copyToPasteboard
+        liveBar.openSettings = { [weak self] in
+            guard let self else { return }
+            self.appState.select(.assistant)
+            if self.bubble?.isVisible != true { self.bubble?.show() }
+        }
+        self.liveBar = liveBar
         // "파일 태그": tags, a description and the like for any file or folder, shown beside it in Finder.
         let fileTags = FileTagStore(directory: store.directory)
         let fileTagHover = FileTagHover(store: fileTags)
@@ -395,8 +405,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.screenTools.hud.show(.message(text, symbol: symbol), duration: 2.2)
         }
         assistant.addToChecklist = { [weak checklist] text, someday in checklist?.add(text, someday: someday) }
-        runAssistantDebug(assistant, card: assistantCard)
+        runAssistantDebug(assistant, card: assistantCard, bar: liveBar)
         assistant.start()
+        liveBar.start()
         runPhoneDebug(phone, toasts: phoneToasts)
         phone.resume()
         cctv.notify = { [weak self] title, message in
@@ -727,6 +738,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         miniPlayer?.apply(tint: theme.tint)
         screenTools.appearance = appearance
         assistantCard?.appearance = appearance
+        liveBar?.appearance = appearance
         palettePanel?.appearance = appearance
         fileTagHover?.appearance = appearance
         fileTagEditor?.appearance = appearance
@@ -819,9 +831,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// ATFM_DEBUG_ASSISTANT, on scratch data only: "fill" (made-up notes and learning), "card:<state>" (a card in a
     /// made-up state, beyond every display; ATFM_DEBUG_ASSISTANT_CARD=<png> keeps a picture of it).
-    private func runAssistantDebug(_ assistant: AssistantCenter, card: AssistantCardController) {
+    private func runAssistantDebug(_ assistant: AssistantCenter, card: AssistantCardController, bar: LiveBarController) {
         let env = ProcessInfo.processInfo.environment
-        guard AssistantCenter.scratch, let words = env["ATFM_DEBUG_ASSISTANT"] else { return }
+        guard AssistantCenter.scratch else { return }
+        if let state = env["ATFM_DEBUG_LIVE"] {             // the live bar in one of its states, on made-up words; ATFM_DEBUG_LIVE_SHOT keeps a picture of it
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { MainActor.assumeIsolated { assistant.talk.debugShow(state) } }
+            if let path = env["ATFM_DEBUG_LIVE_SHOT"] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.6) { MainActor.assumeIsolated { bar.debugSnapshot(to: path) } }
+            }
+        }
+        guard let words = env["ATFM_DEBUG_ASSISTANT"] else { return }
         assistant.trace = { NSLog("ATFM assistant: %@", $0) }
         if let script = env["ATFM_DEBUG_ASSISTANT_PLAY"] { Task { await assistant.debugPlay(script) } }
         for word in words.split(separator: ",").map(String.init) {

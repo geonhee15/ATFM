@@ -54,6 +54,38 @@ final class AssistantHands {
         static var current: Options { UserDefaults.standard.object(forKey: key) as? Bool ?? true ? Options() : plain }
     }
 
+    /// How long the hands wait between the things they do. The waits are there so that the Mac keeps up (a menu
+    /// opens, a field takes the keyboard); how long that takes depends on the app, so the user picks.
+    enum Pace: String, CaseIterable, Identifiable {
+        case deliberate, balanced, fast
+
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .deliberate: return "천천히"
+            case .balanced: return "보통"
+            case .fast: return "빠르게"
+            }
+        }
+        /// What every wait between two inputs is multiplied by.
+        var factor: Double {
+            switch self {
+            case .deliberate: return 1
+            case .balanced: return 0.5
+            case .fast: return 0.2
+            }
+        }
+        /// How long the screen gets to come to rest before its picture is taken anyway, and how far apart the
+        /// two glances are that have to agree.
+        var settle: (longest: Double, gap: Double) {
+            switch self {
+            case .deliberate: return (1.2, 0.12)
+            case .balanced: return (0.9, 0.09)
+            case .fast: return (0.6, 0.07)
+            }
+        }
+    }
+
     struct Stats: Equatable {
         var requests = 0, actions = 0, refused = 0, changed = 0, observed = 0, retries = 0, dropped = 0
         /// Seconds of waiting the actions themselves asked for (a run on made-up data skips most of it).
@@ -74,6 +106,11 @@ final class AssistantHands {
     var onUsage: ((AssistantUsage) -> Void)?
     var trace: ((String) -> Void)?
     var hidden: Set<String> = []
+    var pace = Pace.deliberate
+    /// The watch ended the work (a touch, something private): nothing is pressed any more, nothing more goes out.
+    var onTrip: ((Stop) -> Void)?
+    /// An input went out to the Mac (for the measurements: when the first one did).
+    var onPost: (() -> Void)?
     /// The way to the model; the checks put a scripted one here.
     var ask: (AssistantAPI.Call) async throws -> AssistantMessage = { try await AssistantAPI.send($0) }
     private(set) var stats = Stats()
@@ -102,6 +139,7 @@ final class AssistantHands {
     private var doubts = 0
     private var did: [String: Int] = [:]
     private var work: Task<String, Error>?
+    private var guardTask: Task<Void, Never>?
 
     init(world: HandsWorld? = nil, options: Options = .current, quick: Bool = AssistantHands.dry) {
         self.world = world ?? SystemWorld.shared
@@ -186,6 +224,95 @@ final class AssistantHands {
         releaseAll("stopped")
         tripped = stop
         work?.cancel()
+        onTrip?(stop)
+    }
+
+    // MARK: One action at a time (the live bar)
+
+    var stoppedBy: Stop? { tripped }
+    var isHolding: Bool { guardTask != nil }
+
+    /// Takes the Mac for a stretch of actions: once the user's own hands are still, any touch ends it. Until
+    /// `release`, the watch runs — also between two answers, while the model is deciding.
+    func hold() async throws {
+        if guardTask != nil { return try check() }
+        guard Self.isAllowed else { throw Stop.notAllowed }
+        // Whoever just spoke or pressed Return gets a moment to let go; hands that stay on the Mac keep it.
+        let patience = Date().addingTimeInterval(3)
+        while !quick, Date().timeIntervalSince(world.lastTouch) < 0.35 {
+            try Task.checkCancellation()
+            guard Date() < patience else { throw Stop.touched }
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+        arm()
+        guardTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                if let stop = self.violation() {
+                    self.trip(stop)
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 40_000_000)
+            }
+        }
+    }
+
+    /// Gives the Mac back. Safe at any time, any number of times.
+    func release() {
+        guardTask?.cancel()
+        guardTask = nil
+        if armedAt != .distantFuture || buttonDown || !keysDown.isEmpty { disarm() }
+    }
+
+    /// The screen as it is now; what the next answer's first action is checked against.
+    func see() async throws -> ScreenPicture { try await look() }
+
+    /// The picture the model last got from these hands, and the Mac at that moment: where marks may go.
+    var shown: ScreenMarks.Shown? {
+        guard let picture, let expected else { return nil }
+        return (picture, expected.front, expected.windows)
+    }
+
+    /// One call of an answer. After one that failed, `failed` is set and the rest must not be run.
+    func result(for call: AssistantMessage.ToolCall, first: Bool, failed: inout Bool) async throws -> [String: Any] {
+        var result: [String: Any] = ["type": "tool_result", "tool_use_id": call.id]
+        if let toolset = call.toolset { result["toolset_name"] = toolset }
+        if failed {
+            result["is_error"] = true
+            result["content"] = "Not executed: an earlier computer action in this turn failed."
+            return result
+        }
+        do {
+            guard !call.broken else { throw Refused(reason: "The arguments were not valid JSON.") }
+            result["content"] = try await perform(call.name, call.input, first: first)
+        } catch let refused as Refused {
+            failed = true
+            stats.refused += 1
+            trace?("refused \(call.name): \(refused.changed ? "screen changed" : "bad request")")
+            releaseAll("failed action")
+            result["is_error"] = true
+            var content: [[String: Any]] = [["type": "text", "text": refused.reason]]
+            if refused.changed {
+                stats.changed += 1
+                doubts += 1
+                if doubts >= 3 { throw Stop.unsteady }
+                let seen = try await look()
+                content.append(["type": "text", "text": "The screen as it is now (\(seen.width) × \(seen.height)):"])
+                content.append(seen.block)
+            }
+            result["content"] = content
+        }
+        return result
+    }
+
+    /// Calls that only look: after them there is nothing new to show.
+    static let lookers: Set<String> = ["screenshot", "zoom", "switch_display", "cursor_position"]
+
+    /// What the screen looks like once an answer's actions are done, as blocks for the last action's result.
+    func aftermath(of count: Int) async throws -> [[String: Any]] {
+        let seen = try await observe()
+        return [["type": "text", "text": "The screen after \(count == 1 ? "this action" : "these actions") (\(seen.width) × \(seen.height))\(steady ? "" : ", still changing (an animation or a video)"):"],
+                seen.block]
     }
 
     private func loop(task: String, apiKey: String, model: AssistantModel) async throws -> String {
@@ -244,42 +371,10 @@ final class AssistantHands {
     /// pressed. When all went through, the last result also shows the screen as it is now.
     func results(for calls: [AssistantMessage.ToolCall]) async throws -> [[String: Any]] {
         var results: [[String: Any]] = [], failed = false
-        for (index, call) in calls.enumerated() {
-            var result: [String: Any] = ["type": "tool_result", "tool_use_id": call.id]
-            if let toolset = call.toolset { result["toolset_name"] = toolset }
-            if failed {
-                result["is_error"] = true
-                result["content"] = "Not executed: an earlier computer action in this turn failed."
-            } else {
-                do {
-                    guard !call.broken else { throw Refused(reason: "The arguments were not valid JSON.") }
-                    result["content"] = try await perform(call.name, call.input, first: index == 0)
-                } catch let refused as Refused {
-                    failed = true
-                    stats.refused += 1
-                    trace?("refused \(call.name): \(refused.changed ? "screen changed" : "bad request")")
-                    releaseAll("failed action")
-                    result["is_error"] = true
-                    var content: [[String: Any]] = [["type": "text", "text": refused.reason]]
-                    if refused.changed {
-                        stats.changed += 1
-                        doubts += 1
-                        if doubts >= 3 { throw Stop.unsteady }
-                        let seen = try await look()
-                        content.append(["type": "text", "text": "The screen as it is now (\(seen.width) × \(seen.height)):"])
-                        content.append(seen.block)
-                    }
-                    result["content"] = content
-                }
-            }
-            results.append(result)
-        }
-        if options.observes, !failed, let last = calls.last, !["screenshot", "zoom", "switch_display", "cursor_position"].contains(last.name) {
-            let seen = try await observe()
-            var content = results[results.count - 1]["content"] as? [[String: Any]] ?? []
-            content.append(["type": "text", "text": "The screen after \(calls.count == 1 ? "this action" : "these actions") (\(seen.width) × \(seen.height))\(steady ? "" : ", still changing (an animation or a video)"):"])
-            content.append(seen.block)
-            results[results.count - 1]["content"] = content
+        for (index, call) in calls.enumerated() { results.append(try await result(for: call, first: index == 0, failed: &failed)) }
+        if options.observes, !failed, let last = calls.last, !Self.lookers.contains(last.name) {
+            let content = results[results.count - 1]["content"] as? [[String: Any]] ?? []
+            results[results.count - 1]["content"] = content + (try await aftermath(of: calls.count))
         }
         return results
     }
@@ -308,7 +403,9 @@ final class AssistantHands {
     }
 
     /// Waits in small steps, so a touch is noticed at once.
-    private func pause(_ seconds: Double, always: Bool = false) async throws {
+    private func pause(_ asked: Double, always: Bool = false) async throws {
+        // What the model itself asked to wait for ("always") is not shortened; the hands' own little waits are.
+        let seconds = always ? asked : asked * pace.factor
         stats.waited += seconds
         let end = Date().addingTimeInterval(quick && !always ? min(seconds, 0.02) : seconds)
         repeat {
@@ -349,8 +446,10 @@ final class AssistantHands {
         stats.observed += 1
         let began = Date()
         var before: [UInt8]?, calm = false
-        try await pause(0.12)
-        while Date().timeIntervalSince(began) < 1.2 {
+        // Two glances that far apart have to agree: closer together, an animation would pass for a still screen.
+        let (longest, gap) = pace.settle
+        try await pause(gap / pace.factor)
+        while Date().timeIntervalSince(began) < longest {
             guard let now = await world.glance(display: display, hiding: hidden) else { break }
             try check()
             if let before, ScreenEye.difference(before, now) < 0.004 {
@@ -358,7 +457,7 @@ final class AssistantHands {
                 break
             }
             before = now
-            try await pause(0.12)
+            try await pause(gap / pace.factor)
         }
         let taken = try await look()
         steady = calm
@@ -548,6 +647,7 @@ final class AssistantHands {
         if case .mouse(_, let at, _, _, _) = input { pointer = at }
         lastPosted = Date()
         world.post(input)
+        onPost?()
         return true
     }
 

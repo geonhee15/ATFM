@@ -69,6 +69,10 @@ final class AssistantCenter {
     let memory: AssistantMemory
     /// The feed, the ear, and what of them is worth showing.
     let live = LiveWatch()
+    /// The live bar at the top of the screen: talked to, it answers in text and with the mouse and keyboard.
+    @ObservationIgnored private(set) var talk: LiveTalk!
+    /// What ⌘F1 does: wake the live bar (and put it back to sleep), or open the conversation card as it used to.
+    var shortcutIsLive: Bool { didSet { keep(shortcutIsLive, "assistantShortcutIsLive") } }
 
     // Lent by the rest of ATFM
     @ObservationIgnored var key: () -> String = { "" }
@@ -139,6 +143,7 @@ final class AssistantCenter {
         earLanguage = (real ? defaults.string(forKey: "assistantEarLanguage").flatMap { EarLanguage(rawValue: $0) } : nil) ?? .standard
         let stored = real ? defaults.data(forKey: "assistantHiddenApps").flatMap { try? JSONDecoder().decode([HiddenApp].self, from: $0) } : nil
         hiddenApps = stored ?? ScreenEye.hiddenAtFirst.map { HiddenApp(id: $0.id, name: $0.name) }
+        shortcutIsLive = (real ? defaults.object(forKey: "assistantShortcutIsLive") as? Bool : nil) ?? true
         sense.pace = pace.seconds
         live.onFrame = { [weak self] in self?.frameArrived() }
         live.onStop = { [weak self] byUser in self?.feedEnded(byUser) }
@@ -147,6 +152,8 @@ final class AssistantCenter {
             offers = saved.offers
         }
         if let data = try? Data(contentsOf: spentURL), let saved = try? JSONDecoder().decode([String: Spent].self, from: data) { spent = saved }
+        talk = LiveTalk(center: self)
+        talk.trace = { [weak self] in self?.trace?($0) }
     }
 
     private func keep(_ value: Any, _ key: String) { if !Self.scratch { UserDefaults.standard.set(value, forKey: key) } }
@@ -194,6 +201,15 @@ final class AssistantCenter {
         })
         // Runs on made-up data go by their script, not by what the real display happens to do meanwhile.
         watch(NSWorkspace.screensDidSleepNotification) { $0.displaysAsleep = !Self.scratch }
+        // Nobody is at a Mac whose display is off or that belongs to another user now: the bar stops listening.
+        watch(NSWorkspace.screensDidSleepNotification) { if !Self.scratch { $0.talk.sleep() } }
+        watch(NSWorkspace.sessionDidResignActiveNotification) { $0.talk.sleep() }
+        watch(NSWorkspace.willSleepNotification) { $0.talk.sleep() }
+        if !Self.scratch {
+            observers.append(DistributedNotificationCenter.default().addObserver(forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.talk.sleep() }
+            })
+        }
         watch(NSWorkspace.screensDidWakeNotification) { $0.displaysAsleep = false }
         if !Self.scratch, UserDefaults.standard.bool(forKey: "assistantWatching") { setWatching(true, told: false) }
     }
@@ -205,7 +221,11 @@ final class AssistantCenter {
         tidyJob?.cancel()
         session?.close()
         live.stop()
-        for token in observers { NSWorkspace.shared.notificationCenter.removeObserver(token) }
+        talk.shutdown()
+        for token in observers {
+            NSWorkspace.shared.notificationCenter.removeObserver(token)
+            DistributedNotificationCenter.default().removeObserver(token)
+        }
         observers = []
     }
 
@@ -660,10 +680,21 @@ final class AssistantCenter {
 
     // MARK: The shortcut
 
-    /// ⌘F1: yes to an offer that is up, the card to the front when one is open, and otherwise "help me now".
+    /// ⌘F1: yes to an offer that is up, the card to the front when one is open, and otherwise the live bar wakes
+    /// (or goes back to sleep) — or, for whoever set it so, the conversation card opens as it used to.
     func callForHelp() {
         if let session {
             if session.stage == .offer { session.acceptOffer() } else { cardChanged?() }
+            return
+        }
+        if shortcutIsLive { return talk.toggle() }
+        openCard()
+    }
+
+    /// The conversation card ("지금 상황 보니까 ___ 같은데 맞아?"): attachments, the larger models, longer answers.
+    func openCard() {
+        if session != nil {
+            cardChanged?()
             return
         }
         guard Self.live else { return }

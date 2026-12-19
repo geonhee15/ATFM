@@ -509,32 +509,9 @@ final class AssistantSession {
             }
         case "point_at_screen":
             activity = "화면에 표시하는 중"
-            guard let shown else { return refuse("가장 최근에 받은 전체 화면 사진이 없거나 오래됨. look_at_screen으로 화면을 본 뒤에 표시할 것") }
-            guard let list = call.input["marks"] as? [[String: Any]], !list.isEmpty else { return refuse("marks가 비어 있음") }
-            let world = SystemWorld.shared
-            guard !world.isLocked, !world.isTypingSecret else { return refuse("지금은 화면에 표시하지 않음") }
-            // Drawn only where the screen is still what the model saw: a ring around the wrong thing is worse than none.
-            guard world.frontApp == shown.front else { return refuse("그 사진을 찍은 뒤로 앞에 있는 앱이 바뀌어서 표시하지 않음. look_at_screen으로 다시 보고 표시할 것") }
-            let windows = world.windows(), scale = shown.picture.bounds.width / CGFloat(max(1, shown.picture.width))
-            var marks: [ScreenMark] = []
-            for (index, entry) in list.prefix(4).enumerated() {
-                guard let x = (entry["x"] as? NSNumber)?.doubleValue, let y = (entry["y"] as? NSNumber)?.doubleValue, let center = shown.picture.point(x: x, y: y) else {
-                    return refuse("\(index + 1)번의 x, y가 사진(\(shown.picture.width) × \(shown.picture.height)) 밖임")
-                }
-                let label = (entry["label"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\n", with: " ")
-                guard !label.isEmpty else { return refuse("\(index + 1)번에 label이 없음") }
-                let window = HandsWindow.top(at: center, in: windows)
-                guard HandsWindow.same(window, HandsWindow.top(at: center, in: shown.windows)) else {
-                    return refuse("\(index + 1)번 자리의 창이 사진을 찍은 뒤로 움직이거나 닫혀서 표시하지 않음. look_at_screen으로 다시 보고 표시할 것")
-                }
-                let width = min(shown.picture.bounds.width, CGFloat(max(0, (entry["width"] as? NSNumber)?.doubleValue ?? 0)) * scale)
-                let height = min(shown.picture.bounds.height, CGFloat(max(0, (entry["height"] as? NSNumber)?.doubleValue ?? 0)) * scale)
-                marks.append(ScreenMark(target: CGRect(x: center.x - width / 2, y: center.y - height / 2, width: width, height: height),
-                                        label: String(label.prefix(28)), number: index + 1, window: window))
-            }
             ScreenMarks.shared.trace = center.trace
-            ScreenMarks.shared.show(marks, world: world, hiding: center.hiddenIDs)
-            return say("화면에 \(marks.count)개 표시함. 같은 내용을 글로 길게 되풀이하지 말 것")
+            let pointed = ScreenMarks.point(call.input["marks"] as? [[String: Any]], shown: shown, world: SystemWorld.shared, hiding: center.hiddenIDs)
+            return pointed.refused ? refuse(pointed.words) : say(pointed.words)
         case "listen":
             activity = "들은 것 떠올리는 중"
             let seconds = (call.input["seconds"] as? NSNumber)?.doubleValue ?? 60

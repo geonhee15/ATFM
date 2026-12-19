@@ -1,0 +1,489 @@
+import AVFoundation
+import CoreAudio
+
+/// How long a silence ends what the user was saying.
+enum VoicePatience: String, CaseIterable, Identifiable {
+    case short, normal, long
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .short: return "짧게"
+        case .normal: return "보통"
+        case .long: return "길게"
+        }
+    }
+    var seconds: Double {
+        switch self {
+        case .short: return 0.55
+        case .normal: return 0.85
+        case .long: return 1.4
+        }
+    }
+}
+
+/// What to do with what the microphone hears while the Mac itself is playing something out loud (a video, a
+/// lecture): most of it is not the user then.
+enum LoudMode: String, CaseIterable, Identifiable {
+    case call, all, none
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .call: return "\"클로드\"라고 부를 때만"
+        case .all: return "다 듣기"
+        case .none: return "듣지 않기"
+        }
+    }
+}
+
+/// Where the Mac's sound comes out.
+enum VoiceRoute {
+    /// Whether what the Mac plays can reach its own microphone: not when it goes to headphones (something in the
+    /// built-in jack, or Bluetooth). Unknown counts as out loud.
+    static func playsAloud() -> Bool {
+        guard let device = AudioProcesses.defaultOutputDevice() else { return true }
+        func number(_ selector: AudioObjectPropertySelector, _ scope: AudioObjectPropertyScope) -> UInt32? {
+            var address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+            guard AudioObjectHasProperty(device.id, &address) else { return nil }
+            var value: UInt32 = 0, size = UInt32(MemoryLayout<UInt32>.size)
+            return AudioObjectGetPropertyData(device.id, &address, 0, nil, &size, &value) == noErr ? value : nil
+        }
+        let transport = number(kAudioDevicePropertyTransportType, kAudioObjectPropertyScopeGlobal)
+        if transport == kAudioDeviceTransportTypeBluetooth || transport == kAudioDeviceTransportTypeBluetoothLE { return false }
+        // The built-in output with something in the jack reads 'hdpn'.
+        if transport == kAudioDeviceTransportTypeBuiltIn, number(kAudioDevicePropertyDataSource, kAudioObjectPropertyScopeOutput) == 0x6864_706E { return false }
+        return true
+    }
+}
+
+/// Whose turn it is to talk, from how loud the microphone is and what the transcriber has written so far.
+///
+/// No clock of its own and no I/O: time is the length of the sound it was given, so the same sound always gives
+/// the same turns. The transcriber is only fed while somebody speaks (`begin` … `say`/`drop`); a quiet room costs
+/// one loudness measurement per buffer and nothing else.
+struct VoiceTurns {
+    struct Settings: Equatable {
+        /// Silence after speech that ends it.
+        var endPause = VoicePatience.normal.seconds
+        /// The quietest a voice is taken to be, in dB below full scale.
+        var floor: Float = -44
+        /// How far above the room's own noise a voice has to be.
+        var margin: Float = 9
+        /// Loud for this long: somebody is speaking (a click or a key is shorter).
+        var attack = 0.09
+        /// After the end: how long the transcriber gets to hand over the last words.
+        var grace = 1.3
+        /// Final texts stop coming for this long: that was all of it.
+        var settle = 0.18
+        /// Nobody talks to a bar for longer than this in one breath.
+        var longest = 45.0
+    }
+
+    enum Command: Equatable {
+        /// Speech began: feed the transcriber, starting a little before now.
+        case begin
+        /// Speech ended: have the transcriber finish what it has.
+        case finalize
+        /// What has been written down so far, for the bar.
+        case draft(String)
+        /// A whole utterance.
+        case say(String)
+        /// It began and came to nothing (a cough, a door).
+        case drop
+    }
+
+    private enum State { case idle, speaking, closing }
+
+    var settings: Settings
+    private(set) var clock = 0.0
+    private var state = State.idle
+    /// The room: follows the quiet stretches slowly.
+    private(set) var noise: Float = -60
+    private var loudFor = 0.0
+    private var lastLoud = 0.0
+    private var beganAt = 0.0
+    private var closingSince = 0.0
+    private var lastFinal: Double?
+    private var finals: [String] = []
+    private var volatile = ""
+    /// The utterance was ended for its length: what is said next is a new one.
+    private var capped = false
+    /// How loud the last second and a bit were: the quietest moment in it is the room, whatever else goes on.
+    private var recent: [(at: Double, level: Float)] = []
+
+    init(settings: Settings = Settings()) { self.settings = settings }
+
+    var threshold: Float { max(settings.floor, noise + settings.margin) }
+    var isIdle: Bool { state == .idle }
+    /// Sound is wanted by the transcriber right now.
+    var isFeeding: Bool { state != .idle }
+
+    private var text: String {
+        (finals + [volatile]).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: " ")
+    }
+
+    /// One buffer of sound: its loudness (dB below full scale) and how long it is.
+    mutating func level(_ decibels: Float, seconds: Double) -> [Command] {
+        clock += seconds
+        recent.append((clock, decibels))
+        if let first = recent.first, clock - first.at > 1.2 { recent.removeAll { clock - $0.at > 1.2 } }
+        let loud = decibels > threshold
+        switch state {
+        case .idle:
+            if loud {
+                loudFor += seconds
+            } else {
+                loudFor = 0
+                noise += (max(-80, decibels) - noise) * Float(min(1, seconds / 1.5))
+            }
+            guard loudFor >= settings.attack else { return [] }
+            state = .speaking
+            beganAt = clock
+            lastLoud = clock
+            loudFor = 0
+            finals = []
+            volatile = ""
+            lastFinal = nil
+            return [.begin]
+        case .speaking:
+            // Sound that goes on and on without the transcriber making a word of it is the room, not a voice (a
+            // fan, a hum, rain): the room's level follows its quietest moments up, and the "speech" ends by itself.
+            if text.isEmpty, clock - beganAt > 1.2, let quietest = recent.map(\.level).min(), quietest > noise {
+                noise += (quietest - noise) * Float(min(1, seconds))
+            }
+            if decibels > threshold - 4 { lastLoud = clock }
+            let tooLong = clock - beganAt >= settings.longest
+            guard clock - lastLoud >= settings.endPause || tooLong else { return [] }
+            state = .closing
+            capped = tooLong
+            closingSince = clock
+            loudFor = 0
+            return [.finalize]
+        case .closing:
+            // Went on talking after a pause that was only a breath: it is still the same utterance.
+            if loud {
+                loudFor += seconds
+            } else {
+                loudFor = 0
+                noise += (max(-80, decibels) - noise) * Float(min(1, seconds / 1.5))
+            }
+            if loudFor >= settings.attack, !capped, lastFinal == nil || text.isEmpty {
+                state = .speaking
+                lastLoud = clock
+                loudFor = 0
+                return []
+            }
+            if let lastFinal, clock - lastFinal >= settings.settle { return finish() }
+            if clock - closingSince >= settings.grace { return finish() }
+            return []
+        }
+    }
+
+    /// What the transcriber wrote: a draft of the part still being said (it replaces the draft before it), or a
+    /// part that will not change any more.
+    mutating func heard(_ words: String, final: Bool) -> [Command] {
+        guard state != .idle else { return [] }           // a straggler from an utterance that is over
+        if final {
+            finals.append(words)
+            volatile = ""
+            if state == .closing { lastFinal = clock }
+        } else {
+            volatile = words
+        }
+        return [.draft(text)]
+    }
+
+    /// Forget what is going on (the microphone was taken away, the bar went to sleep).
+    mutating func reset() {
+        state = .idle
+        capped = false
+        loudFor = 0
+        finals = []
+        volatile = ""
+        lastFinal = nil
+    }
+
+    private mutating func finish() -> [Command] {
+        let said = text
+        state = .idle
+        capped = false
+        finals = []
+        volatile = ""
+        lastFinal = nil
+        loudFor = 0
+        return said.isEmpty ? [.drop] : [.say(said)]
+    }
+}
+
+/// The few words that are answered on the Mac itself, before any model hears them: stop, yes, no.
+enum VoiceWords {
+    enum Verdict: Equatable { case yes, no, other }
+
+    private static let stops: Set<String> = ["멈춰", "멈춰줘", "멈춰봐", "그만", "그만해", "그만해줘", "스톱", "정지", "취소", "취소해", "취소해줘", "하지마", "stop", "cancel", "stopit"]
+    private static let yeses: Set<String> = ["응", "어", "네", "예", "그래", "좋아", "해", "해줘", "해도돼", "허락", "허락해", "허락할게", "진행해", "계속해", "맞아", "오케이", "ㅇㅇ",
+                                              "yes", "yeah", "yep", "ok", "okay", "sure", "doit", "goahead"]
+    private static let noes: Set<String> = ["아니", "아니야", "아니요", "아뇨", "안돼", "하지마", "취소", "취소해", "싫어", "됐어", "멈춰", "그만", "no", "nope", "dont", "cancel", "stop"]
+
+    /// The names the bar answers to, as the transcriber may write them.
+    private static let names = ["클로드", "끌로드", "클로우드", "클라우드", "클로디", "claude", "cloud"]
+
+    /// The utterance calls the bar by name.
+    static func calls(_ text: String) -> Bool {
+        let plain = plain(text)
+        return names.contains { plain.contains($0) }
+    }
+
+    /// Lower case, without spaces and punctuation: "그만 해 줘." → "그만해줘".
+    static func plain(_ text: String) -> String {
+        String(text.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) || (0x3131...0x318E).contains($0.value) })
+    }
+
+    /// Short, and nothing but "stop": a sentence that merely has the word in it is a request like any other.
+    static func isStop(_ text: String) -> Bool {
+        let plain = plain(text)
+        return !plain.isEmpty && plain.count <= 8 && stops.contains(plain)
+    }
+
+    static func verdict(_ text: String) -> Verdict {
+        let plain = plain(text)
+        guard !plain.isEmpty, plain.count <= 8 else { return .other }
+        if yeses.contains(plain) { return .yes }
+        if noes.contains(plain) { return .no }
+        return .other
+    }
+}
+
+/// What the microphone side tells the bar. Everything arrives on the main thread, in order.
+enum VoiceEvent: Equatable {
+    /// How loud it is right now, 0...1, for the orb.
+    case level(Float)
+    case began
+    case draft(String)
+    case said(String)
+    case dropped
+    case failed(String)
+}
+
+/// Where the microphone stands.
+enum VoiceState: Equatable {
+    case off
+    case starting
+    case on
+    /// Not listening for now, and why (another app has the microphone).
+    case paused(String)
+    /// The user has to do something first: allow the microphone, fetch the language model.
+    case needs(Need)
+    case failed(String)
+
+    enum Need: Equatable {
+        case microphone
+        /// The language's transcriber is not on this Mac yet.
+        case model
+        case newerMac
+        case language
+    }
+}
+
+/// The microphone, turned into utterances on this Mac: loudness decides whose turn it is (`VoiceTurns`), Apple's
+/// on-device transcriber (macOS 26) writes down what is said. No sound is kept and none leaves the Mac; the
+/// model only ever gets the finished text.
+///
+/// The built-in microphone is used when there is one, whatever the system's input is set to: opening the
+/// microphone of Bluetooth headphones would drop their music to call quality.
+@available(macOS 26.0, *)
+final class MicVoice: @unchecked Sendable {
+    var onEvent: (@MainActor (VoiceEvent) -> Void)?
+
+    private let engine = AVAudioEngine()
+    private let queue = DispatchQueue(label: "com.geonhee.atfm.live.voice", qos: .userInitiated)
+    private var turns = VoiceTurns()
+    private var writer: SpeechWriter?
+    /// The last half second, so that an utterance's first syllable reaches the transcriber too.
+    private var recent: [AVAudioPCMBuffer] = []
+    private var recentSeconds = 0.0
+    private var gated = false
+    private var running = false
+    private var lastLevel = Date.distantPast
+    private var observer: NSObjectProtocol?
+
+    static var isAllowed: Bool { AVCaptureDevice.authorizationStatus(for: .audio) == .authorized }
+
+    func start(language: Locale, settings: VoiceTurns.Settings) async -> VoiceState {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .notDetermined: guard await AVCaptureDevice.requestAccess(for: .audio) else { return .needs(.microphone) }
+        case .denied, .restricted: return .needs(.microphone)
+        default: break
+        }
+        let (found, match) = await SpeechWriter.check(language)
+        guard let match else { return .needs(.language) }
+        guard found == .ready else { return found == .unsupported ? .needs(.language) : .needs(.model) }
+        let writer = SpeechWriter(locale: match, drafts: true)
+        writer.onDraft = { [weak self] text in self?.queue.async { self?.heard(text, final: false) } }
+        writer.onLine = { [weak self] text in self?.queue.async { self?.heard(text, final: true) } }
+        writer.onFail = { [weak self] words in self?.queue.async { self?.tell(.failed(words)) } }
+        do { try await writer.start() } catch { return .failed("받아 적기를 시작하지 못했어요") }
+        let opened: Bool = queue.sync {
+            self.writer = writer
+            self.turns = VoiceTurns(settings: settings)
+            self.gated = false
+            return self.open()
+        }
+        guard opened else {
+            writer.stop()
+            return .failed("마이크를 켜지 못했어요")
+        }
+        // Headphones plugged in, the lid closed: the engine stops itself and has to be set up again.
+        observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
+            self?.queue.async {
+                guard let self, self.running else { return }
+                self.close()
+                if !self.open() { self.tell(.failed("마이크가 바뀌면서 끊겼어요")) }
+            }
+        }
+        return .on
+    }
+
+    func stop() {
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+        observer = nil
+        queue.sync {
+            close()
+            running = false
+            writer?.stop()
+            writer = nil
+            turns.reset()
+            recent = []
+            recentSeconds = 0
+        }
+    }
+
+    /// While on, nothing is heard: another app has the microphone (a call), or the bar does not want words now.
+    func setGate(_ on: Bool) {
+        queue.async {
+            guard self.gated != on else { return }
+            self.gated = on
+            if on {
+                if self.turns.isFeeding { self.writer?.pause() }
+                self.turns.reset()
+                self.tell(.dropped)
+            }
+        }
+    }
+
+    func update(_ settings: VoiceTurns.Settings) { queue.async { self.turns.settings = settings } }
+
+    // MARK: On the queue
+
+    private func open() -> Bool {
+        let input = engine.inputNode
+        Self.preferBuiltIn(input)
+        let format = input.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else { return false }
+        input.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buffer, _ in
+            // The engine takes its buffer back after this call: what goes on to the queue is a copy.
+            guard let self, let copy = Self.copy(buffer) else { return }
+            self.queue.async { self.process(copy) }
+        }
+        engine.prepare()
+        do {
+            try engine.start()
+            running = true
+            return true
+        } catch {
+            input.removeTap(onBus: 0)
+            return false
+        }
+    }
+
+    private func close() {
+        engine.inputNode.removeTap(onBus: 0)
+        if engine.isRunning { engine.stop() }
+    }
+
+    private func process(_ buffer: AVAudioPCMBuffer) {
+        guard running, !gated else { return }
+        let seconds = Double(buffer.frameLength) / buffer.format.sampleRate
+        let decibels = AssistantEar.level(buffer)
+        let wasFeeding = turns.isFeeding
+        let commands = turns.level(decibels, seconds: seconds)
+        if commands.contains(.begin) {
+            for old in recent { writer?.feed(old) }
+            tell(.began)
+        }
+        // From the first syllable to the pause after the last one — the pause too: whoever only took a breath is still heard.
+        if wasFeeding || turns.isFeeding { writer?.feed(buffer) }
+        if commands.contains(.finalize) { writer?.pause() }
+        for command in commands { act(on: command) }
+        recent.append(buffer)
+        recentSeconds += seconds
+        while recentSeconds > 0.5, let first = recent.first {
+            recentSeconds -= Double(first.frameLength) / first.format.sampleRate
+            recent.removeFirst()
+        }
+        let now = Date()
+        if now.timeIntervalSince(lastLevel) > 0.066 {
+            lastLevel = now
+            // -50 dB and below reads as silence, -12 dB as full.
+            tell(.level(max(0, min(1, (decibels + 50) / 38))))
+        }
+    }
+
+    private func heard(_ text: String, final: Bool) {
+        guard running, !gated else { return }
+        for command in turns.heard(text, final: final) { act(on: command) }
+    }
+
+    private func act(on command: VoiceTurns.Command) {
+        switch command {
+        case .draft(let text): tell(.draft(text))
+        case .say(let text): tell(.said(text))
+        case .drop: tell(.dropped)
+        case .begin, .finalize: break
+        }
+    }
+
+    private func tell(_ event: VoiceEvent) {
+        let onEvent = onEvent
+        DispatchQueue.main.async { MainActor.assumeIsolated { onEvent?(event) } }
+    }
+
+    private static func copy(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        guard let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength) else { return nil }
+        copy.frameLength = buffer.frameLength
+        let from = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList), to = UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
+        for (source, target) in zip(from, to) {
+            guard let bytes = source.mData, let room = target.mData else { continue }
+            memcpy(room, bytes, Int(min(source.mDataByteSize, target.mDataByteSize)))
+        }
+        return copy
+    }
+
+    // MARK: Which microphone
+
+    /// Points the engine's input at the Mac's own microphone, if it has one. Left alone when anything fails:
+    /// the system's input is then used, as it would have been.
+    private static func preferBuiltIn(_ input: AVAudioInputNode) {
+        guard let device = builtInMicrophone(), let unit = input.audioUnit else { return }
+        var id = device
+        AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &id, UInt32(MemoryLayout<AudioDeviceID>.size))
+    }
+
+    static func builtInMicrophone() -> AudioDeviceID? {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size) == noErr, size > 0 else { return nil }
+        var devices = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil, &size, &devices) == noErr else { return nil }
+        for device in devices {
+            var transport: UInt32 = 0, transportSize = UInt32(MemoryLayout<UInt32>.size)
+            var transportAddress = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyTransportType, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+            guard AudioObjectGetPropertyData(device, &transportAddress, 0, nil, &transportSize, &transport) == noErr, transport == kAudioDeviceTransportTypeBuiltIn else { continue }
+            // It has to take sound in: the built-in speakers are a built-in device too.
+            var streams = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams, mScope: kAudioObjectPropertyScopeInput, mElement: kAudioObjectPropertyElementMain)
+            var streamsSize: UInt32 = 0
+            if AudioObjectGetPropertyDataSize(device, &streams, 0, nil, &streamsSize) == noErr, streamsSize > 0 { return device }
+        }
+        return nil
+    }
+}

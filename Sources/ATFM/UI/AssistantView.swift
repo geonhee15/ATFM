@@ -30,6 +30,7 @@ struct AssistantView: View {
                     if !center.hasKey { keyCard }
                     if !canSee { permissionCard("화면 기록 권한이 필요해요", "화면을 봐야 도와줄 수 있어요. 허용한 뒤 ATFM을 다시 실행해 주세요.", "Privacy_ScreenCapture") }
                     if let at = center.leftover { leftoverCard(at) }
+                    liveCard
                     watchCard
                     shortcutCard
                     handsCard
@@ -60,6 +61,7 @@ struct AssistantView: View {
         canSee = ScreenEye.isAllowed
         center.memory.readTold()                // the file may have been edited by hand
         readMemory()
+        center.talk.checkVoice()
     }
 
     private func readMemory() { memory = Dictionary(uniqueKeysWithValues: MemoryFile.allCases.map { ($0, center.memory.read($0)) }) }
@@ -116,6 +118,118 @@ struct AssistantView: View {
         }
         .padding(12)
         .card()
+    }
+
+    // MARK: The live bar
+
+    private var liveStatus: String {
+        let talk = center.talk!
+        if !center.hasKey { return "Claude API 키를 넣으면 쓸 수 있어요" }
+        switch talk.phase {
+        case .asleep: return talk.stays ? "화면 맨 위의 작은 알약을 누르거나 ⌘F1로 깨워요" : "⌘F1로 깨워요"
+        case .idle: return talk.mic == .on ? "깨어 있어요 — 말하면 들어요" : "깨어 있어요 — 바를 눌러 글로 써요"
+        case .hearing: return "듣는 중"
+        case .thinking: return "생각하는 중"
+        case .working: return "대신 조작하는 중 — 마우스나 키보드를 건드리면 멈춰요"
+        case .asking: return "허락을 기다리는 중"
+        }
+    }
+
+    private var liveCard: some View {
+        @Bindable var talk: LiveTalk = center.talk
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                Image(systemName: talk.isAwake ? "waveform.circle.fill" : "waveform.circle").font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(talk.isAwake ? Theme.accent : Color.secondary).frame(width: 28)
+                    .contentTransition(.symbolEffect(.replace))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("라이브").font(.system(size: 14, weight: .semibold))
+                    Text(liveStatus).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                Toggle("", isOn: Binding(get: { talk.isAwake }, set: { $0 ? talk.wake() : talk.sleep() }))
+                    .toggleStyle(.switch).labelsHidden().disabled(!center.hasKey)
+            }
+            Divider().opacity(0.5)
+            Toggle("평소에도 화면 맨 위에 띄워 두기 (자는 동안에는 아무것도 듣거나 보지 않아요)", isOn: $talk.stays).font(.system(size: 12)).toggleStyle(.checkbox)
+            settingRow("⌘F1이 하는 일") {
+                Picker("", selection: $center.shortcutIsLive) {
+                    Text("라이브 바").tag(true)
+                    Text("대화 카드").tag(false)
+                }
+                .pickerStyle(.segmented).labelsHidden().fixedSize().controlSize(.small)
+            }
+            settingRow("답하는 속도") {
+                Picker("", selection: $talk.speed) { ForEach(LiveSpeed.allCases) { Text($0.title).tag($0) } }
+                    .labelsHidden().fixedSize().controlSize(.small)
+            }
+            Text(talk.speed.detail).font(.system(size: 10.5)).foregroundStyle(.tertiary)
+            settingRow("조작 속도") {
+                Picker("", selection: $talk.pace) { ForEach(AssistantHands.Pace.allCases) { Text($0.title).tag($0) } }
+                    .pickerStyle(.segmented).labelsHidden().fixedSize().controlSize(.small)
+            }
+            Toggle("처음 누르기 전에 한 번 물어보기", isOn: $talk.asksFirst).font(.system(size: 12)).toggleStyle(.checkbox)
+            Divider().opacity(0.5)
+            HStack(spacing: 8) {
+                Image(systemName: talk.listens ? "mic.fill" : "mic.slash").font(.system(size: 13)).foregroundStyle(talk.listens ? Theme.accent : Color.secondary).frame(width: 18)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("깨어 있는 동안 말 듣기").font(.system(size: 12))
+                    Text(talk.listens ? "\(center.earLanguage.title)로 받아 적어요. 언어는 아래 \"말을 받아 적기\" 옆에서 바꿔요." : "꺼 두면 바를 눌러 글로만 써요.")
+                        .font(.system(size: 10.5)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 6)
+                Toggle("", isOn: $talk.listens).toggleStyle(.switch).labelsHidden().controlSize(.small)
+            }
+            if talk.listens {
+                settingRow("말이 끝났다고 보는 쉼") {
+                    Picker("", selection: $talk.patience) { ForEach(VoicePatience.allCases) { Text($0.title).tag($0) } }
+                        .pickerStyle(.segmented).labelsHidden().fixedSize().controlSize(.small)
+                }
+                settingRow("맥 스피커로 소리가 나는 동안") {
+                    Picker("", selection: $talk.loudMode) { ForEach(LoudMode.allCases) { Text($0.title).tag($0) } }
+                        .labelsHidden().fixedSize().controlSize(.small)
+                }
+                liveVoiceNotice(talk)
+            }
+            Text("깨어 있는 동안: 마이크 소리는 맥 안에서 글로 옮기고 그 글만 Claude(Anthropic)에게 가요. 말할 때마다 그 순간의 화면 사진 한 장이 함께 가고, 대신 조작하는 동안에는 동작 묶음마다 한 장씩 더 가요. 보내기 · 지우기 · 결제 같은 일은 하기 전에 물어봐요. 10분 동안 말이 없으면 저절로 자요.")
+                .font(.system(size: 10.5)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer()
+                linkButton("대화 카드 열기 (파일 첨부 · 긴 답)") { center.openCard() }
+            }
+        }
+        .padding(14)
+        .card()
+    }
+
+    @ViewBuilder private func liveVoiceNotice(_ talk: LiveTalk) -> some View {
+        if let done = talk.fetching {
+            HStack(spacing: 8) {
+                ProgressView(value: done).controlSize(.small)
+                Text("모델 받는 중 \(Int(done * 100))%").font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary)
+            }
+        } else {
+            switch talk.missing {
+            case .microphone:
+                HStack(spacing: 8) {
+                    Text("마이크 권한이 꺼져 있어요.").font(.system(size: 11)).foregroundStyle(.orange)
+                    Spacer()
+                    Button("설정 열기") { if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") { NSWorkspace.shared.open(url) } }.controlSize(.small)
+                }
+            case .model:
+                HStack(spacing: 8) {
+                    Text(talk.fetchProblem ?? "\(center.earLanguage.title) 받아쓰기 모델이 이 맥에 없어요.").font(.system(size: 11)).foregroundStyle(.orange)
+                    Spacer()
+                    Button(talk.fetchProblem == nil ? "받기" : "다시") { talk.fetchModel() }.controlSize(.small)
+                }
+            case .language:
+                Text("이 맥은 \(center.earLanguage.title)를 받아 적지 못해요. 글로는 쓸 수 있어요.").font(.system(size: 11)).foregroundStyle(.orange)
+            case .newerMac:
+                Text("말로 하기는 macOS 26부터 돼요. 글로는 쓸 수 있어요.").font(.system(size: 11)).foregroundStyle(.orange)
+            case nil:
+                EmptyView()
+            }
+        }
     }
 
     // MARK: Watching

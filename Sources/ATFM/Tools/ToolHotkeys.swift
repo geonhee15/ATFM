@@ -16,7 +16,7 @@ final class ToolHotkeys {
             case .pickColor: return "화면 색상 추출"
             case .chatPrivacy: return "채팅 프라이버시 켜기/끄기"
             case .autoClick: return "오토클릭 시작/정지"
-            case .assistantHelp: return "도움 부르기"
+            case .assistantHelp: return "라이브 Assistant 깨우기/재우기"
             case .assistantWatch: return "상시 감시 켜기/끄기"
             case .palette: return "명령 팔레트 열기/닫기"
             case .fileTag: return "Finder에서 고른 파일에 태그 달기"

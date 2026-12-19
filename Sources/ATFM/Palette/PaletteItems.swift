@@ -178,7 +178,7 @@ enum PaletteCatalog {
         add("phone", world.phoneOn ? "폰 연결 끄기" : "폰 연결 켜기", world.phoneOn ? "iphone.slash" : "smartphone", .phoneLink(!world.phoneOn),
             ["phone link", "핸드폰", "휴대폰", "안드로이드", "알림 받기"])
         if world.phoneConnected { add("phone.ring", "폰 울리기", "bell.and.waves.left.and.right", .phoneRing, ["find my phone", "폰 찾기", "핸드폰 찾기", "휴대폰 찾기", "벨"]) }
-        add("help", "도움 부르기", "sparkle.magnifyingglass", .assistantHelp, ["assistant help", "어시스턴트", "도와줘", "claude"])
+        add("help", "라이브 Assistant 깨우기/재우기", "sparkle.magnifyingglass", .assistantHelp, ["assistant help", "어시스턴트", "도와줘", "claude", "라이브", "live", "도움 부르기", "말로"])
         add("autoclick", world.autoClickRunning ? "오토클릭 정지" : "오토클릭 시작", "cursorarrow.click.2", .autoClick(!world.autoClickRunning),
             ["auto click", "자동 클릭"], subtitle: world.autoClickRunning ? nil : "탭에서 정한 대로 바로 누르기 시작해요")
         add("autoscroll", world.autoScrollOn ? "자동 스크롤 끄기" : "자동 스크롤 켜기", "play.square.stack", .autoScroll(!world.autoScrollOn),
