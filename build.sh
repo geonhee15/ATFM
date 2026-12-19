@@ -17,6 +17,10 @@ done
 
 APP_NAME=ATFM
 VERSION=$(sed -n 's/^version: *//p' VERSION 2>/dev/null || echo 0.1.0)
+# The Claude models ATFM was made with: the `models:` line of VERSION, then any other named in a commit's Co-Authored-By.
+MODELS=$({ sed -n 's/^models: *//p' VERSION 2>/dev/null | tr ',' '\n'
+           git log --reverse --format=%b 2>/dev/null | sed -n 's/^Co-Authored-By: Claude \(.*\) <.*$/\1/p' || true
+         } | tr -cd 'A-Za-z0-9 .\n-' | sed -e 's/^ *//' -e 's/ *$//' | awk 'NF && !seen[$0]++' | paste -sd, - | sed 's/,/, /g')
 BUILD_NUMBER=$(date +%Y%m%d%H%M)
 SDK="$(xcrun --show-sdk-path)"
 ARCH="$(uname -m)"
@@ -54,7 +58,7 @@ APP="build/$APP_NAME.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "build/$APP_NAME" "$APP/Contents/MacOS/$APP_NAME"
-sed -e "s/__VERSION__/$VERSION/" -e "s/__BUILD__/$BUILD_NUMBER/" Resources/Info.plist > "$APP/Contents/Info.plist"
+sed -e "s/__VERSION__/$VERSION/" -e "s/__BUILD__/$BUILD_NUMBER/" -e "s/__MODELS__/$MODELS/" Resources/Info.plist > "$APP/Contents/Info.plist"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
 if [[ ! -f build/AppIcon.icns ]]; then

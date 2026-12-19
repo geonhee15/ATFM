@@ -114,7 +114,8 @@ struct SettingsView: View {
                 aboutLine("개발자", "geonhee15 (Geonhee Kim)")
                 aboutLine("소개", "맥에 있었으면 했던 기능들을 메뉴 막대 앱 하나에 모으는 개인 프로젝트")
                 aboutLine("소스", "github.com/geonhee15/ATFM · 오픈 소스")
-                aboutLine("만든 도구", "Claude Fable 5.1과 함께 개발 · yt-dlp · ffmpeg · LRCLIB · Gemini API")
+                aboutLine("만든 도구", madeWith)
+                aboutLine("쓰는 것", "yt-dlp · ffmpeg · LRCLIB · Gemini API · Claude API · KDE Connect · Free Dictionary API · Cloudflare 속도 측정 · IP Webcam · SQLite")
             }
             HStack(spacing: 8) {
                 Button { open("https://github.com/geonhee15/ATFM") } label: { Label("GitHub", systemImage: "chevron.left.forwardslash.chevron.right") }
@@ -211,6 +212,14 @@ struct SettingsView: View {
 
     private var appVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"
+    }
+
+    /// "Claude Fable 5.1, Fable 5.2와 함께 개발": every model that worked on ATFM, as the build wrote them down (VERSION).
+    private var madeWith: String {
+        let written = (Bundle.main.infoDictionary?["ATFMModels"] as? String ?? "").split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty && !$0.hasPrefix("__") }
+        let models = written.isEmpty ? ["Fable 5.1", "Fable 5.2"] : written
+        return "Claude " + models.joined(separator: ", ") + Korean.and(models[models.count - 1]) + " 함께 개발"
     }
 
     private var dataSummary: String {
