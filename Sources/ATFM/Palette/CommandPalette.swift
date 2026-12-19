@@ -246,6 +246,7 @@ extension PaletteAction: CustomStringConvertible {
         case .miniPlayer(let on): return "miniPlayer(\(on))"
         case .mute(let on): return "mute(\(on))"
         case .speedTest: return "speedTest"
+        case .tagFiles: return "tagFiles"
         case .newNote(let text): return "newNote(\"\(text)\")"
         case .addTodo(let text, let someday): return "addTodo(\"\(text)\"\(someday ? ", someday" : ""))"
         case .toggleTodo: return "toggleTodo"

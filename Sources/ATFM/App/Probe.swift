@@ -183,6 +183,10 @@ enum Probe {
             MainActor.assumeIsolated { probeIdeas(); probeIdeaGrowth() }
             return
         }
+        if let mode = ProcessInfo.processInfo.environment["ATFM_PROBE_FILETAGS"] {   // "1" — file tags on made-up files in the scratch folder: marks that follow a rename, a move and a copy, tags, where the card goes · "finder" — whether Finder tells which file is where (counts only, no names)
+            MainActor.assumeIsolated { mode == "finder" ? probeFileTagsFinder() : probeFileTags() }
+            return
+        }
         if ProcessInfo.processInfo.environment["ATFM_PROBE_PALETTE"] != nil {   // the command palette's finding and reading on made-up things (no window, nothing done)
             MainActor.assumeIsolated { probePalette() }
             return

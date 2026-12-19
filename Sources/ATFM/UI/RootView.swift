@@ -25,6 +25,7 @@ enum AppTab: String, CaseIterable, Identifiable {
     case ai
     case ideas
     case assistant
+    case files
     case settings
 
     var id: String { rawValue }
@@ -55,6 +56,7 @@ enum AppTab: String, CaseIterable, Identifiable {
         case .ai: return "bubble.left.and.text.bubble.right"
         case .ideas: return "lightbulb"
         case .assistant: return "sparkle.magnifyingglass"
+        case .files: return "tag"
         case .settings: return "gearshape"
         }
     }
@@ -85,6 +87,7 @@ enum AppTab: String, CaseIterable, Identifiable {
         case .ai: return "간편 AI"
         case .ideas: return "아이디어 공장"
         case .assistant: return "ATFM Assistant"
+        case .files: return "파일 태그"
         case .settings: return "설정"
         }
     }
@@ -128,6 +131,9 @@ struct RootView: View {
     var nowPlaying: NowPlayingMonitor
     var miniPlayer: MiniPlayerController
     var sound: SoundPanel
+    var fileTags: FileTagStore
+    var fileTagHover: FileTagHover
+    var editFileTags: ([URL]) -> Void
     var quit: () -> Void
 
     private var tab: Binding<AppTab> {
@@ -198,6 +204,8 @@ struct RootView: View {
                         ideas.showKeyEditor = true
                         appState.select(.ideas)
                     }
+                case .files:
+                    FileTagsView(store: fileTags, hover: fileTagHover, hotkeys: screenTools.hotkeys, edit: editFileTags)
                 case .settings:
                     SettingsView(vm: viewModel, appState: appState, hotkeys: screenTools.hotkeys)
                 }

@@ -51,6 +51,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var miniPlayer: MiniPlayerController?
     private let palette = CommandPalette()
     private var palettePanel: PalettePanelController?
+    private var fileTags: FileTagStore?
+    private var fileTagHover: FileTagHover?
+    private var fileTagEditor: FileTagEditorController?
+    private let fileTagServices = FileTagServices()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let launchStart = Date()
@@ -164,6 +168,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let assistantCard = AssistantCardController(center: assistant)
         assistantCard.copyToPasteboard = gemini.copyToPasteboard
         self.assistantCard = assistantCard
+        // "파일 태그": tags, a description and the like for any file or folder, shown beside it in Finder.
+        let fileTags = FileTagStore(directory: store.directory)
+        let fileTagHover = FileTagHover(store: fileTags)
+        let fileTagEditor = FileTagEditorController(store: fileTags)
+        self.fileTags = fileTags
+        self.fileTagHover = fileTagHover
+        self.fileTagEditor = fileTagEditor
+        setUpFileTags(fileTags, hover: fileTagHover, editor: fileTagEditor)
         let miniPlayer = MiniPlayerController(monitor: nowPlaying)
         self.miniPlayer = miniPlayer
         miniPlayer.notch.start()
@@ -182,6 +194,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             calculator: calculator, translator: translator, timers: timers,
                             keepAwake: keepAwake, gemini: gemini, ideas: ideas, assistant: assistant, converter: converter, downloader: downloader, audioEditor: audioEditor, screenTools: screenTools, autoScroller: autoScroller, autoClicker: autoClicker, chatPrivacy: chatPrivacy, cctv: cctv, bridge: bridge,
                             nowPlaying: nowPlaying, miniPlayer: miniPlayer, sound: soundPanel,
+                            fileTags: fileTags, fileTagHover: fileTagHover, editFileTags: { [weak fileTagEditor] in fileTagEditor?.open($0) },
                             quit: { NSApp.terminate(nil) })
         mark("root view")
         let heightOverride = Double(ProcessInfo.processInfo.environment["ATFM_PANEL_HEIGHT"] ?? "")
@@ -197,6 +210,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         bubble.onVisibilityChanged = { [weak self] visible in
             self?.statusItem?.button?.highlight(visible)
             self?.appState.setBubbleVisible(visible)
+            if visible { self?.fileTagHover?.refresh() }        // the Accessibility permission may have been given since
             if visible { vm.presentationCount += 1 } else { self?.screenTools.hotkeys.cancelRecording() }
         }
         let env = ProcessInfo.processInfo.environment
@@ -343,6 +357,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .assistantHelp: { [weak self] in self?.assistant?.callForHelp() },
             .assistantWatch: { [weak self] in self?.assistant?.toggleWatching() },
             .palette: { [weak self] in self?.palettePanel?.toggle() },
+            .fileTag: { [weak self] in self?.tagFinderSelection() },
         ]
         audioEditor.notify = { [weak self] title, message in
             self?.screenTools.hud.show(.message("\(title) · \(message)", symbol: "waveform"), duration: 2.5)
@@ -679,6 +694,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         screenTools.appearance = appearance
         assistantCard?.appearance = appearance
         palettePanel?.appearance = appearance
+        fileTagHover?.appearance = appearance
+        fileTagEditor?.appearance = appearance
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -696,6 +713,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         audioEditor.shutdown()
         autoClicker.shutdown()
         notes?.flush()
+        fileTags?.flush()
+        fileTagHover?.shutdown()
         storyboards?.flush()
         soundPanel.stopAll()
         miniPlayer?.notch.shutdown()
@@ -795,6 +814,89 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func toggleFromMenu() {
         bubble?.toggle()
+    }
+
+    // MARK: - 파일 태그
+
+    private func setUpFileTags(_ store: FileTagStore, hover: FileTagHover, editor: FileTagEditorController) {
+        store.onChange = { [weak hover] in hover?.marksChanged() }
+        editor.onDone = { [weak self] text, symbol in self?.screenTools.hud.show(.message(text, symbol: symbol), duration: 1.8) }
+        // Finder's right-click menu (서비스): the entries are listed in Info.plist, and this is who answers them.
+        fileTagServices.edit = { [weak editor] urls, focus in editor?.open(urls, focus: focus) }
+        fileTagServices.star = { [weak self, weak store] urls in
+            guard let store else { return }
+            let on = store.toggleStar(urls)
+            self?.screenTools.hud.show(.message(on ? "중요 표시 ★" : "중요 표시를 뗐어요", symbol: on ? "star.fill" : "star.slash"), duration: 1.6)
+        }
+        NSApp.servicesProvider = fileTagServices
+        hover.refresh()
+        runFileTagDebug(store, hover: hover, editor: editor)
+    }
+
+    /// The shortcut: the editor for what is chosen in Finder — or, when Finder is not in front or nothing is
+    /// chosen, for the file the pointer is on.
+    private func tagFinderSelection() {
+        guard let fileTagEditor else { return }
+        fileTagHover?.refresh()
+        guard FinderLens.isTrusted else {
+            screenTools.hud.show(.message("손쉬운 사용 권한이 필요해요 · 파일 태그 탭에서 켤 수 있어요", symbol: "lock.shield"), duration: 2.6)
+            return
+        }
+        let mouse = NSEvent.mouseLocation
+        let finderInFront = NSWorkspace.shared.frontmostApplication?.bundleIdentifier == FinderLens.finderID
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var urls = finderInFront ? FinderLens.selection() : []
+            if urls.isEmpty, let item = FinderLens.item(at: mouse) { urls = [item.url] }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    if urls.isEmpty {
+                        self?.screenTools.hud.show(.message("Finder에서 파일을 고른 다음 눌러 주세요", symbol: "tag"), duration: 2.2)
+                    } else {
+                        fileTagEditor.open(urls)
+                    }
+                }
+            }
+        }
+    }
+
+    /// ATFM_DEBUG_FILETAGS, on scratch data only: steps separated by ";" — "fill" (made-up files with made-up
+    /// marks, inside the scratch folder), "card:<png>" (the card that comes up in Finder, for the fullest mark),
+    /// "edit:<번호>" (the editor for that sample file; 6 has nothing yet, "edit:0,3" is two at once), "note" (the
+    /// same, starting in the description), "shot:<png>", "close". The windows stay beyond every display.
+    private func runFileTagDebug(_ store: FileTagStore, hover: FileTagHover, editor: FileTagEditorController) {
+        guard FileTagStore.scratch, let script = ProcessInfo.processInfo.environment["ATFM_DEBUG_FILETAGS"] else { return }
+        var steps = script.components(separatedBy: ";").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        var files: [URL] = []
+        if steps.first == "fill" {                       // before the first picture of the tab
+            files = FileTagSample.fill(store)
+            steps.removeFirst()
+            NSLog("ATFM file tags: filled — %d marks, %d tags, %d missing", store.marks.count, store.tags.count, store.missing.count)
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 900_000_000)
+            for step in steps {
+                let parts = step.split(separator: ":", maxSplits: 1).map(String.init)
+                let word = parts[0], value = parts.count > 1 ? parts[1] : ""
+                switch word {
+                case "card":
+                    if let mark = store.marks.max(by: { $0.note.count + $0.tags.count * 10 < $1.note.count + $1.tags.count * 10 }) {
+                        var colors: [String: TagColor] = [:]
+                        for tag in mark.tags { colors[tag] = store.color(of: tag) }
+                        hover.debugSnapshot(mark, colors: colors, to: value)
+                    }
+                case "edit", "note":
+                    let chosen = value.split(separator: ",").compactMap { Int($0) }.filter { files.indices.contains($0) }.map { files[$0] }
+                    editor.open(chosen.isEmpty ? Array(files.suffix(1)) : chosen, focus: word == "note" ? .note : .tags)
+                case "shot":
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    editor.debugSnapshot(to: value)
+                case "close": editor.close()
+                default: NSLog("ATFM file tags: unknown step %@", step)
+                }
+                try? await Task.sleep(nanoseconds: 300_000_000)
+            }
+            NSLog("ATFM file tags: script done")
+        }
     }
 
     // MARK: - 명령 팔레트
@@ -965,6 +1067,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .speedTest:
             reveal(.network)
             speedTester.run()
+        case .tagFiles:
+            tagFinderSelection()
         case .newNote(let text):
             guard let notes else { return }
             if text.isEmpty {

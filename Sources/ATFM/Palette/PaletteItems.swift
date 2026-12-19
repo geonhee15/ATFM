@@ -26,6 +26,7 @@ enum PaletteAction: Equatable {
     case miniPlayer(Bool)
     case mute(Bool)
     case speedTest
+    case tagFiles
     case newNote(String)
     case addTodo(String, someday: Bool)
     case toggleTodo(UUID)
@@ -126,6 +127,7 @@ enum PaletteCatalog {
         .ai: ["ai", "gemini", "제미나이", "챗봇", "채팅"],
         .ideas: ["ideas", "아이디어", "claude", "클로드"],
         .assistant: ["assistant", "어시스턴트", "도우미", "상시 감시", "직접 알려 주기"],
+        .files: ["files", "file tags", "태그", "꼬리표", "파일 설명", "finder"],
         .settings: ["settings", "환경설정", "preferences", "테마", "로그인 시 실행"],
     ]
 
@@ -201,6 +203,7 @@ enum PaletteCatalog {
             ["desktop icons", "바탕화면 아이콘"], subtitle: "Finder를 다시 시작해요")
         add("eject", "외장 디스크 모두 추출", "eject", .ejectAll, ["eject", "usb 꺼내기", "디스크 꺼내기"])
         add("speedtest", "인터넷 속도 측정", "speedometer", .speedTest, ["speed test", "속도 테스트", "핑", "ping"])
+        add("filetag", "Finder에서 고른 파일에 태그 달기", "tag", .tagFiles, ["file tag", "파일 태그", "설명 달기", "꼬리표"], subtitle: "Finder에서 파일을 고른 채로 실행해요")
 
         // ATFM
         add("note.new", "새 메모", "square.and.pencil", .newNote(""), ["new note", "메모 쓰기", "노트"])

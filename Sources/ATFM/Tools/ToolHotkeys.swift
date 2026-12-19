@@ -6,7 +6,7 @@ import Observation
 @Observable
 final class ToolHotkeys {
     enum Action: String, CaseIterable, Identifiable {
-        case captureText, pickColor, chatPrivacy, autoClick, assistantHelp, assistantWatch, palette
+        case captureText, pickColor, chatPrivacy, autoClick, assistantHelp, assistantWatch, palette, fileTag
 
         var id: String { rawValue }
 
@@ -19,6 +19,7 @@ final class ToolHotkeys {
             case .assistantHelp: return "도움 부르기"
             case .assistantWatch: return "상시 감시 켜기/끄기"
             case .palette: return "명령 팔레트 열기/닫기"
+            case .fileTag: return "Finder에서 고른 파일에 태그 달기"
             }
         }
 
@@ -31,6 +32,7 @@ final class ToolHotkeys {
             case .assistantHelp: return KeyCombo(keyCode: 122, flags: [.command])                 // ⌘F1
             case .assistantWatch: return KeyCombo(keyCode: 101, flags: [.command])                // ⌘F9
             case .palette: return KeyCombo(keyCode: 49, flags: [.command, .shift])                // ⌘⇧Space
+            case .fileTag: return KeyCombo(keyCode: 17, flags: [.command, .option, .shift])       // ⌘⌥⇧T
             }
         }
     }
