@@ -359,6 +359,7 @@ final class MiniPlayerController {
         if let panel { return panel }
         let panel = NSPanel(contentRect: NSRect(origin: .zero, size: currentSize),
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        GlassActive.keep(panel)
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true

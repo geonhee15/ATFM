@@ -269,6 +269,7 @@ final class FileTagCardWindow {
 
     private func makePanel() -> NSPanel {
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 220, height: 60), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        GlassActive.keep(panel)
         panel.level = .statusBar
         panel.isOpaque = false
         panel.backgroundColor = .clear

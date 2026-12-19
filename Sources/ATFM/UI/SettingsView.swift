@@ -98,7 +98,7 @@ struct SettingsView: View {
         } else if glass.reducesTransparency {
             subtitle = "손쉬운 사용의 \u{201C}투명도 줄이기\u{201D}가 켜져 있어 기존 재질로 보여요"
         } else {
-            subtitle = "말풍선 · 미니 플레이어 · 카드에 Liquid Glass. 뒤가 비쳐 글자가 안 보이면 진하게"
+            subtitle = "말풍선 · 미니 플레이어 · 카드에 Liquid Glass. 맑게는 뒤가 그대로 비치고, 보통 · 진하게는 부옇게 비침"
         }
         return SettingsRow(title: "유리 재질", subtitle: subtitle) {
             Picker("", selection: Binding(get: { glass.level }, set: { glass.level = $0 })) {

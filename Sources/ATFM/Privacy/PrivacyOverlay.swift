@@ -120,6 +120,7 @@ final class PrivacyOverlay {
         panel.animationBehavior = .none
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         panel.appearance = tone.appearance
+        GlassActive.keep(panel)             // the sheet lies over another app's window: its glass must not fog up there
 
         let container = NSView(frame: panel.contentView?.bounds ?? .zero)
         container.wantsLayer = true

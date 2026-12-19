@@ -7,7 +7,7 @@ import SwiftUI
 /// of nothing else, and both go away. Neither window takes the mouse or the keyboard.
 @MainActor
 enum GlassTest {
-    private static let size = NSSize(width: 800, height: 320)
+    private static let size = NSSize(width: 1040, height: 320)
     private static var windows: [NSWindow] = []
 
     static func run(to path: String, done: @escaping () -> Void) {
@@ -32,17 +32,29 @@ enum GlassTest {
         let backdrop = panel(opaque: true, level: .floating)
         backdrop.contentView = BackdropPattern(frame: NSRect(origin: .zero, size: backdrop.frame.size))
         let glass = panel(opaque: false, level: NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1))
+        // Left: surfaces as ATFM makes them (their window is told to keep its glass). Right: the same glass in a
+        // window left alone — what every floating panel looked like while another app was in front.
+        let wide = NSSize(width: size.width - 150, height: size.height)
+        glass.setFrame(NSRect(origin: frame.origin, size: wide), display: false)
         let hosting = NSHostingView(rootView: Samples())
         hosting.sizingOptions = []
-        hosting.frame = NSRect(origin: .zero, size: size)
+        hosting.frame = NSRect(origin: .zero, size: wide)
         glass.contentView = hosting
-        windows = [backdrop, glass]
+        let forced = panel(opaque: false, level: glass.level)
+        forced.setFrame(NSRect(x: frame.minX + wide.width, y: frame.minY, width: 150, height: size.height), display: false)
+        let second = NSHostingView(rootView: Untouched())
+        second.sizingOptions = []
+        second.frame = NSRect(origin: .zero, size: NSSize(width: 150, height: size.height))
+        forced.contentView = second
+        windows = [backdrop, glass, forced]
         backdrop.orderFrontRegardless()
         glass.orderFrontRegardless()
+        forced.orderFrontRegardless()
+        NSLog("ATFM glass test: app active=%d, question=%@", NSApp.isActive ? 1 : 0, GlassActive.questions.joined(separator: ","))
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
             MainActor.assumeIsolated {
-                write([glass, backdrop], to: path)
+                write([forced, glass, backdrop], to: path)
                 for window in windows { window.orderOut(nil) }
                 windows = []
                 done()
@@ -143,44 +155,74 @@ enum GlassTest {
         }
     }
 
+    /// What the levels of 설정 → "유리 재질" look like, dark and light, plus two candidates.
     private struct Samples: View {
         var body: some View {
-            HStack(spacing: 10) {
+            HStack(spacing: 6) {
                 if #available(macOS 26.0, *) {
-                    tile("regular") { Color.clear.glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous)) }
-                        .environment(\.colorScheme, .dark)
-                    tile("clear, 베일 없음") { Color.clear.glassEffect(.clear, in: RoundedRectangle(cornerRadius: 16, style: .continuous)) }
-                        .environment(\.colorScheme, .dark)
-                    tile("clear + 베일 (다크)") { GlassFill(shape: RoundedRectangle(cornerRadius: 16, style: .continuous)) }
-                        .environment(\.colorScheme, .dark)
-                    tile("clear + 베일 (라이트)") { GlassFill(shape: RoundedRectangle(cornerRadius: 16, style: .continuous)) }
-                        .environment(\.colorScheme, .light)
-                    tile("말풍선 모양") { GlassFill(shape: BubbleOutline(arrowX: 60)) }
-                        .environment(\.colorScheme, .dark)
-                    tile("AppKit clear") { AppKitGlass() }
-                        .environment(\.colorScheme, .dark)
+                    ForEach([true, false], id: \.self) { dark in
+                        ForEach(GlassLevel.allCases.filter { $0 != .off }) { level in
+                            let amount = GlassSettings.veilAmount(level, dark: dark, contrast: false)
+                            Tile(name: "\(level.title) \(Int(amount * 100))", amount: amount, frosts: level != .clear, dark: dark)
+                        }
+                    }
+                    ForEach(GlassTest.extras, id: \.self) { extra in
+                        Tile(name: "\(extra.frosts ? "흐림" : "clear") \(Int(extra.amount * 100))", amount: extra.amount, frosts: extra.frosts, dark: extra.dark)
+                    }
                 } else {
                     Text("macOS 26 이전: 유리 없음")
                 }
             }
-            .padding(10)
+            .padding(6)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+    }
 
-        private func tile<Backing: View>(_ name: String, @ViewBuilder backing: () -> Backing) -> some View {
+    private struct Untouched: View {
+        var body: some View {
+            if #available(macOS 26.0, *) {
+                Tile(name: "그대로 둔 창", amount: GlassSettings.veilAmount(.normal, dark: true, contrast: false), frosts: false, dark: true, kept: false).padding(6)
+            }
+        }
+    }
+
+    struct Extra: Hashable {
+        var amount: Double, frosts: Bool, dark: Bool
+    }
+
+    /// ATFM_DEBUG_GLASS_EXTRA="c62d,f30d,c60l": more tiles to compare (c clear / f frosted, veil percent, d dark / l light).
+    static let extras: [Extra] = (ProcessInfo.processInfo.environment["ATFM_DEBUG_GLASS_EXTRA"] ?? "").split(separator: ",").compactMap { word in
+        guard word.count >= 3, let amount = Double(word.dropFirst().dropLast()) else { return nil }
+        return Extra(amount: amount / 100, frosts: word.first == "f", dark: word.last == "d")
+    }
+
+    @available(macOS 26.0, *)
+    private struct Tile: View {
+        var name: String
+        var amount: Double
+        var frosts: Bool
+        var dark: Bool
+        var kept = true
+
+        var body: some View {
+            let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
             VStack(spacing: 0) {
                 ForEach(0..<3, id: \.self) { _ in
                     VStack(spacing: 3) {
-                        Text(name).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(.primary)
+                        Text(name).font(.system(size: 10.5, weight: .semibold)).foregroundStyle(.primary)
                         Text("가나다 Abc 123").font(.system(size: 11)).foregroundStyle(.primary)
-                        Text("흐린 글자 secondary").font(.system(size: 10)).foregroundStyle(.secondary)
+                        Text("흐린 글자").font(.system(size: 10)).foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
             .padding(.vertical, 8)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(backing())
+            .background {
+                let fill = shape.fill((dark ? Color.black : Color.white).opacity(amount)).glassEffect(frosts ? .regular : .clear, in: shape)
+                if kept { fill.background(GlassKeeper()) } else { fill }
+            }
+            .environment(\.colorScheme, dark ? .dark : .light)
         }
     }
 
@@ -198,3 +240,4 @@ enum GlassTest {
         func updateNSView(_ view: NSView, context: Context) {}
     }
 }
+

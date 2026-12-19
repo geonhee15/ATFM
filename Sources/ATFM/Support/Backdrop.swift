@@ -18,10 +18,12 @@ enum GlassLevel: String, CaseIterable, Identifiable {
     }
 }
 
-/// Whether ATFM's surfaces are Liquid Glass right now, and how much of a veil keeps their text readable.
+/// Whether ATFM's surfaces are Liquid Glass right now, which kind, and how much of a veil keeps their text readable.
 ///
-/// Clear glass shows what is behind it almost unchanged, so the text on it needs help: a thin layer of the
-/// surface's own tone (dark in dark mode, light in light mode) lies between the glass and the content.
+/// "보통" and "진하게" are the frosted kind (`.regular`): what is behind comes through as soft colour, never as
+/// sharp detail, so a page of text or a bright picture behind a card does not fight with what is written on
+/// it. "맑게" is the clear kind (`.clear`), which shows what is behind almost unchanged. On either, a layer of
+/// the surface's own tone (dark in dark mode, light in light mode) lies between the glass and the content.
 /// "투명도 줄이기" turns the glass off altogether (the material from before macOS 26 comes back, which the
 /// system then draws solid), and "대비 증가" thickens the veil.
 @MainActor
@@ -29,6 +31,7 @@ enum GlassLevel: String, CaseIterable, Identifiable {
 final class GlassSettings {
     static let shared = GlassSettings()
     static let key = "glassLevel"
+    static let lookKey = "glassLook"
     static let isAvailable: Bool = {
         if #available(macOS 26.0, *) { return true }
         return false
@@ -49,8 +52,15 @@ final class GlassSettings {
     @ObservationIgnored private var listeners: [() -> Void] = []
 
     private init() {
-        level = GlassLevel(rawValue: UserDefaults.standard.string(forKey: Self.key) ?? "") ?? .normal
         let env = ProcessInfo.processInfo.environment
+        // The levels changed what they mean (4.47.50: "보통" became the frosted kind, and every veil thicker). A
+        // level picked among the old looks is not a choice among the new ones, so it starts again from "보통" —
+        // once, and never from a run on made-up data.
+        if env["ATFM_DEBUG_DATA_DIR"] == nil, UserDefaults.standard.integer(forKey: Self.lookKey) < 2 {
+            UserDefaults.standard.set(2, forKey: Self.lookKey)
+            UserDefaults.standard.removeObject(forKey: Self.key)
+        }
+        level = GlassLevel(rawValue: UserDefaults.standard.string(forKey: Self.key) ?? "") ?? .normal
         if let forced = env["ATFM_DEBUG_GLASS"] {
             flat = forced == "0"
             if let wanted = GlassLevel(rawValue: forced) { level = wanted }
@@ -69,16 +79,22 @@ final class GlassSettings {
 
     var isGlass: Bool { Self.isAvailable && level != .off && !reducesTransparency && !flat }
 
+    /// Everything but "맑게" is the frosted kind of Liquid Glass.
+    var frosts: Bool { level != .clear || increasesContrast }
+
     /// How much of the veil covers the glass: enough that small text stays readable on the opposite tone
-    /// behind it (white text over a white page, black text over a dark picture).
-    func veilAmount(dark: Bool) -> Double {
+    /// behind it (white text over a white page, black text over a dark picture). Clear glass needs the most:
+    /// nothing else stands between the text and what is behind.
+    func veilAmount(dark: Bool) -> Double { Self.veilAmount(level, dark: dark, contrast: increasesContrast) }
+
+    nonisolated static func veilAmount(_ level: GlassLevel, dark: Bool, contrast: Bool) -> Double {
         let amount: Double
         switch level {
-        case .clear: amount = dark ? 0.26 : 0.24
-        case .normal, .off: amount = dark ? 0.46 : 0.42
-        case .strong: amount = dark ? 0.62 : 0.60
+        case .clear: amount = dark ? 0.58 : 0.60
+        case .normal, .off: amount = dark ? 0.30 : 0.34
+        case .strong: amount = dark ? 0.56 : 0.60
         }
-        return min(0.86, amount + (increasesContrast ? 0.22 : 0))
+        return min(0.86, amount + (contrast ? 0.22 : 0))
     }
 
     func veil(dark: Bool) -> Color {
@@ -104,7 +120,7 @@ extension EnvironmentValues {
     }
 }
 
-/// Liquid Glass (clear) in a shape, with the veil on it; nothing on systems without it.
+/// Liquid Glass in a shape, with the veil on it; nothing on systems without it.
 struct GlassFill<S: Shape>: View {
     var shape: S
     /// Extra tone for one surface (a theme's tint), drawn with the veil.
@@ -118,9 +134,72 @@ struct GlassFill<S: Shape>: View {
                 shape.fill(settings.veil(dark: scheme == .dark))
                 if let tint { shape.fill(tint) }
             }
-            .glassEffect(.clear, in: shape)
+            .glassEffect(settings.frosts ? .regular : .clear, in: shape)
+            .background(GlassKeeper())
         }
     }
+}
+
+/// Liquid Glass is only glass in a window that looks active; in any other it turns into a flat fog. For a
+/// menu bar app that is nearly always: its bubble, mini player, HUD and cards float over whichever app is in
+/// front. The glass asks its window whether it looks active — the windows ATFM puts glass in answer yes.
+///
+/// The questions are methods AppKit does not document. If a later macOS drops them, nothing here does
+/// anything and the glass is foggy in the background again, as before.
+@MainActor
+enum GlassActive {
+    private static var flag = 0
+    private static var installed = false
+    /// ATFM_DEBUG_GLASS_QUESTION picks other ones for the test rig ("none": leave the windows alone).
+    /// All five are needed together, and the window has to know before its glass first appears (or be nudged
+    /// to ask again, which `keep` does): each one alone, or told late without the nudge, left the glass foggy.
+    static let questions = ["_hasActiveAppearance", "hasKeyAppearance", "_hasKeyAppearance", "hasMainAppearance", "_hasMainAppearance"]
+
+    /// From now on this window's glass stays glass, whichever app is in front.
+    static func keep(_ window: NSWindow) {
+        guard GlassSettings.isAvailable, !questions.isEmpty else { return }
+        install()
+        guard objc_getAssociatedObject(window, &flag) == nil else { return }
+        objc_setAssociatedObject(window, &flag, true, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        // What already stands in the window decided before this was known: have it ask again, the way AppKit
+        // does when a window becomes or stops being the key one.
+        let frame = window.contentView?.superview ?? window.contentView
+        let again = NSSelectorFromString("_windowChangedKeyState")
+        if let frame, frame.responds(to: again) { frame.perform(again) }
+        window.contentView?.needsDisplay = true
+    }
+
+    private static func install() {
+        guard !installed else { return }
+        installed = true
+        typealias Answer = @convention(c) (AnyObject, Selector) -> Bool
+        for question in questions {
+            let selector = NSSelectorFromString(question)
+            guard let method = class_getInstanceMethod(NSWindow.self, selector),
+                  String(cString: method_getTypeEncoding(method) ?? UnsafePointer(strdup(""))).hasPrefix("B") else { continue }
+            let original = method_getImplementation(method)
+            let answer: @convention(block) (AnyObject) -> Bool = { window in
+                if objc_getAssociatedObject(window, &flag) != nil { return true }
+                return unsafeBitCast(original, to: Answer.self)(window, selector)
+            }
+            method_setImplementation(method, imp_implementationWithBlock(answer))
+        }
+    }
+}
+
+/// Sits behind a glass surface and tells `GlassActive` which window it ended up in.
+struct GlassKeeper: NSViewRepresentable {
+    final class Spot: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let window { GlassActive.keep(window) }
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    func makeNSView(context: Context) -> Spot { Spot() }
+    func updateNSView(_ view: Spot, context: Context) {}
 }
 
 /// The popover material with round corners, as on every macOS before 26 (it follows its frame while that animates).
@@ -151,7 +230,7 @@ struct CardMaterial: NSViewRepresentable {
     }
 }
 
-/// What a floating card stands on: clear Liquid Glass on macOS 26, the popover material before that (and
+/// What a floating card stands on: Liquid Glass on macOS 26, the popover material before that (and
 /// with "투명도 줄이기", or with the glass turned off in 설정). `wash` is the layer of window colour some
 /// cards had over the material; on glass the veil takes its place.
 struct CardGlass: View {

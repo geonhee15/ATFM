@@ -258,6 +258,7 @@ final class AssistantCardController {
 
     private func makeBanner() -> NSPanel {
         let banner = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 76), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        GlassActive.keep(banner)
         banner.level = .screenSaver
         banner.isOpaque = false
         banner.backgroundColor = .clear

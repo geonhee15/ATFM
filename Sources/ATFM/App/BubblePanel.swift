@@ -181,6 +181,14 @@ final class BubbleContainerView: NSView {
 
 final class BubblePanel: NSPanel {
     var onCancel: (() -> Void)?
+
+    /// Every bubble panel carries glass (the bubble, the cards, the palette), and floats over other apps:
+    /// it is told at birth that its glass stays glass there.
+    override init(contentRect: NSRect, styleMask style: NSWindow.StyleMask, backing: NSWindow.BackingStoreType, defer flag: Bool) {
+        super.init(contentRect: contentRect, styleMask: style, backing: backing, defer: flag)
+        GlassActive.keep(self)
+    }
+
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
     override func cancelOperation(_ sender: Any?) { onCancel?() }
