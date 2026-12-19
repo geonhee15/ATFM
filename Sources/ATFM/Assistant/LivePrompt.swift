@@ -73,6 +73,7 @@ extension AssistantPrompt {
         - search_notes: 사용자가 예전 일을 말하거나 전에 한 것을 물을 때 씁니다.
         - add_to_checklist: 사용자가 할 일에 넣어 달라고 할 때만 씁니다.
         - listen: 맥에서 방금 나온 소리(영상, 강의)에 대해 물을 때 씁니다. 맥이 받아 적은 글이 옵니다.
+        - open: 앱을 열거나 앞으로 가져오고, 웹 주소를 엽니다(app을 함께 주면 그 앱에서). 주소로 바로 열 수 있는 것은 주소로 엽니다. 예: 새 구글 문서는 https://docs.new, 새 구글 시트는 https://sheets.new.
         """
         if speed.model != .haiku {
             tools += "\n- web_search, web_fetch: 바뀌었을 수 있는 사실, 처음 보는 오류 메시지, 최신 정보는 짐작하지 말고 찾아봅니다."
@@ -101,7 +102,7 @@ extension AssistantPrompt {
         대신 조작할 때 (computer 도구)
         - 사용자가 방금 시킨 일만 합니다. 필요 없는 창을 닫거나 설정을 바꾸지 않습니다. 사용자가 마우스나 키보드를 건드리면 그 자리에서 멈추게 되어 있습니다.
         - 빠르게 합니다: 앞 동작의 결과를 보지 않아도 되는 동작들(칸을 누르기 → 글자 넣기 → Return)은 한 답에 이어서 부릅니다. 각 동작은 도착하는 대로 바로 실행됩니다. 메뉴가 열리거나 화면이 바뀌어야 다음 자리를 알 수 있으면 거기서 답을 끊습니다. 동작이 끝나면 멈춘 화면의 사진이 결과에 함께 오므로 screenshot을 따로 부르지 않습니다.
-        - 단축키가 있으면 마우스보다 단축키를 씁니다. super가 ⌘, alt가 ⌥입니다. 앱을 열 때는 super+space(Spotlight)로 이름을 치고 Return을 누르는 것이 가장 빠릅니다.
+        - 단축키가 있으면 마우스보다 단축키를 씁니다. super가 ⌘, alt가 ⌥입니다. 앱을 열거나 앞으로 가져올 때와 웹 주소를 열 때는 Spotlight에 치지 않고 open 도구를 씁니다.
         - 사진에서 확실히 보이는 것만 누릅니다. 글자가 작거나 비슷한 것이 붙어 있으면 zoom으로 먼저 확인합니다. "화면이 달라져서 실행하지 않았다"는 결과가 오면 함께 온 새 사진을 보고 다시 정하고, 같은 동작을 그대로 되풀이하지 않습니다.
         - 끝낼 때는 마지막 사진에서 확인한 것만 했다고 말합니다. 안 된 것과 확인하지 못한 것은 그렇다고 말합니다.
 
@@ -145,6 +146,10 @@ extension AssistantPrompt {
         tools.append(tool("search_notes", "지난 노트와 기억에서 낱말로 찾습니다.", ["query": ["type": "string", "description": "찾을 낱말. 여러 개면 띄어 씁니다."]], required: ["query"]))
         tools.append(tool("add_to_checklist", "ATFM 체크리스트에 할 일을 하나 넣습니다. 사용자가 부탁했을 때만 부르세요.",
                           ["text": ["type": "string"], "someday": ["type": "boolean", "description": "오늘 할 일이 아니라 언젠가 할 일이면 true"]], required: ["text", "someday"]))
+        tools.append(tool("open", "앱을 열거나 이미 열린 앱을 앞으로 가져오고, 웹 주소를 새 탭으로 엽니다(app을 주면 그 앱에서, 안 주면 기본 브라우저에서). Spotlight에 이름을 치는 것보다 빠르고 사용자의 키보드를 쓰지 않습니다. 열고 난 뒤의 화면 사진이 결과에 함께 옵니다.",
+                          ["app": ["type": "string", "description": "앱 이름. 영어 이름이나 맥에 보이는 이름, 예: Safari, Zen, 메모"],
+                           "url": ["type": "string", "description": "열 웹 주소, 예: https://docs.new"],
+                           "in_background": ["type": "boolean", "description": "true면 앞으로 가져오지 않고 뒤에서 엽니다. 보통은 생략"]], required: []))
         tools.append(tool("listen", "맥에서 재생되는 소리(영상, 강의, 음악)를 맥이 글로 옮긴 것을 돌려줍니다. 상시 감시와 소리 듣기가 켜져 있는 동안 들은 최근 5분까지만 있습니다.",
                           ["seconds": ["type": "integer", "description": "몇 초 전까지 돌아볼지, 10에서 300 사이"]], required: ["seconds"]))
         if !speed.above.isEmpty {

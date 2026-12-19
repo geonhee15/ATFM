@@ -182,6 +182,11 @@ extension Probe {
             /// The bar does not own its center.
             var center: AssistantCenter?
         }
+        /// What a made-up judge, opener or onlooker was told.
+        @MainActor final class Notes {
+            var list: [String] = []
+            var text = ""
+        }
         /// A bar on a made-up Mac. The model answers from `script`: `think` seconds to the first block, `gap` before each
         /// further one; `whole` answers arrive in one piece. `fail[n]` breaks request n after handing over that many calls.
         func bar(_ world: FakeWorld, _ script: [AssistantMessage], think: Double = 0, gap: Double = 0, whole: Bool = false,
@@ -609,9 +614,306 @@ extension Probe {
                 print(String(format: "       클릭 한 번과 화면 확인에 일부러 기다리는 시간 — 천천히 %.2f초 · 보통 %.2f초 · 빠르게 %.2f초", slow, mid, fast))
             }
 
+            print("live probe: 손이 닿았는지 가리기")
+            do {
+                var sense = TouchSense()
+                func event(_ sort: TouchSense.Event.Sort, _ at: Double, own: Bool = false, dx: Double = 0, dy: Double = 0, coasting: Bool = false) -> TouchSense.Event {
+                    TouchSense.Event(sort: sort, at: at, own: own, dx: dx, dy: dy, coasting: coasting)
+                }
+                let own = [event(.keyDown, 0, own: true), event(.mouseDown, 0.01, own: true), event(.scroll, 0.02, own: true, dy: 80), event(.move, 0.03, own: true, dx: 300)]
+                check("ATFM이 보낸 키 · 클릭 · 스크롤 · 이동은 손으로 치지 않음", own.allSatisfy { sense.take($0) == nil })
+                let key = sense.take(event(.keyDown, 1)), click = sense.take(event(.mouseDown, 1.1))
+                check("키를 누르면 키보드, 마우스를 누르면 클릭", key == .key && click == .click)
+                var shiver: TouchKind?
+                for index in 0..<60 where shiver == nil {
+                    shiver = sense.take(event(.move, 2 + Double(index) * 0.016, dx: index % 2 == 0 ? 1 : -1, dy: index % 3 == 0 ? 1 : -0.5))
+                }
+                check("1픽셀씩 떨리는 마우스는 손이 아님", shiver == nil)
+                sense.reset()
+                var drift: TouchKind?
+                for index in 0..<120 where drift == nil { drift = sense.take(event(.move, 5 + Double(index) * 0.016, dx: 0.2)) }
+                check("아주 천천히 밀리는 것도 아님", drift == nil)
+                sense.reset()
+                var moved: TouchKind?, after = 0
+                for index in 0..<10 where moved == nil {
+                    moved = sense.take(event(.move, 9 + Double(index) * 0.016, dx: 3, dy: 1))
+                    after = index + 1
+                }
+                check("일부러 움직이면 몇 번 만에 알아챔", moved == .move && after <= 5, "\(after)")
+                sense.reset()
+                check("손을 뗀 뒤 저절로 이어지는 스크롤은 손이 아님", (0..<20).allSatisfy { sense.take(event(.scroll, 12 + Double($0) * 0.016, dy: 12, coasting: true)) == nil })
+                check("스치듯 1포인트 스크롤은 아님", sense.take(event(.scroll, 13, dy: 1)) == nil)
+                sense.reset()
+                let small = sense.take(event(.scroll, 14, dy: 4)), enough = sense.take(event(.scroll, 14.02, dy: 5))
+                check("스크롤하면 스크롤", small == nil && enough == .scroll)
+                check("멈춘 까닭을 종류별로 말함", LiveTalk.words(for: .touched, by: .key) == "네가 키보드를 눌러서 멈췄어" && LiveTalk.words(for: .touched, by: .move).contains("움직여서")
+                      && LiveTalk.words(for: .touched, locked: true).contains("잠겨서") && LiveTalk.words(for: .touched) == "네가 직접 하길래 멈췄어")
+            }
+            do {
+                let world = FakeWorld()
+                world.tells = true
+                world.kind = .key
+                let (talk, _) = bar(world, [turn(use("a", "left_mouse_down")), done()], think: 0.6, name: "touchkind") { number, _ in
+                    guard number == 2 else { return }
+                    try? await Task.sleep(nanoseconds: 150_000_000)
+                    world.lastTouch = Date()
+                }
+                talk.take("끌어 줘", spoken: true)
+                await settled(talk)
+                check("무엇 때문에 멈췄는지 말해 줌", talk.note == "네가 키보드를 눌러서 멈췄어" && world.ups == 1, "\(String(describing: talk.note))")
+                check("손을 지켜보는 것은 일이 끝나면 꺼짐", world.watching == 0, "\(world.watching)")
+                let locked = FakeWorld()
+                let (other, _) = bar(locked, [turn(use("a", "left_mouse_down")), done()], think: 0.6, name: "lockkind") { number, _ in
+                    guard number == 2 else { return }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    locked.isLocked = true
+                }
+                other.take("끌어 줘", spoken: true)
+                await settled(other)
+                check("화면이 잠겨서 멈춘 것은 그렇게 말함", other.note == "화면이 잠겨서 멈췄어" && locked.ups == 1, "\(String(describing: other.note))")
+                // A world that knows its own input: a touch counts even right at one of the hands' own posts.
+                for tells in [false, true] {
+                    let near = FakeWorld()
+                    near.tells = tells
+                    near.onPost = { _ in near.lastTouch = Date() }
+                    let (third, _) = bar(near, [turn(use("a", "left_click", ["coordinate": [400, 300]]), use("b", "left_click", ["coordinate": [500, 300]])), done("둘 다 눌렀어.")], name: "ownpost-\(tells)")
+                    third.take("둘 눌러 줘", spoken: true)
+                    await settled(third)
+                    check(tells ? "자기 입력을 가려내는 맥에서는 그 순간의 손길도 손길" : "가려내지 못하는 맥에서는 자기 입력 바로 뒤의 것은 넘어감",
+                          tells ? third.note != nil && near.downs < 2 : third.reply == "둘 다 눌렀어." && near.downs == 2, "\(near.downs) \(String(describing: third.note))")
+                }
+            }
+
+            print("live probe: 앱 · 주소 열기")
+            do {
+                func app(_ path: String, _ names: String..., running: Bool = false) -> LiveOpen.App { LiveOpen.App(url: URL(fileURLWithPath: path), names: names, running: running) }
+                let apps = [app("/Applications/Zen.app", "Zen"), app("/Applications/Zen Notes.app", "Zen Notes"), app("/Applications/Safari.app", "Safari", "사파리", running: true),
+                            app("/System/Applications/Notes.app", "Notes", "메모"), app("/Applications/Google Chrome.app", "Google Chrome")]
+                func picked(_ asked: String) -> String { LiveOpen.pick(asked, from: apps)?.url.lastPathComponent ?? "-" }
+                check("이름이 같은 앱", picked("zen") == "Zen.app" && picked("메모") == "Notes.app" && picked("사파리") == "Safari.app", "\(picked("zen")) \(picked("메모"))")
+                check("덧붙여 말해도, 일부만 말해도", picked("Zen Browser") == "Zen.app" && picked("chrome") == "Google Chrome.app" && picked("note") == "Notes.app", "\(picked("Zen Browser")) \(picked("chrome")) \(picked("note"))")
+                check("없는 앱은 없다고", picked("포토샵") == "-" && picked("") == "-")
+                check("웹 주소만 엶", LiveOpen.web("docs.new")?.absoluteString == "https://docs.new" && LiveOpen.web("https://docs.google.com/document/create") != nil
+                      && LiveOpen.web("file:///etc/hosts") == nil && LiveOpen.web("javascript:alert(1)") == nil && LiveOpen.web("~/Documents") == nil && LiveOpen.web("zen") == nil && LiveOpen.web("ssh://example.com") == nil)
+
+                let world = FakeWorld()
+                let asked = Notes()
+                let (talk, log) = bar(world, [turn(tool("o", "open", ["app": "Zen", "url": "https://docs.new"])), done("젠에서 새 문서를 열었어.")], name: "open")
+                talk.opener = { app, url, background in
+                    asked.list.append("\(app ?? "-")|\(url ?? "-")|\(background)")
+                    return (true, "Zen에서 https://docs.new 열었음")
+                }
+                talk.take("젠 브라우저에서 구글 독스 새로 열어 줘", spoken: true)
+                await settled(talk)
+                let back = log.calls.count > 1 ? results(log.calls[1]) : []
+                check("앱과 주소를 한 번에 엶 — 키보드와 마우스는 안 씀", asked.list == ["Zen|https://docs.new|false"] && world.posted.isEmpty, "\(asked.list) \(world.words)")
+                check("연 뒤의 화면 사진이 결과에 함께 감", back.count == 1 && back[0]["is_error"] == nil && hasImage(inner(back[0])) && said(back[0]).contains("열었음"), "\(back.count) \(said(back.first ?? [:]))")
+                check("끝나면 답", talk.reply == "젠에서 새 문서를 열었어." && talk.phase == .idle)
+                check("도구에 open이 있고, Spotlight에 치라고 하지 않음", log.calls[0].tools.contains { $0["name"] as? String == "open" } && log.calls[0].system.contains("open 도구")
+                      && !log.calls[0].system.contains("super+space"))
+                talk.take("하나 더", spoken: true)
+                await settled(talk)
+                check("연 것도 한 일로 남음", opening(log.calls.last!).contains("앱 · 주소 열기 1번"), opening(log.calls.last!))
+
+                let (missing, missingLog) = bar(FakeWorld(), [turn(tool("o", "open", ["app": "포토샵"])), done("그 앱은 없어.")], name: "open-missing")
+                missing.opener = { _, _, _ in (false, "\"포토샵\"이라는 앱을 이 맥에서 찾지 못함") }
+                missing.take("포토샵 열어 줘", spoken: true)
+                await settled(missing)
+                let failed = missingLog.calls.count > 1 ? results(missingLog.calls[1]) : []
+                check("못 열면 그렇게 알려 주고 사진은 안 붙임", failed.first?["is_error"] as? Bool == true && said(failed.first ?? [:]).contains("찾지 못함") && missing.reply == "그 앱은 없어.")
+
+                let careful = FakeWorld()
+                let (fourth, _) = bar(careful, [turn(tool("o", "open", ["app": "Safari"])), done("열었어.")], name: "open-asks")
+                let opens = Notes()
+                fourth.opener = { _, _, _ in
+                    opens.list.append("opened")
+                    return (true, "Safari 열었음")
+                }
+                fourth.asksFirst = true
+                fourth.take("사파리 열어 줘", spoken: true)
+                await wait { fourth.phase == .asking }
+                check("\"먼저 물어보기\"를 켜면 열기 전에도 물음", fourth.question == "Safari 열어도 돼?" && opens.list.isEmpty, "\(String(describing: fourth.question))")
+                fourth.settle(true)
+                await settled(fourth)
+                check("허락하면 엶", opens.list.count == 1 && fourth.reply == "열었어.")
+
+                let settings = FakeWorld()
+                let (fifth, fifthLog) = bar(settings, [turn(tool("o", "open", ["app": "System Settings"])), done("시스템 설정을 열었어. 여기서부터는 직접 해 줘.")], name: "open-guarded")
+                fifth.opener = { _, _, _ in
+                    settings.frontApp = "com.apple.systempreferences"
+                    return (true, "System Settings 열었음")
+                }
+                fifth.take("시스템 설정 열어 줘", spoken: true)
+                await settled(fifth)
+                let guarded = fifthLog.calls.count > 1 ? results(fifthLog.calls[1]) : []
+                check("연 것이 손대지 않는 화면이면 사진을 붙이지 않고 그렇게 알림", guarded.count == 1 && !hasImage(inner(guarded[0])) && said(guarded[0]).contains("직접 해야 함") && fifth.reply.hasPrefix("시스템 설정을 열었어"),
+                      "\(said(guarded.first ?? [:])) · \(fifth.reply) · \(String(describing: fifth.note))")
+            }
+
+            print("live probe: 소리와 말 가리기")
+            do {
+                check("한 음절 · 흥얼거림 · 숨소리를 받아 적은 것은 말이 아님", ["음", "어", "아 아", "흠…", "으음", "Hmm.", "uh", "네", ".", "응응"].allSatisfy { VoiceWords.isNoise($0) })
+                check("짧아도 뜻이 있는 말은 말", ["메모 열어", "뭐야", "다음", "창 닫아 줘", "Open Safari", "클로드", "아니"].allSatisfy { !VoiceWords.isNoise($0) })
+                let world = FakeWorld()
+                let (talk, log) = bar(world, [turn(tool("q", "confirm", ["action": "파일 3개를 지울게"])), done("지웠어.")], name: "noise")
+                talk.wake()
+                talk.heardFromMicrophone(.said("음"))
+                talk.heardFromMicrophone(.said("흠…"))
+                try? await Task.sleep(nanoseconds: 60_000_000)
+                check("소리뿐인 것은 요청이 되지 않음", log.calls.isEmpty && !talk.isBusy)
+                talk.heardFromMicrophone(.said("이 파일들 지워 줘"))
+                await wait { talk.phase == .asking }
+                talk.heardFromMicrophone(.said("흠"))
+                try? await Task.sleep(nanoseconds: 60_000_000)
+                check("묻는 중에 난 소리는 물음을 접지 않음", talk.phase == .asking && talk.question != nil && log.calls.count == 1, "\(talk.phase) \(log.calls.count)")
+                talk.heardFromMicrophone(.said("응"))
+                await settled(talk)
+                check("그래도 \"응\"은 바로 들음", talk.reply == "지웠어." && log.calls.count == 2, "\(talk.reply)")
+            }
+            do {
+                let world = FakeWorld()
+                let asked = Notes()
+                let (talk, log) = bar(world, [turn(use("a", "left_mouse_down")), done("끝"), done("사파리를 열었어.")], think: 0.5, name: "weigh")
+                talk.judge = { words, task, busy in
+                    asked.list.append("\(busy ? "busy" : "idle")|\(task)|\(words)")
+                    return words.contains("사파리")
+                }
+                talk.take("이거 끌어 줘", spoken: true)
+                await wait { world.downs == 1 }
+                talk.heardFromMicrophone(.began)
+                check("일하는 중에도 듣고 있음을 보여 줌", talk.hearingOver && talk.isBusy)
+                talk.heardFromMicrophone(.said("그래서 내일 몇 시에 보기로 했지"))
+                try? await Task.sleep(nanoseconds: 80_000_000)
+                check("일하는 중에 들린, 나에게 한 것이 아닌 말은 일을 끊지 않음", talk.isBusy && world.ups == 0 && asked.list == ["busy|이거 끌어 줘|그래서 내일 몇 시에 보기로 했지"]
+                      && !talk.hearingOver && talk.said == "이거 끌어 줘", "\(asked.list) \(talk.said)")
+                talk.heardFromMicrophone(.said("아니 그거 말고 사파리 열어 줘"))
+                await wait { talk.reply == "사파리를 열었어." }
+                await settled(talk)
+                check("나에게 한 말이면 하던 일을 끊고 따름", talk.reply == "사파리를 열었어." && world.ups == 1 && talk.said.contains("사파리") && opening(log.calls.last!).contains("끼어들어 끊겼음"),
+                      "\(talk.reply) \(world.words)")
+            }
+            do {
+                let (talk, log) = bar(FakeWorld(), [done("첫 답"), done("둘째 답")], name: "follow")
+                let asked = Notes()
+                talk.judge = { words, _, _ in
+                    asked.list.append(words)
+                    return words.contains("그럼")
+                }
+                talk.wake()
+                talk.isPlaying = { true }
+                talk.heardFromMicrophone(.said("클로드 이거 뭐야?"))
+                await settled(talk)
+                talk.heardFromMicrophone(.said("오늘의 날씨를 전해 드립니다"))
+                try? await Task.sleep(nanoseconds: 80_000_000)
+                check("맥에서 소리가 나도, 대화가 이어지는 동안에는 이름 없는 말을 가려서 들음", asked.list.count == 1 && log.calls.count == 1 && !talk.isBusy, "\(asked.list)")
+                talk.heardFromMicrophone(.said("그럼 그 옆에 있는 건?"))
+                await wait { log.calls.count == 2 }
+                await settled(talk)
+                check("나에게 이어서 한 말로 가려지면 받음", asked.list.count == 2 && log.calls.count == 2 && talk.reply == "둘째 답", "\(log.calls.count) \(talk.reply)")
+            }
+            do {
+                let world = FakeWorld()
+                let seen = Notes()
+                let (talk, _) = bar(world, [turn(use("a", "left_click", ["coordinate": [400, 300]])), done()], think: 0.25, name: "status") { number, talk in
+                    guard number == 2 else { return }
+                    try? await Task.sleep(nanoseconds: 60_000_000)
+                    seen.text = talk.activity
+                }
+                talk.take("눌러 줘", spoken: true)
+                await settled(talk)
+                check("결과를 본 뒤 다음 답을 기다리는 동안은 \"결과 확인 중\"이 아님", seen.text == "다음 할 일 정하는 중", seen.text)
+            }
+
+            print("live probe: 목소리가 든 소리만")
+            do {
+                let rate = 48_000.0
+                var seed: UInt64 = 0x9E37_79B9_7F4A_7C15
+                func noise() -> Float {
+                    seed ^= seed << 13
+                    seed ^= seed >> 7
+                    seed ^= seed << 17
+                    return Float(seed % 20_001) / 10_000 - 1
+                }
+                func sound(_ seconds: Double, _ make: (Int, Double) -> Float) -> [Float] { (0..<Int(seconds * rate)).map { make($0, Double($0) / rate) } }
+                func voiced(_ samples: [Float]) -> Double {
+                    var sense = VoiceSense()
+                    var total = 0.0, index = 0
+                    samples.withUnsafeBufferPointer { all in
+                        guard let base = all.baseAddress else { return }
+                        while index < all.count {
+                            let count = min(4096, all.count - index)
+                            total += sense.voiced(base + index, count: count, rate: rate)
+                            index += count
+                        }
+                    }
+                    return total
+                }
+                var phase = 0.0
+                func tone(_ time: Double) -> Float {
+                    let pitch: Double = 140 + 6 * sin(2 * Double.pi * 3 * time)
+                    phase += 2 * Double.pi * pitch / rate
+                    let wave: Double = 0.3 * sin(phase) + 0.2 * sin(2 * phase) + 0.12 * sin(3 * phase) + 0.06 * sin(5 * phase)
+                    return Float(wave)
+                }
+                let voice = sound(1) { _, time in tone(time) + 0.01 * noise() }
+                let short = sound(0.4) { _, time in
+                    guard time < 0.16 else { return 0.005 * noise() }
+                    let fade: Double = min(1, time / 0.02, (0.16 - time) / 0.02)
+                    return tone(time) * Float(fade) + 0.005 * noise()
+                }
+                let hiss = sound(1) { _, _ in 0.3 * noise() }
+                var low: Float = 0
+                let breath = sound(1) { _, _ in
+                    low = 0.995 * low + 0.05 * noise()
+                    return 2 * low
+                }
+                let knock = sound(0.5) { index, time in
+                    let ring: Double = 0.8 * exp(-time / 0.025) * sin(2 * Double.pi * 180 * time)
+                    return Float(ring) + (index < 200 ? 0.5 : 0.002) * noise()
+                }
+                let found = [voice, short, hiss, breath, knock].map(voiced)
+                check("목소리 같은 소리에는 음높이가 있음", found[0] > 0.8)
+                check("짧은 한 마디(0.16초)도 목소리", found[1] >= 0.1 && found[1] < 0.25)
+                check("쉬익 하는 소리에는 없음", found[2] < 0.05)
+                check("숨 · 바람 소리에는 없음", found[3] < 0.05)
+                check("탁 치는 소리는 울림이 남아도 금방 사라짐", found[4] < 0.1)
+                print(String(format: "       음높이가 잡힌 시간(초) — 목소리 1초 %.2f · 한 마디 0.16초 %.2f · 쉬익 1초 %.2f · 숨 1초 %.2f · 탁 %.2f", found[0], found[1], found[2], found[3], found[4]))
+
+                func hear(_ turns: inout VoiceTurns, _ decibels: Float, for seconds: Double, voiced: Bool?) -> [VoiceTurns.Command] {
+                    var out: [VoiceTurns.Command] = []
+                    var left = seconds
+                    while left > 0.0001 {
+                        let step = min(0.02, left)
+                        out += turns.level(decibels, seconds: step, voiced: voiced.map { $0 ? step : 0 })
+                        left -= 0.02
+                    }
+                    return out
+                }
+                /// A burst of sound that the transcriber makes a word of.
+                func burst(_ loud: Double, voiced: Bool?, words: String = "네") -> [VoiceTurns.Command] {
+                    var turns = VoiceTurns()
+                    let quiet = voiced.map { _ in false }
+                    _ = hear(&turns, -62, for: 1, voiced: quiet)
+                    var out = hear(&turns, -20, for: loud, voiced: voiced)
+                    out += turns.heard(words, final: false)
+                    out += hear(&turns, -62, for: 1.2, voiced: quiet)
+                    out += turns.heard(words, final: true)
+                    out += hear(&turns, -62, for: 1.5, voiced: quiet)
+                    return out
+                }
+                func kept(_ commands: [VoiceTurns.Command]) -> String {
+                    for command in commands { if case .say(let text) = command { return text } }
+                    return commands.contains(.drop) ? "(버림)" : "(없음)"
+                }
+                check("목소리가 없는 짧은 소리는 받아 적힌 것이 있어도 버림", kept(burst(0.2, voiced: false)) == "(버림)", kept(burst(0.2, voiced: false)))
+                check("목소리가 있으면 짧아도 받음", kept(burst(0.2, voiced: true)) == "네", kept(burst(0.2, voiced: true)))
+                check("1초 넘게 이어진 소리는 음높이가 없어도 받음 (속삭임)", kept(burst(1.4, voiced: false, words: "조용히 말해도 들려?")) == "조용히 말해도 들려?")
+                check("재지 않은 소리는 예전대로", kept(burst(0.2, voiced: nil)) == "네")
+            }
+
             print("live probe: \(passed) passed, \(failed) failed")
         }
-        let until = Date().addingTimeInterval(120)
+        let until = Date().addingTimeInterval(180)
         while !finished, Date() < until { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
         if !finished { print("live probe: timed out") }
     }

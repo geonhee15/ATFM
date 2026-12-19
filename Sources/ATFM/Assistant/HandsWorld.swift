@@ -56,6 +56,12 @@ enum HandsInput: Equatable {
 protocol HandsWorld: AnyObject {
     /// When a hand last touched the keyboard, mouse or trackpad.
     var lastTouch: Date { get }
+    /// What that touch was, where the world can tell.
+    var touchKind: TouchKind? { get }
+    /// `lastTouch` never moves for what was posted here: the world knows its own input from the user's.
+    var tellsOwnInput: Bool { get }
+    /// The user's hands are watched from here on (or no longer). Counted: every `true` needs its `false`.
+    func watchTouches(_ on: Bool)
     var isLocked: Bool { get }
     /// A password field has the keyboard.
     var isTypingSecret: Bool { get }
@@ -76,6 +82,12 @@ protocol HandsWorld: AnyObject {
     func post(_ input: HandsInput)
 }
 
+extension HandsWorld {
+    var touchKind: TouchKind? { nil }
+    var tellsOwnInput: Bool { false }
+    func watchTouches(_ on: Bool) {}
+}
+
 /// The real Mac — or, in a run on made-up data, the made-up screen `ScreenEye` draws: such a run goes
 /// through every motion and posts nothing.
 @MainActor
@@ -86,7 +98,16 @@ final class SystemWorld: HandsWorld {
     private let source = CGEventSource(stateID: .privateState)
     private var pretendMouse = CGPoint(x: 400, y: 300)
 
-    var lastTouch: Date { ScreenEye.lastTouch }
+    /// While the hands work, a touch is what `TouchWatch` takes for one (a key, a click, a scroll, the pointer
+    /// moved on purpose) — not any event at all: the hands' own input, a palm on the trackpad and a mouse that
+    /// shivers by a pixel used to end the work.
+    var lastTouch: Date { !Self.scratch && TouchWatch.shared.isRunning ? TouchWatch.shared.lastTouch : ScreenEye.lastTouch }
+    var touchKind: TouchKind? { Self.scratch ? nil : TouchWatch.shared.last?.kind }
+    var tellsOwnInput: Bool { !Self.scratch }
+    func watchTouches(_ on: Bool) {
+        guard !Self.scratch else { return }
+        if on { TouchWatch.shared.start() } else { TouchWatch.shared.stop() }
+    }
     var isLocked: Bool { !Self.scratch && StatusTicker.screenIsLocked }
     var isTypingSecret: Bool { ScreenEye.isTypingSecret }
 
@@ -185,6 +206,8 @@ final class SystemWorld: HandsWorld {
             event = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2, wheel1: vertical, wheel2: horizontal, wheel3: 0)
             event?.flags = CGEventFlags(rawValue: flags)
         }
+        // Marked as ATFM's own, so that the watch over the user's hands does not take it for theirs.
+        event?.setIntegerValueField(.eventSourceUserData, value: TouchWatch.stamp)
         event?.post(tap: .cgSessionEventTap)
     }
 }

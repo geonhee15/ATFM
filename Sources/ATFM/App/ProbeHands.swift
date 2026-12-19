@@ -22,6 +22,13 @@ final class FakeWorld: HandsWorld {
     var looks = 0, glances = 0
     var zoomed: [CGRect] = []
     var onPost: ((HandsInput) -> Void)?
+    /// A world that knows its own input from the user's, what the last touch was, and how often it was asked to watch.
+    var tells = false
+    var kind: TouchKind?
+    var watching = 0
+    var tellsOwnInput: Bool { tells }
+    var touchKind: TouchKind? { kind }
+    func watchTouches(_ on: Bool) { watching += on ? 1 : -1 }
 
     func windows() -> [HandsWindow] { list }
     func isOwn(_ point: CGPoint) -> Bool { own?.contains(point) ?? false }

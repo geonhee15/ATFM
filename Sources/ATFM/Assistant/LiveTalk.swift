@@ -46,6 +46,10 @@ final class LiveTalk {
     private(set) var mic = VoiceState.off
     /// The model that has taken a turn over from the usual one, while it has.
     private(set) var takenOverBy: AssistantModel?
+    /// Somebody is speaking while a turn is under way: the bar shows that it hears.
+    private(set) var hearingOver = false
+    /// The Mac itself is playing something out loud, and only what calls the bar by name gets through.
+    private(set) var loudNow = false
     private(set) var focusRequests = 0
     /// What speaking needs that is not there (asked without any prompt, for the settings).
     private(set) var missing: VoiceState.Need?
@@ -73,6 +77,15 @@ final class LiveTalk {
     /// Too much of what was heard was not meant for the bar: until it is called by its name (or written to), spoken words are let pass.
     private(set) var nameOnly = false
     @ObservationIgnored private var strangers = 0
+    @ObservationIgnored private var nameOnlySince = Date.distantPast
+    /// Words that were not plainly for the bar, being weighed.
+    @ObservationIgnored private var weighing: Task<Void, Never>?
+    /// Apps and addresses opened in a turn (they count as something done).
+    @ObservationIgnored private var opened = (turn: 0, count: 0)
+    /// Decides whether words heard meanwhile were meant for the bar (words, the task, busy). Nil: the fast model is asked.
+    @ObservationIgnored var judge: ((String, String, Bool) async -> Bool)?
+    /// Opens an app or an address (app, url, in the background); the checks put a made-up one here.
+    @ObservationIgnored var opener: (String?, String?, Bool) async -> (ok: Bool, words: String) = { await LiveOpen.open(app: $0, url: $1, background: $2) }
     var isBusy: Bool { phase == .thinking || phase == .working || phase == .asking }
     var isOnScreen: Bool { isAwake || stays }
     var hasCard: Bool { !reply.isEmpty || question != nil || note != nil }
@@ -97,6 +110,10 @@ final class LiveTalk {
     static let sleepsAfter: TimeInterval = 600
     /// An answer stays in the bar this long after it is finished.
     static let replyStays: TimeInterval = 25
+    /// After words that were for the bar, what follows within this long may be too, without its name.
+    static let followsFor: TimeInterval = 60
+    /// "Only by name" wears off: a room that talked a while ago is not a reason to stay deaf.
+    static let nameOnlyFor: TimeInterval = 180
 
     @ObservationIgnored unowned let center: AssistantCenter
     @ObservationIgnored private let world: HandsWorld
@@ -190,6 +207,10 @@ final class LiveTalk {
         hands = nil
         question = nil
         takenOverBy = nil
+        weighing?.cancel()
+        weighing = nil
+        hearingOver = false
+        loudNow = false
         stopVoice()
         clock?.invalidate()
         clock = nil
@@ -232,6 +253,13 @@ final class LiveTalk {
             note = nil
             said = ""
         }
+        if nameOnly, now.timeIntervalSince(nameOnlySince) > Self.nameOnlyFor {
+            nameOnly = false
+            strangers = 0
+            trace?("live: listening to everything again")
+        }
+        let loud = loudMode == .call && mic == .on && isPlaying()
+        if loud != loudNow { loudNow = loud }
         checkMicrophone()
     }
 
@@ -346,15 +374,18 @@ final class LiveTalk {
         let began = Date()
         stopNote = nil
         stats.turns += 1
+        // From the first word on: by the time the hands start, it is known whether the user's own are still busy.
+        world.watchTouches(true)
+        defer { world.watchTouches(false) }
         let hands = AssistantHands(world: world, options: handsOptions ?? .current, quick: quick)
         hands.pace = pace
         hands.hidden = center.hiddenIDs
         hands.trace = trace
         hands.onStep = { [weak self] step in if self?.turnID == id { self?.activity = step } }
-        hands.onTrip = { [weak self] stop in
+        hands.onTrip = { [weak self, weak hands] stop in
             guard let self, self.turnID == id else { return }
             self.trace?("live: the watch ended the turn (\(stop))")
-            if self.stopNote == nil { self.stopNote = Self.words(for: stop) }
+            if self.stopNote == nil { self.stopNote = Self.words(for: stop, by: hands?.touchedBy, locked: hands?.lockedOut ?? false) }
             self.turn?.cancel()
         }
         self.hands = hands
@@ -367,15 +398,16 @@ final class LiveTalk {
             if let stopNote { problem = stopNote }
             else if Task.isCancelled || error is CancellationError { problem = "" }
             else if let stop = error as? AssistantHands.Stop {
-                problem = Self.words(for: stop)
+                problem = Self.words(for: stop, by: hands.touchedBy, locked: hands.lockedOut)
                 if stop == .notAllowed { center.needsAccessibility() }
             }
             else if let trouble = error as? Problem { problem = trouble == .noKey ? center.keyWords(casual: true) : "화면이 잠겨 있어서 아무것도 하지 않았어" }
             else { problem = AssistantAPI.words(for: error) }
         }
         hands.release()
-        let acted = hands.stats.actions > 0
-        if acted {
+        let opens = opened.turn == id ? opened.count : 0
+        let acted = hands.stats.actions > 0 || opens > 0
+        if hands.stats.actions > 0 {
             stats.actions += hands.stats.actions
             stats.firstAction = firstPost.map { $0.timeIntervalSince(began) }
             stats.done = Date().timeIntervalSince(began)
@@ -383,7 +415,7 @@ final class LiveTalk {
         }
         // A turn that new words cut off leaves the bar to the turn that follows.
         guard turnID == id else {
-            if isAwake, acted || !answer.isEmpty { remember(words, answer, hands, cut: "끼어들어서 끊김", at: began) }
+            if isAwake, acted || !answer.isEmpty { remember(words, answer, hands, opens: opens, cut: "끼어들어서 끊김", at: began) }
             return
         }
         self.hands = nil
@@ -402,6 +434,7 @@ final class LiveTalk {
                 strangers += 1
                 if strangers >= Self.strangersAllowed, !nameOnly {
                     nameOnly = true
+                    nameOnlySince = Date()
                     note = "나한테 하는 말이 아닌 것 같아서, 이제 \"클로드\"라고 부를 때만 들을게"
                     trace?("live: name only from here")
                 }
@@ -411,20 +444,21 @@ final class LiveTalk {
             lastWords = Date()
             reply = answer.hasPrefix("∅") ? "" : answer
             if let problem, !problem.isEmpty { note = problem }
-            remember(words, reply, hands, cut: problem.map { $0.isEmpty ? "중간에 멈춤" : $0 } ?? "", at: began)
+            remember(words, reply, hands, opens: opens, cut: problem.map { $0.isEmpty ? "중간에 멈춤" : $0 } ?? "", at: began)
         }
         phase = .idle
         replyDone = Date()
     }
 
-    private func remember(_ words: String, _ answer: String, _ hands: AssistantHands, cut: String, at: Date) {
-        history.append(AssistantPrompt.LiveExchange(words: words, reply: answer, did: hands.stats.actions > 0 ? hands.summary : "", cut: cut, at: at))
+    private func remember(_ words: String, _ answer: String, _ hands: AssistantHands, opens: Int = 0, cut: String, at: Date) {
+        let did = [hands.stats.actions > 0 ? hands.summary : "", opens > 0 ? "앱 · 주소 열기 \(opens)번" : ""].filter { !$0.isEmpty }.joined(separator: ", ")
+        history.append(AssistantPrompt.LiveExchange(words: words, reply: answer, did: did, cut: cut, at: at))
         if history.count > 12 { history.removeFirst(history.count - 12) }
     }
 
-    static func words(for stop: AssistantHands.Stop) -> String {
+    static func words(for stop: AssistantHands.Stop, by kind: TouchKind? = nil, locked: Bool = false) -> String {
         switch stop {
-        case .touched: return "네가 직접 하길래 멈췄어"
+        case .touched: return locked ? "화면이 잠겨서 멈췄어" : kind?.words ?? "네가 직접 하길래 멈췄어"
         case .secret: return "비밀번호 칸이나 시스템 창이 나와서 멈췄어. 여기는 직접 해 줘"
         case .notAllowed: return "손쉬운 사용 권한이 없어서 대신 누를 수 없어"
         case .blind: return "화면 기록 권한이 없어서 화면을 볼 수 없어"
@@ -504,6 +538,8 @@ final class LiveTalk {
             rounds += 1
             try Task.checkCancellation()
             if phase != .working { phase = .thinking }
+            // "결과 확인 중" is over once the picture is taken: from here the model is deciding.
+            if rounds > 1, takenOverBy == nil { activity = "다음 할 일 정하는 중" }
             let call = AssistantAPI.Call(apiKey: key, model: setup.model, effort: setup.effort, system: AssistantPrompt.liveSystem(memory: memory, speed: setup),
                                          messages: messages, tools: AssistantPrompt.liveTools(speed: setup, zoom: options.zooms, displays: all.count),
                                          maxTokens: 6000, thinking: setup.thinking, fallback: setup.fallback)
@@ -643,6 +679,31 @@ final class LiveTalk {
             board.trace = trace
             let pointed = ScreenMarks.point(call.input["marks"] as? [[String: Any]], shown: hands.shown ?? shownOnly, world: world, hiding: center.hiddenIDs, board: board)
             pointed.refused ? refuse(pointed.words) : say(pointed.words)
+        case "open":
+            let app = text("app"), address = text("url")
+            guard !app.isEmpty || !address.isEmpty else { return refuse("app이나 url 가운데 하나는 있어야 함") }
+            if asksFirst, !round.allowed {
+                guard await confirm(app.isEmpty ? "이 주소를 열어도 돼?" : "\(app) 열어도 돼?") else {
+                    round.failed = true
+                    return refuse("사용자가 지금은 열지 말라고 함. 열지 말고, 직접 여는 방법을 짧게 말할 것")
+                }
+                round.allowed = true
+            }
+            if isTyping { endTyping() }
+            phase = .working
+            activity = app.isEmpty ? "주소 여는 중" : "\(app) 여는 중"
+            let done = await opener(app.isEmpty ? nil : app, address.isEmpty ? nil : address, call.input["in_background"] as? Bool ?? false)
+            guard !Task.isCancelled else { return refuse("Stopped.") }
+            guard done.ok else { return refuse(done.words) }
+            opened = opened.turn == turnID ? (turnID, opened.count + 1) : (turnID, 1)
+            // What the screen looks like now goes back with it, as after any action of the hands — unless what came
+            // to the front is something the hands keep away from (System Settings, a password field).
+            let offLimits = AssistantHands.guarded.contains(world.frontApp) || world.isTypingSecret
+            result["content"] = [["type": "text", "text": done.words + (offLimits ? ". 지금 앞에 있는 것은 보지도 조작하지도 않는 화면이라, 여기서부터는 사용자가 직접 해야 함" : "")]] as [[String: Any]]
+            if handsOff == nil, !offLimits {
+                round.seen += 1
+                round.lastAction = call
+            }
         case "confirm":
             let action = text("action")
             guard !action.isEmpty else { return refuse("action이 비어 있음") }
@@ -829,7 +890,7 @@ final class LiveTalk {
             level = value
         case .began:
             heard = ""
-            if phase == .idle { phase = .hearing }
+            if phase == .idle { phase = .hearing } else if isBusy { hearingOver = true }
         case .draft(let text):
             heard = text
             // "멈춰" does not wait for the pause after it.
@@ -837,25 +898,83 @@ final class LiveTalk {
         case .said(let text):
             heard = ""
             if phase == .hearing { phase = .idle }
+            hearingOver = false
             trace?("live: heard \(text.count) characters")
-            // While the Mac itself is talking, only what is plainly meant for the bar gets through: its name, "stop"
-            // while it works, yes or no while it asks. Anything else would have a video interrupt the work.
-            if nameOnly || (loudMode != .all && isPlaying()) {
-                let direct = VoiceWords.calls(text) || (isBusy && VoiceWords.isStop(text)) || (pending != nil && VoiceWords.verdict(text) != .other)
-                guard direct else { return trace?("live: not called by name") ?? () }
-                if VoiceWords.calls(text) {
-                    strangers = 0
-                    nameOnly = false
-                }
-            }
-            take(text, spoken: true)
+            receive(text)
         case .dropped:
             heard = ""
+            hearingOver = false
             if phase == .hearing { phase = .idle }
         case .failed(let words):
             mic = .failed(words)
             if phase == .hearing { phase = .idle }
         }
+    }
+
+    /// A spoken utterance. What is plainly for the bar goes through at once (its name, "stop" while it works, yes
+    /// or no while it asks); what is plainly nothing (a hum, one syllable) is dropped. Anything else is taken as
+    /// it is in a quiet room with nothing under way — and weighed first wherever taking it would cost something:
+    /// a task that would be cut off, a Mac that is itself talking, a room that has been talking to itself.
+    private func receive(_ text: String) {
+        let asking = pending != nil
+        if (isBusy && VoiceWords.isStop(text)) || (asking && VoiceWords.verdict(text) != .other) { return take(text, spoken: true) }
+        if VoiceWords.isNoise(text) { return trace?("live: a sound, not words") ?? () }
+        if VoiceWords.calls(text) {
+            strangers = 0
+            nameOnly = false
+            return take(text, spoken: true)
+        }
+        let guarded = nameOnly || (loudMode != .all && isPlaying())
+        guard guarded || isBusy else { return take(text, spoken: true) }
+        // Not called by name: that only counts while a conversation is going on, and then a quick judge decides.
+        guard isBusy || Date().timeIntervalSince(lastWords) < Self.followsFor else { return trace?("live: not called by name") ?? () }
+        weigh(text, otherwise: !guarded)
+    }
+
+    /// `otherwise` is what happens to the words when nobody can be asked: what used to happen to them anyway.
+    private func weigh(_ text: String, otherwise: Bool) {
+        weighing?.cancel()
+        let task = said, busy = isBusy
+        trace?("live: weighing words that were not plainly for the bar")
+        weighing = Task { [weak self] in
+            guard let self else { return }
+            let mine = await self.ruled(text, task: task, busy: busy, otherwise: otherwise)
+            guard !Task.isCancelled, self.isAwake else { return }
+            self.trace?("live: weighed — \(mine ? "for the bar" : "not for the bar")")
+            if mine { self.take(text, spoken: true) }
+        }
+    }
+
+    /// Were these words meant for the bar? The fastest model says yes or no from the words and the task alone
+    /// (no picture). When it cannot be asked, the answer is what used to happen anyway: in a quiet room the words
+    /// are taken (and cut a task under way), a Mac that is talking is not listened to.
+    private func ruled(_ words: String, task: String, busy: Bool, otherwise: Bool) async -> Bool {
+        if let judge { return await judge(words, task, busy) }
+        let key = center.key()
+        guard !AssistantCenter.scratch, !key.isEmpty else { return otherwise }
+        let system = """
+        맥에서 사용자를 돕는 도우미 Claude가 마이크로 말소리를 들었습니다. 그 말이 도우미에게 한 말인지 가려냅니다.
+        Y: 도우미에게 하는 지시, 정정, 질문, 멈추라는 말, 도우미가 하고 있는 일이나 방금 한 일에 대한 반응.
+        N: 옆 사람과 나누는 말, 혼잣말, 영상 · 노래 · 방송에서 나온 말, 받아쓰기가 잘못 만든 뜻 없는 말이나 반 토막.
+        Y 또는 N 한 글자만 답합니다.
+        """
+        let about = task.isEmpty ? "" : (busy ? "도우미가 지금 하고 있는 일: " : "도우미가 조금 전에 한 일: ") + String(task.prefix(200)) + "\n"
+        let fast = LiveSpeed.fastest
+        let call = AssistantAPI.Call(apiKey: key, model: fast.model, effort: fast.effort, system: system,
+                                     messages: [["role": "user", "content": about + "방금 들린 말: " + String(words.prefix(300))]],
+                                     maxTokens: 16, caches: false, thinking: fast.thinking, fallback: fast.fallback)
+        let work = Task { try await AssistantAPI.send(call) }
+        let limit = Task {
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            work.cancel()
+        }
+        defer { limit.cancel() }
+        guard let reply = try? await work.value else { return otherwise }
+        let cost = reply.usage.dollars(fast.model)
+        stats.dollars += cost
+        center.charge(cost, help: true)
+        let answer = reply.text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        return answer.hasPrefix("Y") ? true : answer.hasPrefix("N") ? false : otherwise
     }
 
     // MARK: Debug

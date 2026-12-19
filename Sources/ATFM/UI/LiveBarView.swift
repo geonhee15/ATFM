@@ -160,6 +160,8 @@ struct LiveBarView: View {
 
     /// The one line in the capsule: what is heard, or what is going on.
     private var line: (text: String, strong: Bool) {
+        // Spoken to in the middle of a turn: it shows that it hears.
+        if talk.isBusy, talk.hearingOver { return (talk.heard.isEmpty ? "듣는 중…" : talk.heard, true) }
         switch talk.phase {
         case .asleep: return ("", false)
         case .hearing: return talk.heard.isEmpty ? ("듣는 중…", false) : (talk.heard, true)
@@ -170,7 +172,9 @@ struct LiveBarView: View {
         case .asking: return ("대답을 기다리는 중 — 응 / 아니", false)
         case .idle:
             switch talk.mic {
-            case .on: return (talk.nameOnly ? "\"클로드\"라고 부르거나, 눌러서 써 줘" : "말하거나, 눌러서 써 줘", false)
+            case .on:
+                if talk.nameOnly { return ("\"클로드\"라고 부르거나, 눌러서 써 줘", false) }
+                return (talk.loudNow ? "맥에서 소리가 나는 중 — \"클로드\"라고 불러 줘" : "말하거나, 눌러서 써 줘", false)
             case .starting: return ("마이크를 켜는 중…", false)
             case .paused: return ("지금은 듣지 않는 중 — 눌러서 써 줘", false)
             default: return ("눌러서 써 줘", false)

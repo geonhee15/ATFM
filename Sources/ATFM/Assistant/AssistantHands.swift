@@ -134,6 +134,10 @@ final class AssistantHands {
     private var buttonDown = false
     private var keysDown: [(code: UInt16, flags: UInt64)] = []
     private var tripped: Stop?
+    /// What the user did that ended the work, where the world could tell; and whether it was the screen locking.
+    private(set) var touchedBy: TouchKind?
+    private(set) var lockedOut = false
+    private var watching = false
     private var beats = 0
     /// Answers in a row that met a changed screen: the third ends the task.
     private var doubts = 0
@@ -161,6 +165,7 @@ final class AssistantHands {
     /// Does the task. Returns what the model says it did.
     func run(task: String, apiKey: String, model: AssistantModel) async throws -> String {
         guard Self.isAllowed else { throw Stop.notAllowed }
+        watch(true)
         // The hand that pressed "허락" gets a moment to leave the mouse; only then does a touch mean "stop".
         let patience = Date().addingTimeInterval(8)
         while !quick, Date().timeIntervalSince(world.lastTouch) < 1, Date() < patience {
@@ -185,6 +190,7 @@ final class AssistantHands {
             watch.cancel()
             self.work = nil
             disarm()
+            self.watch(false)
         }
         do {
             // Waits until the loop has really ended, also when stopped: nothing is posted after this returns.
@@ -205,6 +211,8 @@ final class AssistantHands {
         armedAt = Date()
         pointer = world.mouse
         tripped = nil
+        touchedBy = nil
+        lockedOut = false
         Self.active = self
     }
 
@@ -218,9 +226,18 @@ final class AssistantHands {
                       s.requests, s.actions, s.refused, s.changed, s.observed, s.retries, s.dropped, s.waited, pictures))
     }
 
+    /// Has the world watch the user's hands while these are at work; once on, once off, however often asked.
+    private func watch(_ on: Bool) {
+        guard watching != on else { return }
+        watching = on
+        world.watchTouches(on)
+    }
+
     private func trip(_ stop: Stop) {
         guard tripped == nil else { return }
-        trace?("watch: \(stop)")
+        trace?("watch: \(stop)\(touchedBy.map { " (\($0.rawValue))" } ?? "")\(lockedOut ? " (locked)" : "")")
+        // The real app keeps no trace: one line says why the work ended (the kind of input, never what it was).
+        if !Self.dry { NSLog("ATFM hands: stopped — %@%@", "\(stop)", touchedBy.map { ", the user's \($0.rawValue)" } ?? (lockedOut ? ", the screen locked" : "")) }
         releaseAll("stopped")
         tripped = stop
         work?.cancel()
@@ -237,11 +254,15 @@ final class AssistantHands {
     func hold() async throws {
         if guardTask != nil { return try check() }
         guard Self.isAllowed else { throw Stop.notAllowed }
+        watch(true)
         // Whoever just spoke or pressed Return gets a moment to let go; hands that stay on the Mac keep it.
         let patience = Date().addingTimeInterval(3)
         while !quick, Date().timeIntervalSince(world.lastTouch) < 0.35 {
             try Task.checkCancellation()
-            guard Date() < patience else { throw Stop.touched }
+            guard Date() < patience else {
+                touchedBy = world.touchKind
+                throw Stop.touched
+            }
             try await Task.sleep(nanoseconds: 50_000_000)
         }
         arm()
@@ -262,6 +283,7 @@ final class AssistantHands {
         guardTask?.cancel()
         guardTask = nil
         if armedAt != .distantFuture || buttonDown || !keysDown.isEmpty { disarm() }
+        watch(false)
     }
 
     /// The screen as it is now; what the next answer's first action is checked against.
@@ -384,12 +406,19 @@ final class AssistantHands {
     /// Why the task has to end right now, if it has to.
     private func violation() -> Stop? {
         let touch = world.lastTouch
-        // What is posted here may itself look like a touch for a moment: one that close to a post is not the user's.
-        if touch > armedAt, touch.timeIntervalSince(lastPosted) > 0.1 || lastPosted.timeIntervalSince(touch) > 0.05 { return .touched }
+        // A world that cannot tell its own input from the user's: what is posted here may itself look like a
+        // touch for a moment, and one that close to a post is not the user's.
+        if touch > armedAt, world.tellsOwnInput || touch.timeIntervalSince(lastPosted) > 0.1 || lastPosted.timeIntervalSince(touch) > 0.05 {
+            touchedBy = world.touchKind
+            return .touched
+        }
         if world.isTypingSecret { return .secret }
         beats += 1
         guard beats % 4 == 1 else { return nil }
-        if world.isLocked { return .touched }
+        if world.isLocked {
+            lockedOut = true
+            return .touched
+        }
         if Self.guarded.contains(world.frontApp) { return .secret }
         if !quick, beats % 24 == 1, !AXIsProcessTrusted() { return .notAllowed }
         return nil

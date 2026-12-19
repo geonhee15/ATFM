@@ -78,6 +78,11 @@ struct VoiceTurns {
         var settle = 0.18
         /// Nobody talks to a bar for longer than this in one breath.
         var longest = 45.0
+        /// A short burst of sound needs this much voice in it (seconds) to be an utterance: a tap on the desk, a
+        /// puff of air and a key have none, whatever the transcriber makes of them.
+        var voicedLeast = 0.1
+        /// Sounds that are loud for longer than this in all are not judged by that: a whisper has no pitch either.
+        var burst = 1.0
     }
 
     enum Command: Equatable {
@@ -111,6 +116,13 @@ struct VoiceTurns {
     private var capped = false
     /// How loud the last second and a bit were: the quietest moment in it is the room, whatever else goes on.
     private var recent: [(at: Double, level: Float)] = []
+    /// How much voice there was in the loud stretch that may become an utterance, and in the utterance itself.
+    private var voicedRun = 0.0
+    private var voicedTotal = 0.0
+    /// For how long the utterance was loud, its pauses left out.
+    private var loudTotal = 0.0
+    /// Whether anybody measured that for this utterance.
+    private var judged = false
 
     init(settings: Settings = Settings()) { self.settings = settings }
 
@@ -123,8 +135,9 @@ struct VoiceTurns {
         (finals + [volatile]).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: " ")
     }
 
-    /// One buffer of sound: its loudness (dB below full scale) and how long it is.
-    mutating func level(_ decibels: Float, seconds: Double) -> [Command] {
+    /// One buffer of sound: its loudness (dB below full scale), how long it is, and — where it was measured — how
+    /// many seconds of it had a voice's pitch.
+    mutating func level(_ decibels: Float, seconds: Double, voiced: Double? = nil) -> [Command] {
         clock += seconds
         recent.append((clock, decibels))
         if let first = recent.first, clock - first.at > 1.2 { recent.removeAll { clock - $0.at > 1.2 } }
@@ -133,8 +146,10 @@ struct VoiceTurns {
         case .idle:
             if loud {
                 loudFor += seconds
+                voicedRun += voiced ?? 0
             } else {
                 loudFor = 0
+                voicedRun = 0
                 noise += (max(-80, decibels) - noise) * Float(min(1, seconds / 1.5))
             }
             guard loudFor >= settings.attack else { return [] }
@@ -142,6 +157,10 @@ struct VoiceTurns {
             beganAt = clock
             lastLoud = clock
             loudFor = 0
+            voicedTotal = voicedRun
+            voicedRun = 0
+            loudTotal = settings.attack
+            judged = voiced != nil
             finals = []
             volatile = ""
             lastFinal = nil
@@ -152,7 +171,11 @@ struct VoiceTurns {
             if text.isEmpty, clock - beganAt > 1.2, let quietest = recent.map(\.level).min(), quietest > noise {
                 noise += (quietest - noise) * Float(min(1, seconds))
             }
-            if decibels > threshold - 4 { lastLoud = clock }
+            if decibels > threshold - 4 {
+                lastLoud = clock
+                loudTotal += seconds
+            }
+            voicedTotal += voiced ?? 0
             let tooLong = clock - beganAt >= settings.longest
             guard clock - lastLoud >= settings.endPause || tooLong else { return [] }
             state = .closing
@@ -162,8 +185,10 @@ struct VoiceTurns {
             return [.finalize]
         case .closing:
             // Went on talking after a pause that was only a breath: it is still the same utterance.
+            voicedTotal += voiced ?? 0
             if loud {
                 loudFor += seconds
+                loudTotal += seconds
             } else {
                 loudFor = 0
                 noise += (max(-80, decibels) - noise) * Float(min(1, seconds / 1.5))
@@ -199,13 +224,18 @@ struct VoiceTurns {
         state = .idle
         capped = false
         loudFor = 0
+        voicedRun = 0
+        voicedTotal = 0
         finals = []
         volatile = ""
         lastFinal = nil
     }
 
     private mutating func finish() -> [Command] {
-        let said = text
+        var said = text
+        // A short burst with no voice in it: whatever was written down, nobody said it.
+        if judged, loudTotal < settings.burst, voicedTotal < settings.voicedLeast { said = "" }
+        voicedTotal = 0
         state = .idle
         capped = false
         finals = []
@@ -237,6 +267,18 @@ enum VoiceWords {
     /// Lower case, without spaces and punctuation: "그만 해 줘." → "그만해줘".
     static func plain(_ text: String) -> String {
         String(text.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) || (0x3131...0x318E).contains($0.value) })
+    }
+
+    /// What a transcriber makes of a cough, a hum or a breath: a syllable or two that asks for nothing.
+    private static let hums: Set<Character> = ["음", "어", "아", "흠", "으", "에", "오", "우", "하", "허", "흐", "응", "엉", "앗", "헉", "쯧", "읏", "ㅎ", "ㅋ", "ㅇ"]
+    private static let humWords: Set<String> = ["hm", "hmm", "hmmm", "mm", "mmm", "mhm", "um", "umm", "uh", "uhh", "ah", "ahh", "oh", "ohh", "eh", "huh", "ha", "haha"]
+
+    /// Too little to be a request: one syllable, or nothing but humming. (Yes, no and stop are asked about first.)
+    static func isNoise(_ text: String) -> Bool {
+        let plain = plain(text)
+        if plain.count < 2 { return true }
+        if humWords.contains(plain) { return true }
+        return plain.count <= 4 && plain.allSatisfy { hums.contains($0) }
     }
 
     /// Short, and nothing but "stop": a sentence that merely has the word in it is a request like any other.
@@ -303,6 +345,7 @@ final class MicVoice: @unchecked Sendable {
     private var reopened: [Date] = []
     private let queue = DispatchQueue(label: "com.geonhee.atfm.live.voice", qos: .userInitiated)
     private var turns = VoiceTurns()
+    private var sense = VoiceSense()
     private var writer: SpeechWriter?
     /// The last half second, so that an utterance's first syllable reaches the transcriber too.
     private var recent: [AVAudioPCMBuffer] = []
@@ -498,7 +541,14 @@ final class MicVoice: @unchecked Sendable {
         let seconds = Double(buffer.frameLength) / buffer.format.sampleRate
         let decibels = AssistantEar.level(buffer)
         let wasFeeding = turns.isFeeding
-        let commands = turns.level(decibels, seconds: seconds)
+        // Is there a voice in it? Only looked into when it is loud enough to matter.
+        var voiced = 0.0
+        if decibels > turns.threshold - 10, let data = buffer.floatChannelData {
+            voiced = sense.voiced(data[0], count: Int(buffer.frameLength), rate: buffer.format.sampleRate, floor: turns.threshold - 6)
+        } else {
+            sense.reset()
+        }
+        let commands = turns.level(decibels, seconds: seconds, voiced: voiced)
         if commands.contains(.begin) {
             for old in recent { writer?.feed(old) }
             tell(.began)
