@@ -514,8 +514,14 @@ Finder의 파일과 폴더에 태그 · 설명을 붙이는 파일 태그 · 안
     (`kdeconnect://runcommand/…/alarm`)를 폰의 자동화 앱이 알람 때 열게 해 두면 맥에 "폰 알람" 카드가 뜸
   - **카드**: 위치(네 구석), 내용 숨기기(앱 이름만), 채팅 프라이버시가 켜져 있으면 저절로 내용을 숨김. 화면이 잠겨 있으면 띄우지 않고, 답장 칸을 누르기 전에는 키보드를 가져가지 않음
   - **보내는 것과 남기는 것**: 폰과 맥 사이에서만 TLS로 주고받고 다른 서버를 거치지 않음. 받은 알림 · 전화는 **메모리에만** 두어 ATFM을 끄면 사라지고,
-    디스크에는 이 맥의 열쇠(`Phone/identity.json`, 나만 읽기)와 페어링한 폰의 이름 · 인증서(`Phone/devices.json`)만 남김. 클립보드 동기화는 하지 않음
-  - 처음 켜면 macOS가 **로컬 네트워크** 접근을, 방화벽이 켜져 있으면 들어오는 연결도 물어봄. 학교 · 카페처럼 기기끼리의 통신을 막는 Wi-Fi에서는 서로 못 찾음
+    디스크에는 이 맥의 열쇠(`Phone/identity.json`, 나만 읽기)와 페어링한 폰의 이름 · 인증서 · 블루투스 주소(`Phone/devices.json`)만 남김. 클립보드 동기화는 하지 않음
+  - **학교 · 카페 Wi-Fi에서는 블루투스로**: 기기끼리의 통신을 막는 Wi-Fi에서는 서로 못 찾으므로, 탭의 "블루투스로도 연결"을 켜면 같은 패킷을 **블루투스**로 주고받음
+    (KDE Connect 앱의 블루투스 방식 그대로: 직렬 채널 하나에 여러 흐름을 싣고, 받는 쪽이 받겠다고 한 만큼만 보냄). 한 번만 하면 되는 준비 세 가지 —
+    ① 시스템 설정에서 맥과 폰을 블루투스로 페어링 ② 폰 앱 Settings의 "Enable bluetooth (beta)" 켜기 ③ 폰 화면을 켜고 탭에서 "폰 찾기".
+    그 뒤로는 폰이 가까이 오면 저절로 이어지고, 서로 보이는 Wi-Fi에서는 Wi-Fi를 먼저 씀(Wi-Fi가 끊기면 블루투스로 넘어감).
+    **맥과 블루투스로 페어링한 기기와만** 말하고 주변을 검색하지 않음. 블루투스에는 TLS가 없어 암호화는 블루투스 페어링이 맡고,
+    페어링한 폰은 **처음 이어진 블루투스 주소에서만** 받아 줌(같은 이름 · 인증서라도 다른 기기면 거절). 닿는 거리는 10 m쯤이고 Wi-Fi보다 느림. 폰 앱 쪽에서는 아직 시험(beta) 기능
+  - 처음 켜면 macOS가 **로컬 네트워크** 접근을, 방화벽이 켜져 있으면 들어오는 연결도 물어봄. 블루투스를 켜면 **블루투스** 사용도 물어봄
     (폰 핫스팟에 맥을 연결하거나, 탭의 "폰이 안 보이면"에서 폰의 IP를 직접 넣기). 아이폰은 이 방식으로 안 됨
 
 데이터는 `~/Library/Application Support/ATFM/clipboard.sqlite` 에 SQLite로 저장됩니다.
@@ -554,7 +560,9 @@ Finder의 파일과 폴더에 태그 · 설명을 붙이는 파일 태그 · 안
 - 파일 태그는 표시가 하나도 없으면 마우스를 지켜보지 않습니다. 있을 때도 마우스가 움직이는 동안에는 아무것도 묻지 않고, 멈춘 뒤에야 그 자리의 창이
   Finder인지 창 목록으로 먼저 확인한 다음(다른 앱에는 묻지 않음) Finder에 한 번 묻습니다 — 묻는 데 약 1 ms(잰 값). 같은 파일 위에서 움직이는 동안은 다시 묻지 않습니다
 - 폰 연결은 꺼져 있으면 소켓도 타이머도 없습니다. 켜 두면 소켓 둘이 커널에서 기다릴 뿐이고(폴링 없음), "여기 있어요" 한 줄은 네트워크가 바뀔 때 · 맥이 깰 때,
-  그리고 페어링한 폰이 안 보이는 동안에만 1분에 한 번 나갑니다. 이어진 뒤에는 폰이 무언가 보낼 때만 깨어납니다
+  그리고 페어링한 폰이 안 보이는 동안에만 1분에 한 번 나갑니다. 이어진 뒤에는 폰이 무언가 보낼 때만 깨어납니다.
+  블루투스는 따로 켜야만 쓰고, 주변을 검색하는 일이 없습니다. 안 보이는 폰을 부르는 것은 라디오를 몇 초 붙잡으므로 2분 · 4분 · 8분 … 최대 15분 간격으로 뜸해지고,
+  네트워크가 바뀔 때 · 맥이 깰 때 · 폰이 먼저 말을 걸 때는 바로 부릅니다. Wi-Fi로 이어져 있는 동안에는 부르지 않습니다
 - 자동 스크롤은 브라우저 목록을 프로세스 목록 한 번으로 구하고, 바뀐 게 없으면 관찰 가능한 값을 다시 쓰지 않습니다
 - 캐시 상한: 앱 아이콘 400개, 가사 기억 80곡, 클립보드 썸네일 400개(NSCache)
 - 릴리스 빌드는 `-O -wmo -dead_strip`(모듈 전체 최적화 + 안 쓰는 코드 제거). 유휴(말풍선 닫힘) CPU 약 0.4%, 스레드 7개
@@ -614,9 +622,10 @@ Xcode가 있다면 `Package.swift` 를 열어서 빌드해도 됩니다.
 | `ATFM_DEBUG_PALETTE="fill;open;type:글;down;run;shot:<png>;close"` (+`ATFM_DEBUG_DATA_DIR`) | 팔레트를 마우스 · 키보드 없이 차례로 움직입니다(가짜 복사 기록 · 할 일 · 메모 채우기, 열기, 치기, ↑↓, Enter, 그림 저장). 창은 화면 밖에 있고 키보드를 받지 않으며, 고른 것은 로그에만 적고 실행하지 않습니다 |
 | `ATFM_PROBE_FILETAGS=1\|finder ATFM --probe` (+`ATFM_DEBUG_DATA_DIR`) | `1`: 파일 태그를 **임시 폴더 안의 가짜 파일로** 검사합니다 — 붙이기, 이름 바꾸기 · 옮기기 · 복사를 따라가는지, 여러 파일 한꺼번에 고치기, 태그 이름 바꾸기 · 합치기, 카드가 이름을 가리지 않는 자리. 임시 폴더 밖의 파일에는 아무것도 남기지 않습니다. `finder`: 실제 Finder가 보여 주는 파일의 자리를 물어 제대로 찾는지 **개수만** 적습니다(이름 · 경로는 적지 않음 · 손쉬운 사용 권한 필요) |
 | `ATFM_DEBUG_FILETAGS="fill;card:<png>;edit:5;shot:<png>;close"` (+`ATFM_DEBUG_DATA_DIR`) | 가짜 파일과 표시를 채우고(`fill`), 마우스를 올렸을 때의 카드(`card`)와 입력창(`edit:<번호>` · `shot`)을 화면 밖에서 그려 저장합니다 |
-| `ATFM_PROBE_PHONE=1 ATFM --probe` | 폰 연결을 **가짜 패킷으로** 검사합니다 — 패킷 읽고 쓰기, 이 맥의 인증서(직접 만든 DER을 시스템이 읽고 서명이 맞는지), 페어링 코드(openssl · 손 계산과 같은지), 어떤 알림이 카드로 뜨는지, 전화의 상태. 이어서 이 프로세스 안의 가짜 기기 둘이 **맥 자신의 주소(127.0.0.1)에서만** 서로 찾아 양방향으로 TLS 연결하고, 기억한 인증서와 다르면 거절하는지, 파일(아이콘)을 넘겨받는지 봅니다. 맥 밖으로 나가는 것이 없고 폰을 찾지 않습니다 |
-| `ATFM_DEBUG_PHONE=fill,call,cards,pairing\|setup,asked\|away\|hide\|quiet` (+`ATFM_DEBUG_DATA_DIR`, `ATFM_DEBUG_PHONE_CARD=<png>`) | 폰 연결 탭과 카드를 가짜 폰 · 가짜 알림으로 채웁니다(네트워크 없음). 카드는 화면 밖에서 그려 저장합니다 |
+| `ATFM_PROBE_PHONE=1 ATFM --probe` | 폰 연결을 **가짜 패킷으로** 검사합니다 — 패킷 읽고 쓰기, 이 맥의 인증서(직접 만든 DER을 시스템이 읽고 서명이 맞는지), 페어링 코드(openssl · 손 계산과 같은지), 어떤 알림이 카드로 뜨는지, 전화의 상태. 이어서 이 프로세스 안의 가짜 기기 둘이 **맥 자신의 주소(127.0.0.1)에서만** 서로 찾아 양방향으로 TLS 연결하고, 기억한 인증서와 다르면 거절하는지, 파일(아이콘)을 넘겨받는지 봅니다. 블루투스 쪽은 여러 흐름을 싣는 규칙(바이트 단위로 폰 앱과 같은지, 받겠다고 한 만큼만 보내는지, 규칙을 어긴 연결을 끊는지), ASCII로만 쓰는 첫 인사, 인증서의 글자 형태를 보고, 메모리로만 이어진 가짜 기기 둘로 인사 순서 · 다른 주소 · 다른 인증서 거절을 봅니다. 맥 밖으로 나가는 것이 없고, 폰을 찾지 않고, **블루투스를 건드리지 않습니다** |
+| `ATFM_DEBUG_PHONE=fill,call,cards,pairing\|setup,asked\|away\|hide\|quiet\|blue,bluelinked` (+`ATFM_DEBUG_DATA_DIR`, `ATFM_DEBUG_PHONE_CARD=<png>`) | 폰 연결 탭과 카드를 가짜 폰 · 가짜 알림으로 채웁니다(네트워크 없음). 카드는 화면 밖에서 그려 저장합니다 |
 | `ATFM_DEBUG_PHONE_PLAY="on;wait:4;accept;reply:글;dismiss;mute;ring;state"` (+`ATFM_DEBUG_PHONE_NET=<맥 UDP>,<맥 TCP>,<상대 UDP>`, `ATFM_DEBUG_DATA_DIR`) | 127.0.0.1의 정해진 포트에서만 듣고 말하면서, 거기 띄운 가짜 폰(KDE Connect 프로토콜을 말하는 스크립트)을 상대로 페어링부터 알림 · 답장 · 전화까지 차례로 돌리고 일어난 일을 로그에 적습니다. 실제 네트워크로는 아무것도 보내지 않습니다 |
+| `ATFM_DEBUG_PHONE_BLUE=<들을 포트>,<걸 포트>[,<상대의 블루투스 주소라고 할 값>]` (+`ATFM_DEBUG_PHONE_PLAY`, `ATFM_DEBUG_DATA_DIR`) | 블루투스 **대신** 127.0.0.1의 TCP 연결을 써서, 폰 앱의 블루투스 규칙을 그대로 옮긴 가짜 폰과 양방향 인사 · 페어링 · 알림과 큰 그림 · 답장 · 끊겼다 다시 붙기 · 다른 주소와 다른 인증서 거절 · Wi-Fi가 끊기면 블루투스로 넘어가기를 돌립니다. 가짜 데이터로 도는 동안에는 블루투스 코드에 닿지 않습니다 |
 | `ATFM_DEBUG_ASSISTANT=fill\|card:<단계>` (+`ATFM_DEBUG_DATA_DIR`, `ATFM_DEBUG_ASSISTANT_CARD=<png>`) | 탭을 가짜 기록으로 채우거나, 카드를 그 단계(looking · offer · guess · words · blind · talk · thinking · permission · problem)로 화면 밖에 그려 저장합니다. `card:offer,frames`는 커지는 장면 12장, `card:offer,hittest`는 투명한 부분의 클릭이 통과하는지 |
 | `ATFM_DEBUG_ASSISTANT_PLAY="watch;look:stall;yes;right:;say:글;no;tell:글;tidy"` (+`ATFM_DEBUG_CLAUDE_URL`, `ATFM_DEBUG_DATA_DIR`) | 감시부터 대화 · 첨부 · 컴퓨터 조작(연습 모드, 실제 입력 없음) · 정리까지를 대역 서버로 차례로 실행하고 단계마다 상태를 로그로 남깁니다. 화면은 가짜 그림을 씁니다. 실시간 피드는 `frame:code:3`(가짜 화면 한 프레임) · `kinds:speech=0.9` · `heard:글`(들은 것) 단계로 넣고, `ATFM_DEBUG_ASSISTANT_GAP=<초>`(보여 주는 간격) · `ATFM_DEBUG_ASSISTANT_STYLE=photo` · `ATFM_DEBUG_ASSISTANT_WATCHER=claude-sonnet-5-5`로 바꿔 봅니다. 이런 실행에서는 실제 스트림 · 받아쓰기를 시작하지 않고 실제 화면이 꺼져도 따르지 않습니다 |
 | `ATFM_DEBUG_IDEAS_ASK="아이디어\|또 하나"` (+`ATFM_DEBUG_TICKER_DIR`) | 메뉴 막대의 질문(전구 + 글자 + ✓ ✗)을 화면 밖에서 단계별로 그려 `ask-N.png`로 저장하고, ✓ ✗의 위치와 클릭 판정을 로그로 남깁니다 |
@@ -665,7 +674,7 @@ Sources/ATFM
 ├── Ideas/       아이디어 공장 (ClaudeAPI: Messages API 스트리밍 · IdeaPrompt: 프롬프트/중복 판별 · IdeaPlan: 승인한 아이디어의 세 줄 계획 · IdeaFactoryCenter: 공장 · 보관함 · 가동 루프 · IdeaChime: 합성한 알림음 · KeyVault: 키체인)
 ├── Assistant/   ATFM Assistant (ScreenEye: 화면 찍기와 가릴 앱 · LiveFeed: 화면 · 소리 스트림 · FeedMind: 무엇을 언제 보여 줄까 · LiveWatch: 보낼 사진 만들기 · AssistantEar: 소리 종류와 받아쓰기 · WatchSense: 언제 볼까 · HelpPolicy: 응/아니로 배우기 · AssistantMemory: 마크다운 기억과 직접 알려 준 것 · AssistantSession: 대화와 도구 · AssistantHands: 컴퓨터 조작 · AssistantCard: 카드 창 · AssistantAPI/Prompt · AssistantCenter: 전체 흐름)
 ├── Palette/     명령 팔레트 (PaletteText: 한글을 자판 단위로 풀어 맞추기 · PaletteParser: 시간 길이 · 계산식 · 한 줄 명령 · PaletteItems: 명령 목록과 넣어 둔 것 · CommandPalette: 순서 매기기와 최근에 쓴 것 · PalettePanel: 창과 키)
-├── Phone/       폰 연결 (PhonePacket: KDE Connect 패킷과 기기 소개 · PhoneKeys: 이 맥의 열쇠 · 직접 만든 인증서 · 페어링 코드 · PhoneTLS: 소켓 위의 TLS 1.2(역할이 뒤집힘) · PhoneLan: UDP로 찾기, 양방향 연결, 파일 받기 · PhoneBook: 알림과 전화의 규칙 · PhoneCenter: 페어링과 상태 · PhoneToasts: 구석 카드)
+├── Phone/       폰 연결 (PhonePacket: KDE Connect 패킷과 기기 소개 · PhoneKeys: 이 맥의 열쇠 · 직접 만든 인증서 · 페어링 코드 · PhoneTLS: 소켓 위의 TLS 1.2(역할이 뒤집힘) · PhoneLan: UDP로 찾기, 양방향 연결, 파일 받기 · PhoneMux: 블루투스 채널 하나에 여러 흐름 싣기 · PhoneBlue: 블루투스 인사와 다시 걸기 · PhoneRadio: 맥의 블루투스(서비스 등록 · 직렬 채널) · PhoneBook: 알림과 전화의 규칙 · PhoneCenter: 페어링과 상태 · PhoneToasts: 구석 카드)
 ├── FileTags/    파일 태그 (FileMark: 표시 하나 · FileTagStore: 저장과 파일 따라가기 · FinderLens: Finder에게 묻기(손쉬운 사용) · FileTagHover: 마우스가 멈추면 카드와 그 자리 · FileTagEditor: 입력창 · FileTagServices: 우클릭 서비스)
 ├── Sound/       사운드 (프로세스 오디오 탭 앱별 볼륨, 좌우 채널/팬, 사운드 필터 효과 체인과 대상 계획(SoundFilterPlan), 노치 비주얼라이저 오버레이, 노치 진행선(NotchProgress), 노치 곡 제목(NotchTitle)과 그 너비의 움직임(NotchStretch), SystemMuteOutput: 기본 출력의 음소거 스위치와 헤드폰 구별)
 ├── Convert/     파일 변환 (ImageIO · ffmpeg · AVFoundation 엔진, 변환 큐) + yt-dlp 다운로더

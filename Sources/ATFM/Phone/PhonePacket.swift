@@ -7,7 +7,10 @@ struct PhonePacket {
     var type: String
     var body: [String: Any]
     var payloadSize: Int?
+    /// Where the file that comes with the packet is fetched: a port (over the network) …
     var payloadPort: Int?
+    /// … or a stream of the connection itself (over Bluetooth).
+    var payloadChannel: UUID?
 
     static let identity = "kdeconnect.identity"
     static let pair = "kdeconnect.pair"
@@ -41,7 +44,9 @@ struct PhonePacket {
         self.type = type
         body = object["body"] as? [String: Any] ?? [:]
         payloadSize = (object["payloadSize"] as? NSNumber)?.intValue
-        payloadPort = ((object["payloadTransferInfo"] as? [String: Any])?["port"] as? NSNumber)?.intValue
+        let info = object["payloadTransferInfo"] as? [String: Any]
+        payloadPort = (info?["port"] as? NSNumber)?.intValue
+        payloadChannel = (info?["uuid"] as? String).flatMap(UUID.init(uuidString:))
     }
 
     /// The packet as it goes over the wire, the line break included.
@@ -50,6 +55,19 @@ struct PhonePacket {
         var data = (try? JSONSerialization.data(withJSONObject: object, options: [.withoutEscapingSlashes])) ?? Data("{}".utf8)
         data.append(10)
         return data
+    }
+
+    /// The same line in ASCII only, every other letter written as an escape (\uXXXX). Over Bluetooth the phone
+    /// app reads the first line a byte at a time and takes each byte for a letter, so a name in Hangul would
+    /// arrive as nonsense; escapes mean the same to every JSON reader.
+    var asciiLine: Data {
+        let line = self.line
+        guard line.contains(where: { $0 >= 0x80 }), let text = String(data: line, encoding: .utf8) else { return line }
+        var out = ""
+        for unit in text.utf16 {
+            if unit < 0x80 { out.unicodeScalars.append(Unicode.Scalar(UInt8(unit))) } else { out += String(format: "\\u%04x", unit) }
+        }
+        return Data(out.utf8)
     }
 
     func string(_ key: String) -> String? { body[key] as? String }
@@ -107,11 +125,13 @@ struct PhoneWho: Equatable {
         return String(String(name.filter { !banned.contains($0) && !$0.isNewline }).trimmingCharacters(in: .whitespaces).prefix(32))
     }
 
-    /// ATFM's own card. `tcpPort`: where it listens (announcements only); `target`: the device this line is for.
-    static func packet(id: String, name: String, type: String, tcpPort: Int? = nil, target: PhoneWho? = nil) -> PhonePacket {
+    /// ATFM's own card. `tcpPort`: where it listens (announcements only); `target`: the device this line is for;
+    /// `certificate`: the certificate as text (Bluetooth only, where there is no TLS to show it).
+    static func packet(id: String, name: String, type: String, tcpPort: Int? = nil, target: PhoneWho? = nil, certificate: String? = nil) -> PhonePacket {
         var body: [String: Any] = ["deviceId": id, "deviceName": name, "deviceType": type, "protocolVersion": PhonePacket.version,
                                    "incomingCapabilities": PhonePacket.incoming, "outgoingCapabilities": PhonePacket.outgoing]
         if let tcpPort { body["tcpPort"] = tcpPort }
+        if let certificate { body["certificate"] = certificate }
         if let target {
             body["targetDeviceId"] = target.id
             body["targetProtocolVersion"] = target.version

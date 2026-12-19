@@ -276,6 +276,201 @@ extension Probe {
         check("stopped: the ports are free again", reuse.start())
         reuse.stop()
 
+        print("bluetooth: several streams over one connection")
+        func hex(_ data: Data) -> String { data.map { String(format: "%02x", $0) }.joined() }
+        func frame(_ kind: UInt8, _ id: UUID, _ body: Data = Data()) -> Data {
+            var data = Data([kind, UInt8(body.count >> 8), UInt8(body.count & 0xff)])
+            withUnsafeBytes(of: id.uuid) { data.append(contentsOf: $0) }
+            return data + body
+        }
+        let mainHex = "a0d0aaf410724d81aa35902a954b1266", noStream = UUID(uuid: UUID_NULL)
+        let versionFrame = frame(0, noStream, Data([0, 1, 0, 1]))
+        var mux = PhoneMux()
+        check("the first bytes are the version, then room for the phone's packets", hex(mux.start()) == "000004" + String(repeating: "0", count: 32) + "00010001" + "030002" + mainHex + "1000")
+        check("nothing is written before the phone makes room", mux.write(Data("hello\n".utf8)).isEmpty && mux.waiting() == 6)
+        var taken = mux.take(versionFrame + frame(3, PhoneMux.main, Data([0, 4])))
+        check("…then exactly as much as it made room for", hex(taken.out) == "040004" + mainHex + hex(Data("hell".utf8)) && mux.waiting() == 2 && !mux.isBroken)
+        taken = mux.take(frame(3, PhoneMux.main, Data([0x10, 0])))
+        check("…and the rest when there is more", hex(taken.out) == "040002" + mainHex + hex(Data("o\n".utf8)) && mux.waiting() == 0)
+        let big = Data((0..<10_000).map { UInt8($0 % 251) })
+        let firstPiece = mux.write(big)
+        taken = mux.take(frame(3, PhoneMux.main, Data([0x20, 0])))
+        check("no piece is bigger than the phone's buffer", firstPiece.count == 19 + 4094 && taken.out.count == (19 + 4096) + (19 + 1810) && mux.waiting() == 0, "\(firstPiece.count) \(taken.out.count)")
+        var split = PhoneMux()
+        _ = split.start()
+        let file = UUID()
+        let stream = versionFrame + frame(4, PhoneMux.main, Data("{\"a\":1}\n".utf8)) + frame(1, file) + frame(4, file, Data(repeating: 7, count: 3000)) + frame(4, file, Data(repeating: 8, count: 1096)) + frame(2, file)
+        var events: [PhoneMux.Event] = [], answers = Data()
+        for byte in stream {
+            let step = split.take(Data([byte]))
+            events += step.events
+            answers += step.out
+        }
+        check("bytes that arrive one at a time mean the same", events == [.data(PhoneMux.main, Data("{\"a\":1}\n".utf8)), .opened(file), .data(file, Data(repeating: 7, count: 3000)), .data(file, Data(repeating: 8, count: 1096)), .closed(file)], "\(events.count)")
+        // 4096 at once; 3000 arrive (1096 left, under half) → 3000 more; 1096 arrive (3000 left, over half) → nothing yet.
+        check("a new stream gets room at once, more when half is used, never more than the buffer", hex(answers) == hex(frame(3, file, Data([0x10, 0])) + frame(3, file, Data([0x0b, 0xb8]))), hex(answers))
+        func breaks(_ bytes: Data, started: Bool = true) -> Bool {
+            var one = PhoneMux()
+            _ = one.start()
+            _ = one.take((started ? versionFrame : Data()) + bytes)
+            return one.isBroken
+        }
+        check("a connection that does not start with the version is ended", breaks(frame(3, PhoneMux.main, Data([0, 4])), started: false) && !breaks(Data()))
+        check("…and so is one that breaks the rules", breaks(Data([4, 0x10, 0x01]) + Data(count: 16)) && breaks(frame(3, PhoneMux.main, Data([0, 0, 4]))) && breaks(frame(9, PhoneMux.main)) && breaks(frame(0, noStream, Data([0, 2, 0, 3])), started: false) && breaks(frame(2, PhoneMux.main)))
+
+        print("bluetooth: who is who")
+        let hangul = PhoneWho.packet(id: one.deviceID, name: "하늘의 맥 😀", type: "laptop", certificate: one.pem)
+        let ascii = hangul.asciiLine
+        let back = PhonePacket(line: Data(ascii.dropLast()))
+        check("this Mac's card is plain ASCII, and reads back the same", !ascii.contains { $0 >= 0x80 } && ascii.last == 10 && back?.string("deviceName") == "하늘의 맥 😀" && back?.string("certificate") == one.pem && back?.body["tcpPort"] == nil)
+        check("the certificate as text, and back", one.pem.hasPrefix("-----BEGIN CERTIFICATE-----\n") && one.pem.hasSuffix("\n-----END CERTIFICATE-----\n") && PhoneKeys.certificate(pem: one.pem) == one.certificate)
+        let android = "-----BEGIN CERTIFICATE-----\n" + one.certificate.base64EncodedString(options: [.lineLength76Characters, .endLineWithLineFeed]) + "\n\n-----END CERTIFICATE-----\n"
+        check("…also the way the phone app writes it, and nothing that is not one", PhoneKeys.certificate(pem: android) == one.certificate && PhoneKeys.certificate(pem: "-----BEGIN CERTIFICATE-----\naGVsbG8=\n-----END CERTIFICATE-----\n") == nil && PhoneKeys.certificate(pem: "") == nil)
+        check("a certificate is made out to its device", PhoneKeys.commonName(of: one.certificate) == one.deviceID && PhoneKeys.commonName(of: two.certificate) == two.deviceID)
+        check("a packet says which stream its file comes down", packet(#"{"type":"kdeconnect.notification","body":{"id":"x"},"payloadSize":78,"payloadTransferInfo":{"uuid":"0f0e0d0c-0b0a-0908-0706-050403020100"}}"#).payloadChannel == UUID(uuidString: "0F0E0D0C-0B0A-0908-0706-050403020100"))
+
+        print("bluetooth: two made-up devices inside this process (no radio)")
+        let airOne = ProbeAir(address: "aa-bb-cc-00-00-01"), airTwo = ProbeAir(address: "aa-bb-cc-00-00-02")
+        airOne.other = airTwo
+        airTwo.other = airOne
+        var blueLinksOne: [PhoneLink] = [], blueLinksTwo: [PhoneLink] = [], blueRefused: [PhoneBlue.Refusal] = [], heard: [(String, Date)] = []
+        var blues: [PhoneBlue] = []
+        /// A device that has just been switched on (so that it has not tried anybody yet).
+        func device(_ air: ProbeAir, _ keys: PhoneKeys, _ name: String, pins: [String: Data] = [:], homes: [String: String] = [:], open: Bool) -> PhoneBlue {
+            let blue = PhoneBlue(air: air, keys: keys, name: name, type: "laptop", settle: 0.05, hold: 0.4)
+            blues.append(blue)
+            if air === airOne {
+                blue.onLink = { blueLinksOne.append($0) }
+                blue.onRefused = { _, why in blueRefused.append(why) }
+            } else {
+                blue.onLink = { link in
+                    blueLinksTwo.append(link)
+                    link.onPacket = { heard.append(($0.string("message") ?? "", Date())) }
+                }
+            }
+            blue.update(pins: pins, homes: homes, linked: [], open: open)
+            blue.start()
+            return blue
+        }
+        var twoBlue = device(airTwo, two, "둘", open: false)
+        var oneBlue = device(airOne, one, "하나", open: true)             // calls the other at once
+        check("a stranger is not let in while nobody is looking for a new device", !wait(1.0) { !blueLinksTwo.isEmpty })
+        twoBlue.update(pins: [:], homes: [:], linked: [], open: true)
+        oneBlue.dial(eager: true)
+        check("…and is not tried again right away", !wait(0.4) { !blueLinksTwo.isEmpty })
+        oneBlue.stop()
+        blueLinksOne = []
+        oneBlue = device(airOne, one, "하나", open: true)
+        check("the two say who they are and are connected", wait(3) { blueLinksOne.count == 1 && blueLinksTwo.count == 1 } && blueLinksOne.first?.who.id == two.deviceID && blueLinksTwo.first?.who.id == one.deviceID
+              && blueLinksOne.first?.certificate == two.certificate && blueLinksOne.first?.carrier == .bluetooth && blueLinksOne.first?.address == "aa-bb-cc-00-00-02" && blueLinksTwo.first?.who.name == "하나")
+        let saidAt = Date()
+        blueLinksOne.first?.send(PhonePacket(PhonePacket.ping, ["message": "안녕"]))
+        check("the one that called waits a moment before it says more (the phone app would lose it)", wait(3) { !heard.isEmpty } && heard.first?.0 == "안녕" && (heard.first?.1.timeIntervalSince(saidAt) ?? 0) > 0.2, "\(heard.first?.1.timeIntervalSince(saidAt) ?? -1)")
+        var answer = ""
+        blueLinksOne.first?.onPacket = { answer = $0.string("message") ?? "" }
+        blueLinksTwo.first?.send(PhonePacket(PhonePacket.ping, ["message": "반가워요"]))
+        check("…and hears the answer", wait(2) { answer == "반가워요" })
+        var closedOne = 0
+        blueLinksOne.first?.onClose = { closedOne += 1 }
+        blueLinksTwo.first?.close(quietly: true)
+        check("when one end closes, the other notices", wait(2) { closedOne == 1 })
+        oneBlue.stop()
+        twoBlue.stop()
+        blueLinksOne = []
+        oneBlue = device(airOne, one, "하나", pins: [two.deviceID: two.certificate], homes: [two.deviceID: "aa-bb-cc-00-00-09"], open: false)
+        twoBlue = device(airTwo, two, "둘", open: true)
+        check("a remembered phone from another Bluetooth address is turned away", wait(3) { blueRefused == [.address] } && blueLinksOne.isEmpty, "\(blueRefused)")
+        oneBlue.stop()
+        twoBlue.stop()
+        oneBlue = device(airOne, one, "하나", pins: [two.deviceID: one.certificate], open: false)
+        twoBlue = device(airTwo, two, "둘", open: true)
+        // Each calls the other here, so it may be turned away twice.
+        check("…and so is one with another certificate", wait(3) { blueRefused.count >= 2 } && blueRefused.first == .address && blueRefused.dropFirst().allSatisfy { $0 == .certificate } && blueLinksOne.isEmpty, "\(blueRefused)")
+        oneBlue.stop()
+        twoBlue.stop()
+        oneBlue = device(airOne, one, "하나", pins: [two.deviceID: two.certificate], homes: [two.deviceID: "aa-bb-cc-00-00-02"], open: false)
+        twoBlue = device(airTwo, two, "둘", open: true)
+        check("…while the one it knows is let in without anybody looking", wait(3) { !blueLinksOne.isEmpty } && blueLinksOne.allSatisfy { $0.who.id == two.deviceID && $0.address == "aa-bb-cc-00-00-02" }, "\(blueLinksOne.count)")
+        for blue in blues { blue.stop() }
+
         print("phone probe: \(passed) passed, \(failed) failed")
+    }
+}
+
+
+/// A made-up Bluetooth for the checks: two of these hand each other pipes that are nothing but memory.
+final class ProbeAir: PhoneAir {
+    final class Pipe: PhonePipe {
+        let peer: String
+        weak var other: Pipe?
+        var onData: ((Data) -> Void)? {
+            didSet {
+                guard let onData, !early.isEmpty else { return }
+                let data = early
+                early = Data()
+                onData(data)
+            }
+        }
+        var onClose: (() -> Void)?
+        private var early = Data()
+        private var isOver = false
+
+        init(peer: String) { self.peer = peer }
+
+        func write(_ data: Data) {
+            guard !isOver else { return }
+            DispatchQueue.main.async { [weak other] in other?.took(data) }
+        }
+
+        private func took(_ data: Data) {
+            guard !isOver else { return }
+            if let onData { onData(data) } else { early.append(data) }
+        }
+
+        func close() {
+            guard !isOver else { return }
+            isOver = true
+            onData = nil
+            onClose = nil
+            DispatchQueue.main.async { [weak other] in other?.ended() }
+        }
+
+        private func ended() {
+            guard !isOver else { return }
+            isOver = true
+            let done = onClose
+            onClose = nil
+            onData = nil
+            done?()
+        }
+    }
+
+    let address: String
+    weak var other: ProbeAir?
+    var onPipe: ((PhonePipe) -> Void)?
+    var onNear: ((String) -> Void)?
+    private var pipes: [Pipe] = []
+
+    init(address: String) { self.address = address }
+
+    func start() -> PhoneBlueState { .on }
+    func stop() {}
+    func candidates() -> [String] { other.map { [$0.address] } ?? [] }
+    func forget() { pipes = [] }
+
+    func dial(_ address: String, done: @escaping (PhonePipe?) -> Void) {
+        guard let other, other.address == address else { return done(nil) }
+        let mine = Pipe(peer: other.address), theirs = Pipe(peer: self.address)
+        mine.other = theirs
+        theirs.other = mine
+        pipes += [mine, theirs]
+        DispatchQueue.main.async {
+            guard let take = other.onPipe else {
+                done(nil)
+                return
+            }
+            take(theirs)
+            done(mine)
+        }
     }
 }

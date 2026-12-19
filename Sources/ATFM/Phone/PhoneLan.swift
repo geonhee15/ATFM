@@ -21,27 +21,48 @@ struct PhoneNet {
 }
 
 /// An encrypted connection to one device that has said who it is.
-final class PhoneLink {
+/// A connection to a phone that has said who it is. How the packets travel is up to the kind of connection:
+/// `PhoneLanLink` over the network, `PhoneBlueLink` over Bluetooth.
+class PhoneLink {
+    enum Carrier {
+        case lan, bluetooth
+    }
+
     let who: PhoneWho
+    /// Where the phone is: an IP address on the network, a Bluetooth address over Bluetooth.
     let address: String
     let certificate: Data
+    var carrier: Carrier { .lan }
+    /// Both are set and called on the main queue.
+    var onPacket: ((PhonePacket) -> Void)?
+    var onClose: (() -> Void)?
+
+    init(who: PhoneWho, address: String, certificate: Data) {
+        self.who = who
+        self.address = address
+        self.certificate = certificate
+    }
+
+    func start() {}
+    func send(_ packet: PhonePacket) {}
+    /// Ends it. `quietly`: nobody is told (the link is being thrown away, not lost).
+    func close(quietly: Bool = false) {}
+}
+
+/// Over the network: one TLS connection.
+final class PhoneLanLink: PhoneLink {
     private let tls: PhoneTLS
     private let socket: Int32
     private let queue = DispatchQueue(label: "atfm.phone.link")
     private var lines: PhoneLines
     private var source: DispatchSourceRead?
     private var isOver = false
-    /// Both are set and called on the main queue.
-    var onPacket: ((PhonePacket) -> Void)?
-    var onClose: (() -> Void)?
 
     init(who: PhoneWho, address: String, certificate: Data, tls: PhoneTLS, socket: Int32, rest: PhoneLines) {
-        self.who = who
-        self.address = address
-        self.certificate = certificate
         self.tls = tls
         self.socket = socket
         lines = rest
+        super.init(who: who, address: address, certificate: certificate)
     }
 
     deinit {
@@ -49,7 +70,7 @@ final class PhoneLink {
         if let source { source.cancel() } else { Darwin.close(socket) }
     }
 
-    func start() {
+    override func start() {
         queue.async {
             let source = DispatchSource.makeReadSource(fileDescriptor: self.socket, queue: self.queue)
             source.setEventHandler { [weak self] in self?.drain() }
@@ -94,7 +115,7 @@ final class PhoneLink {
         }
     }
 
-    func send(_ packet: PhonePacket) {
+    override func send(_ packet: PhonePacket) {
         let line = packet.line
         queue.async { [weak self] in
             guard let self, !self.isOver else { return }
@@ -102,8 +123,7 @@ final class PhoneLink {
         }
     }
 
-    /// Ends it. `quietly`: nobody is told (the link is being thrown away, not lost).
-    func close(quietly: Bool = false) {
+    override func close(quietly: Bool = false) {
         if quietly {
             onClose = nil
             onPacket = nil
@@ -385,7 +405,7 @@ final class PhoneLan {
             who = sure
             who.tcpPort = before.tcpPort
         }
-        let made = PhoneLink(who: who, address: host, certificate: certificate, tls: tls, socket: socket, rest: lines)
+        let made = PhoneLanLink(who: who, address: host, certificate: certificate, tls: tls, socket: socket, rest: lines)
         link = made
         DispatchQueue.main.async {
             if let take = self.onLink { take(made) } else { made.close(quietly: true) }

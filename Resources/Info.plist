@@ -37,6 +37,8 @@
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>기기끼리 통신을 막는 Wi-Fi(학교 · 카페)에서도, 블루투스로 페어링해 둔 폰의 알림과 전화를 받아 오기 위해(폰 연결의 "블루투스로도 연결") 필요합니다. 주변 기기를 검색하지 않습니다.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>같은 Wi-Fi에 있는 폰을 찾아 알림과 전화를 받아 오고(폰 연결), 폰의 IP 카메라 앱 스트림에 연결하기 위해(퀵 CCTV) 필요합니다.</string>
 	<key>NSCameraUsageDescription</key>

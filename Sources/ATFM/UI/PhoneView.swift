@@ -22,6 +22,7 @@ struct PhoneView: View {
                         if center.paired.isEmpty { setupCard } else if center.isLooking { foundCard }
                         if let call = center.calls.current { callCard(call) }
                         if !center.paired.isEmpty { noticesCard }
+                        blueCard
                     }
                     settingsCard
                     alarmCard
@@ -165,7 +166,7 @@ struct PhoneView: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("처음 연결하기").font(.system(size: 13, weight: .semibold))
             step(1, "폰에 KDE Connect 앱을 깔아요", "Play 스토어나 F-Droid에 있는 무료 공개 소스 앱이에요.")
-            step(2, "폰과 맥을 같은 Wi-Fi에 연결해요", "맥을 폰 핫스팟에 연결해도 돼요.")
+            step(2, "폰과 맥을 같은 Wi-Fi에 연결해요", "학교 · 카페처럼 기기끼리 막아 둔 Wi-Fi라면 아래의 \u{201C}블루투스로도 연결\u{201D}을 켜세요.")
             step(3, "폰 앱에서 이 맥을 골라 페어링을 요청해요", "기기 목록에 \u{201C}\(PhoneCenter.macName())\u{201D}이 보여요. 요청하면 맥에 카드가 뜨고, 양쪽 코드가 같으면 수락하세요. 아래에 폰이 보이면 여기서 요청해도 돼요.")
             step(4, "폰 앱이 묻는 권한을 허용해요", "알림 접근을 허용해야 알림이 오고, 전화 · 연락처 권한이 있어야 누가 거는지 보여요.")
             foundList
@@ -253,7 +254,7 @@ struct PhoneView: View {
             .buttonStyle(.plain)
             if showsMore {
                 let mine = center.addresses
-                Text("학교 · 카페 Wi-Fi처럼 기기끼리 통신을 막는 곳에서는 서로 못 찾아요. 폰 핫스팟에 맥을 연결해 보세요."
+                Text("학교 · 카페 Wi-Fi처럼 기기끼리 통신을 막는 곳에서는 서로 못 찾아요. 아래의 \u{201C}블루투스로도 연결\u{201D}을 켜 보세요."
                      + (mine.isEmpty ? "" : " 폰 앱의 \u{201C}IP로 기기 추가\u{201D}에 이 맥의 주소 \(mine.joined(separator: ", "))를 넣어도 돼요."))
                     .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                 HStack(spacing: 6) {
@@ -264,6 +265,63 @@ struct PhoneView: View {
                 }
                 if let addressNote { Text(addressNote).font(.system(size: 10.5)).foregroundStyle(.secondary) }
             }
+        }
+    }
+
+    // MARK: Bluetooth, for Wi-Fi that keeps devices apart
+
+    private var blueCard: some View {
+        let linked = center.paired.contains { $0.isLinked && $0.overBluetooth }
+        let known = center.paired.contains { $0.bluetooth != nil }
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                Image(systemName: "dot.radiowaves.left.and.right").font(.system(size: 17, weight: .medium))
+                    .foregroundStyle(linked ? Theme.accent : Color.secondary).frame(width: 28)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("블루투스로도 연결").font(.system(size: 13, weight: .semibold))
+                    Text(blueLine(linked: linked, known: known)).font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                Toggle("", isOn: Binding(get: { center.usesBluetooth }, set: { center.setBluetooth($0) })).toggleStyle(.switch).labelsHidden().controlSize(.small)
+            }
+            if center.usesBluetooth {
+                if center.blueState == .denied {
+                    Button("블루투스 권한 설정 열기") {
+                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Bluetooth") { NSWorkspace.shared.open(url) }
+                    }
+                    .controlSize(.small)
+                }
+                if !known, center.blueState != .denied {
+                    step(1, "맥과 폰을 블루투스로 페어링해요", "시스템 설정 → 블루투스에서 폰을 연결하거나, 폰의 블루투스 설정에서 이 맥을 고르세요. 양쪽에 같은 숫자가 뜨면 확인해요. Wi-Fi 페어링과는 따로 한 번 해야 해요.")
+                    step(2, "폰의 KDE Connect 앱에서 블루투스를 켜요", "앱 왼쪽 메뉴 → Settings에서 \u{201C}Enable bluetooth (beta)\u{201D}를 켜고, 근처 기기 권한을 허용하세요.")
+                    step(3, "폰 화면을 켠 채로 아래 버튼을 눌러요", center.paired.isEmpty ? "폰이 위쪽 목록에 나타나면 \u{201C}연결\u{201D}을 누르고, 폰에 뜬 알림에서 수락하세요." : "이미 페어링한 폰이라면 몇 초 안에 저절로 이어져요.")
+                    HStack(spacing: 6) {
+                        Button("블루투스 설정 열기") {
+                            if let url = URL(string: "x-apple.systempreferences:com.apple.BluetoothSettings") { NSWorkspace.shared.open(url) }
+                        }
+                        .controlSize(.small)
+                        Button("폰 찾기") { if center.paired.isEmpty { center.look() } else { center.refresh() } }.controlSize(.small)
+                        Spacer(minLength: 0)
+                    }
+                }
+                Text("블루투스가 닿는 거리(10 m쯤)에서만 되고 Wi-Fi보다 느려요. 서로 보이는 Wi-Fi에서는 Wi-Fi를 먼저 써요. 블루투스로는 맥과 블루투스로 페어링한 기기와만 주고받고, 주변을 검색하지 않아요. 폰 앱에서는 아직 시험(beta) 기능이에요.")
+                    .font(.system(size: 10.5)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(14)
+        .card()
+    }
+
+    private func blueLine(linked: Bool, known: Bool) -> String {
+        guard center.usesBluetooth else { return "학교 · 카페처럼 기기끼리 막아 둔 Wi-Fi에서도 폰과 이어져요" }
+        switch center.blueState {
+        case .asking: return "macOS가 블루투스 사용을 물으면 허용해 주세요"
+        case .denied: return "블루투스 권한이 꺼져 있어요. 시스템 설정 → 개인정보 보호 및 보안 → 블루투스에서 ATFM을 켜 주세요."
+        case .noPower: return "맥의 블루투스가 꺼져 있어요. 켜면 바로 폰을 찾아요."
+        case .off, .on:
+            if linked { return "지금 블루투스로 이어져 있어요" }
+            if center.isConnected { return "지금은 Wi-Fi로 이어져 있어요. Wi-Fi가 막히면 블루투스로 넘어가요." }
+            return known ? "폰이 가까이 오면 저절로 이어져요. 바로 찾으려면 폰 화면을 켜 보세요." : "아래 세 가지를 한 번만 하면 돼요"
         }
     }
 

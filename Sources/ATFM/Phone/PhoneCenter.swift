@@ -20,7 +20,12 @@ struct PhoneDevice: Identifiable, Equatable {
     var type: String
     var isPaired: Bool
     var isLinked = false
+    /// Where it was last seen on the network.
     var address: String?
+    /// The Bluetooth address it was first seen at. From then on it is only listened to there.
+    var bluetooth: String?
+    /// Connected, and only over Bluetooth.
+    var overBluetooth = false
     var battery: PhoneBattery?
     var signal: PhoneSignal?
     var pairing = Pairing.none
@@ -62,6 +67,9 @@ struct PhoneToast: Identifiable, Equatable {
 /// What runs when: nothing while it is switched off. Switched on, two sockets wait for the phone; a datagram that
 /// says "here I am" goes out when the network changes, when the Mac wakes, and once a minute while a paired phone
 /// is not connected. What the phone says stays in memory and is gone when ATFM quits.
+///
+/// Where the Wi-Fi keeps devices apart (a school, a café), the same packets go over Bluetooth instead (`PhoneBlue`)
+/// — only when that is switched on, and only with a phone that is paired with this Mac in the Bluetooth settings.
 @MainActor
 @Observable
 final class PhoneCenter {
@@ -75,6 +83,10 @@ final class PhoneCenter {
     // MARK: Settings
 
     private(set) var isOn = false
+    /// Also over Bluetooth, for networks on which the phone and the Mac cannot see each other.
+    private(set) var usesBluetooth = false
+    /// How the Mac's Bluetooth stands, while that is on.
+    private(set) var blueState = PhoneBlueState.off
     /// A card in the corner when a notification arrives.
     var pops: Bool { didSet { keep(pops, "phonePops") } }
     var callPops: Bool { didSet { keep(callPops, "phoneCallPops") } }
@@ -107,6 +119,7 @@ final class PhoneCenter {
     @ObservationIgnored private let directory: URL
     @ObservationIgnored private var keys: PhoneKeys?
     @ObservationIgnored private var lan: PhoneLan?
+    @ObservationIgnored private var blue: PhoneBlue?
     @ObservationIgnored private var links: [String: [PhoneLink]] = [:]
     @ObservationIgnored private var pins: [String: Data] = [:]
     @ObservationIgnored private var stamps: [String: Int] = [:]
@@ -143,6 +156,7 @@ final class PhoneCenter {
         pausesMusic = real && defaults.bool(forKey: "phonePausesMusic")
         corner = (real ? defaults.string(forKey: "phoneCorner") : nil).flatMap(PhoneCorner.init(rawValue:)) ?? .bottomRight
         quietApps = real ? defaults.stringArray(forKey: "phoneQuietApps") ?? [] : []
+        usesBluetooth = real ? defaults.bool(forKey: "phoneBluetooth") : ProcessInfo.processInfo.environment["ATFM_DEBUG_PHONE_BLUE"] != nil
         loadDevices()
         if FileManager.default.fileExists(atPath: self.directory.appendingPathComponent("identity.json").path) { loadKeys() }
     }
@@ -163,9 +177,9 @@ final class PhoneCenter {
     /// One line about how things stand.
     var status: String {
         if !isOn { return "꺼져 있어요" }
-        if let phone, phone.isLinked { return "\(phone.name)과 연결됨" }
-        if lan == nil, !Self.scratch { return "시작하지 못했어요" }
-        if let phone { return "\(phone.name)을 찾는 중 · 같은 Wi-Fi에 있어야 해요" }
+        if let phone, phone.isLinked { return "\(phone.name)과 연결됨" + (phone.overBluetooth ? " · 블루투스" : "") }
+        if lan == nil, blue == nil, !Self.scratch { return "시작하지 못했어요" }
+        if let phone { return "\(phone.name)을 찾는 중 · " + (usesBluetooth ? "같은 Wi-Fi에 있거나 블루투스가 닿는 곳에 있어야 해요" : "같은 Wi-Fi에 있어야 해요") }
         return isLooking ? "폰을 기다리는 중" : "연결된 폰이 없어요"
     }
 
@@ -191,18 +205,33 @@ final class PhoneCenter {
 
     private func start() {
         trouble = nil
-        let net: PhoneNet
-        if Self.scratch {
-            guard let test = PhoneNet.scratch(ProcessInfo.processInfo.environment["ATFM_DEBUG_PHONE_NET"]) else { return }      // pictures of the tab: no network at all
-            net = test
-        } else {
-            net = .lan
-        }
+        let environment = ProcessInfo.processInfo.environment
+        let net: PhoneNet? = Self.scratch ? PhoneNet.scratch(environment["ATFM_DEBUG_PHONE_NET"]) : PhoneNet.lan
+        if Self.scratch, net == nil, environment["ATFM_DEBUG_PHONE_BLUE"] == nil { return }      // pictures of the tab: nothing is connected to at all
         if keys == nil { loadKeys() }
-        guard let keys else {
+        guard keys != nil else {
             trouble = "이 맥의 열쇠를 만들지 못했어요"
             return
         }
+        if let net { startLan(net) }
+        if usesBluetooth { startBlue() }
+        guard lan != nil || blue != nil else { return }
+        if pins.isEmpty { look() } else { sync() }
+        announce()
+        if net?.isReal == true {
+            let path = NWPathMonitor()
+            path.pathUpdateHandler = { [weak self] _ in DispatchQueue.main.async { self?.announceLater(1.5, everyone: true) } }
+            path.start(queue: .global(qos: .utility))
+            self.path = path
+            wake = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.announceLater(3, everyone: true) }      // a connection may have died in its sleep without a word
+            }
+        }
+        tuneBeat()
+    }
+
+    private func startLan(_ net: PhoneNet) {
+        guard let keys else { return }
         let lan = PhoneLan(net: net, keys: keys, name: Self.macName(), type: Self.macType())
         lan.onLink = { [weak self] link in self?.linked(link) }
         lan.onRefused = { [weak self] id in self?.refused(id) }
@@ -221,16 +250,46 @@ final class PhoneCenter {
             return
         }
         self.lan = lan
-        if pins.isEmpty { look() } else { sync() }
-        announce()
-        if net.isReal {
-            let path = NWPathMonitor()
-            path.pathUpdateHandler = { [weak self] _ in DispatchQueue.main.async { self?.announceLater(1.5, everyone: true) } }
-            path.start(queue: .global(qos: .utility))
-            self.path = path
-            wake = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.announceLater(3, everyone: true) }      // a connection may have died in its sleep without a word
-            }
+    }
+
+    /// Bluetooth is only ever touched from here, and never in a scratch run: there a connection on this Mac's own
+    /// address stands in for it.
+    private func startBlue() {
+        guard blue == nil, let keys else { return }
+        let air: PhoneAir
+        if Self.scratch {
+            guard let loop = PhoneLoop(ProcessInfo.processInfo.environment["ATFM_DEBUG_PHONE_BLUE"]) else { return }
+            air = loop
+        } else {
+            air = PhoneRadio()
+        }
+        let blue = PhoneBlue(air: air, keys: keys, name: Self.macName(), type: Self.macType())
+        blue.onLink = { [weak self] link in MainActor.assumeIsolated { self?.linked(link) } }
+        blue.onRefused = { [weak self] id, why in MainActor.assumeIsolated { self?.refused(id, bluetooth: why) } }
+        blue.onState = { [weak self] state in MainActor.assumeIsolated { self?.blueState = state } }
+        self.blue = blue
+        sync()
+        blue.start()
+        blueState = blue.state
+    }
+
+    private func stopBlue() {
+        for link in Array(links.values.joined()) where link.carrier == .bluetooth { link.close() }
+        blue?.stop()
+        blue = nil
+        blueState = .off
+    }
+
+    func setBluetooth(_ on: Bool) {
+        guard on != usesBluetooth else { return }
+        usesBluetooth = on
+        keep(on, "phoneBluetooth")
+        guard isOn else { return }
+        if on {
+            startBlue()
+            if pins.isEmpty, !isLooking { look() }
+        } else {
+            stopBlue()
         }
         tuneBeat()
     }
@@ -240,6 +299,9 @@ final class PhoneCenter {
         links = [:]
         lan?.stop()
         lan = nil
+        blue?.stop()
+        blue = nil
+        blueState = .off
         path?.cancel()
         path = nil
         if let wake { NSWorkspace.shared.notificationCenter.removeObserver(wake) }
@@ -258,6 +320,7 @@ final class PhoneCenter {
         devices = devices.filter(\.isPaired).map {
             var device = $0
             device.isLinked = false
+            device.overBluetooth = false
             device.pairing = .none
             device.battery = nil
             device.signal = nil
@@ -286,6 +349,9 @@ final class PhoneCenter {
 
     private func sync() {
         lan?.update(pins: pins, linked: Set(links.keys), open: isLooking)
+        var homes: [String: String] = [:]
+        for device in devices where device.isPaired { homes[device.id] = device.bluetooth }
+        blue?.update(pins: pins, homes: homes, linked: Set(links.keys), open: isLooking)
     }
 
     // MARK: Here I am
@@ -294,6 +360,7 @@ final class PhoneCenter {
     /// hear what is said to everybody). `everyone`: also to phones that seem to be connected.
     func announce(everyone: Bool = false) {
         lan?.announce(to: devices.compactMap { $0.isPaired && (everyone || !$0.isLinked) ? $0.address : nil } + typed)
+        blue?.dial(eager: everyone)          // it decides by itself how seldom that really happens
     }
 
     private func announceLater(_ seconds: TimeInterval, everyone: Bool = false) {
@@ -305,7 +372,7 @@ final class PhoneCenter {
 
     /// Once a minute, and only while there is somebody to find: a paired phone that is away, or a new one.
     private func tuneBeat() {
-        let wanted = lan != nil && (isLooking || devices.contains { $0.isPaired && !$0.isLinked })
+        let wanted = (lan != nil || blue != nil) && (isLooking || devices.contains { $0.isPaired && !$0.isLinked })
         // While somebody is setting a phone up (ten minutes at most) it is said every few seconds, so that the phone
         // shows up the moment macOS lets ATFM onto the network.
         let every = Self.scratch ? 2 : (isLooking && found.isEmpty ? 5 : Self.beatEvery)
@@ -323,7 +390,7 @@ final class PhoneCenter {
 
     /// Lets devices nobody has paired with answer, for ten minutes.
     func look() {
-        guard lan != nil else { return }
+        guard lan != nil || blue != nil else { return }
         isLooking = true
         trouble = nil
         lookTimer?.cancel()
@@ -331,7 +398,7 @@ final class PhoneCenter {
         lookTimer = item
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.lookFor, execute: item)
         sync()
-        announce()
+        announce(everyone: true)
         tuneBeat()
     }
 
@@ -375,13 +442,19 @@ final class PhoneCenter {
         link.onClose = { [weak self, weak link] in
             if let link { self?.lost(link) }
         }
+        if index(id) == nil {
+            devices.append(PhoneDevice(id: id, name: link.who.name.isEmpty ? "폰" : link.who.name, type: link.who.type, isPaired: false))
+        }
         if let index = index(id) {
             if !link.who.name.isEmpty { devices[index].name = link.who.name }
             devices[index].type = link.who.type
             devices[index].isLinked = true
-            devices[index].address = link.address
-        } else {
-            devices.append(PhoneDevice(id: id, name: link.who.name.isEmpty ? "폰" : link.who.name, type: link.who.type, isPaired: false, isLinked: true, address: link.address))
+            devices[index].overBluetooth = links[id]?.allSatisfy { $0.carrier == .bluetooth } ?? false
+            if link.carrier == .lan {
+                devices[index].address = link.address
+            } else if pins[id] != nil, devices[index].bluetooth == nil {
+                devices[index].bluetooth = link.address
+            }
         }
         link.start()
         sync()
@@ -398,8 +471,9 @@ final class PhoneCenter {
         let id = link.who.id
         links[id]?.removeAll { $0 === link }
         guard links[id]?.isEmpty ?? true else {
+            if let index = index(id) { devices[index].overBluetooth = links[id]?.allSatisfy { $0.carrier == .bluetooth } ?? false }
             // Two connections were made at once and the phone kept this one: what was said on the other may not have arrived.
-            if pins[id] != nil, let rest = links[id]?.last { greet(rest) }
+            if pins[id] != nil, let rest = best(id) { greet(rest) }
             return
         }
         links[id] = nil
@@ -407,6 +481,7 @@ final class PhoneCenter {
         if let index = index(id) {
             if devices[index].isPaired {
                 devices[index].isLinked = false
+                devices[index].overBluetooth = false
                 devices[index].signal = nil
             } else {
                 devices.remove(at: index)
@@ -424,13 +499,20 @@ final class PhoneCenter {
     }
 
     /// A paired phone came with another certificate: somebody else under its name, or the phone was set up anew.
-    private func refused(_ id: String) {
+    private func refused(_ id: String, bluetooth: PhoneBlue.Refusal? = nil) {
         guard let device = devices.first(where: { $0.id == id }) else { return }
-        trouble = "\(device.name)의 인증서가 기억해 둔 것과 달라서 연결하지 않았어요. 폰 앱을 새로 깔았다면 오른쪽 위 메뉴에서 페어링을 지우고 다시 연결해 주세요."
-        trace?("refused \(device.name)")
+        if bluetooth == .address {
+            trouble = "\u{201C}\(device.name)\u{201D} 이름으로 연결하려는 기기가 처음 연결했던 것과 다른 블루투스 기기라서 연결하지 않았어요. 폰을 바꿨다면 오른쪽 위 메뉴에서 페어링을 지우고 다시 연결해 주세요."
+        } else {
+            trouble = "\(device.name)의 인증서가 기억해 둔 것과 달라서 연결하지 않았어요. 폰 앱을 새로 깔았다면 오른쪽 위 메뉴에서 페어링을 지우고 다시 연결해 주세요."
+        }
+        trace?("refused \(device.name)\(bluetooth == .address ? " (another bluetooth address)" : "")")
     }
 
-    private func send(_ id: String, _ packet: PhonePacket) { links[id]?.last?.send(packet) }
+    /// The connection things are said on: the network when there is one (the phone listens there first), else Bluetooth.
+    private func best(_ id: String) -> PhoneLink? { links[id]?.last { $0.carrier == .lan } ?? links[id]?.last }
+
+    private func send(_ id: String, _ packet: PhonePacket) { best(id)?.send(packet) }
 
     /// The first words to a paired phone: "what is on your screen?", and what it can ask this Mac to do.
     private func greet(_ link: PhoneLink) {
@@ -449,9 +531,12 @@ final class PhoneCenter {
     private func got(_ packet: PhonePacket, from link: PhoneLink) {
         let id = link.who.id
         if packet.type == PhonePacket.pair { return pairing(packet, link) }
+        // Over Bluetooth a file comes down the same connection: one that nobody takes is let through and dropped.
+        var file = packet.payloadChannel
+        defer { if let file { (link as? PhoneBlueLink)?.skip(file) } }
         guard pins[id] != nil else { return }           // before pairing, nothing else is listened to
         switch packet.type {
-        case PhonePacket.notification: notice(packet, link)
+        case PhonePacket.notification: if notice(packet, link) { file = nil }
         case PhonePacket.telephony: telephony(packet, id)
         case PhonePacket.battery:
             if let index = index(id), let battery = PhoneBattery(packet: packet) { devices[index].battery = battery }
@@ -465,24 +550,29 @@ final class PhoneCenter {
         }
     }
 
-    private func notice(_ packet: PhonePacket, _ link: PhoneLink) {
+    /// true: the picture that came with it is being taken.
+    private func notice(_ packet: PhonePacket, _ link: PhoneLink) -> Bool {
         let change = book.take(packet, device: link.who.id)
         trace?("notice \(change)")
         switch change {
-        case .nothing: break
-        case .removed(let id): dropToast("notice." + id)
+        case .nothing: return false
+        case .removed(let id):
+            dropToast("notice." + id)
+            return false
         case .shown(let id, let shows):
-            fetchIcon(packet, link)
+            let takes = fetchIcon(packet, link)
             if shows, pops, canShow, let notice = book.notice(id), !quietApps.contains(notice.app) {
                 toast(PhoneToast(id: "notice." + id, kind: .notice(id), until: Date().addingTimeInterval(Self.noticeStays)))
             }
+            return takes
         }
     }
 
     /// The picture that comes with a notification — fetched once per picture and kept in memory only.
-    private func fetchIcon(_ packet: PhonePacket, _ link: PhoneLink) {
-        guard let hash = packet.string("payloadHash"), icons[hash] == nil, let port = packet.payloadPort, let size = packet.payloadSize else { return }
-        lan?.fetch(from: link.address, port: port, size: size, certificate: link.certificate) { [weak self] data in
+    /// Over the network it waits at a port of the phone; over Bluetooth it comes down a stream of the connection.
+    private func fetchIcon(_ packet: PhonePacket, _ link: PhoneLink) -> Bool {
+        guard let hash = packet.string("payloadHash"), icons[hash] == nil, let size = packet.payloadSize else { return false }
+        let done: (Data?) -> Void = { [weak self] data in
             MainActor.assumeIsolated {
                 guard let self, let data, Insecure.MD5.hash(data: data).map({ String(format: "%02x", $0) }).joined() == hash, let image = NSImage(data: data) else { return }
                 if self.icons.count > 300 { self.icons = [:] }
@@ -491,6 +581,14 @@ final class PhoneCenter {
                 self.trace?("icon \(data.count) bytes")
             }
         }
+        if let link = link as? PhoneBlueLink {
+            guard let stream = packet.payloadChannel, size <= PhoneLan.payloadLimit else { return false }
+            link.fetch(stream, size: size, done: done)
+            return true
+        }
+        guard let port = packet.payloadPort, let lan else { return false }
+        lan.fetch(from: link.address, port: port, size: size, certificate: link.certificate, done: done)
+        return true
     }
 
     private func telephony(_ packet: PhonePacket, _ id: String) {
@@ -605,7 +703,7 @@ final class PhoneCenter {
 
     /// Asks the phone; it shows a notification with "Accept".
     func pair(_ id: String) {
-        guard let index = index(id), let link = links[id]?.last, !devices[index].isPaired, devices[index].pairing == .none else { return }
+        guard let index = index(id), let link = best(id), !devices[index].isPaired, devices[index].pairing == .none else { return }
         let stamp = Int(Date().timeIntervalSince1970)
         stamps[id] = stamp
         trouble = nil
@@ -616,7 +714,7 @@ final class PhoneCenter {
     }
 
     func accept(_ id: String) {
-        guard let index = index(id), case .asking = devices[index].pairing, let link = links[id]?.last else { return }
+        guard let index = index(id), case .asking = devices[index].pairing, let link = best(id) else { return }
         dropPairing(id)
         link.send(PhonePacket(PhonePacket.pair, ["pair": true]))
         trust(link)
@@ -635,6 +733,7 @@ final class PhoneCenter {
         pins[id] = link.certificate
         devices[index].isPaired = true
         devices[index].pairing = .none
+        devices[index].bluetooth = links[id]?.first { $0.carrier == .bluetooth }?.address
         trouble = nil
         saveDevices()
         sync()
@@ -659,6 +758,7 @@ final class PhoneCenter {
         for toast in toasts { if case .notice(let notice) = toast.kind, notice.hasPrefix(id + "\u{1}") { dropToast(toast.id) } }
         if let index = index(id) {
             devices[index].isPaired = false
+            devices[index].bluetooth = nil
             devices[index].battery = nil
             devices[index].signal = nil
             if !keepsLink, !isLooking {
@@ -774,6 +874,7 @@ final class PhoneCenter {
         var type: String
         var certificate: String
         var address: String?
+        var bluetooth: String?
     }
 
     private var devicesFile: URL { directory.appendingPathComponent("devices.json") }
@@ -783,12 +884,12 @@ final class PhoneCenter {
         for item in kept {
             guard PhoneWho.isValid(id: item.id), let certificate = Data(base64Encoded: item.certificate) else { continue }
             pins[item.id] = certificate
-            devices.append(PhoneDevice(id: item.id, name: item.name, type: item.type, isPaired: true, address: item.address))
+            devices.append(PhoneDevice(id: item.id, name: item.name, type: item.type, isPaired: true, address: item.address, bluetooth: item.bluetooth))
         }
     }
 
     private func saveDevices() {
-        let kept = devices.compactMap { device in pins[device.id].map { Kept(id: device.id, name: device.name, type: device.type, certificate: $0.base64EncodedString(), address: device.address) } }
+        let kept = devices.compactMap { device in pins[device.id].map { Kept(id: device.id, name: device.name, type: device.type, certificate: $0.base64EncodedString(), address: device.address, bluetooth: device.bluetooth) } }
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         if let data = try? JSONEncoder().encode(kept) {
             try? data.write(to: devicesFile, options: .atomic)
@@ -807,6 +908,10 @@ final class PhoneCenter {
             isLooking = true
             devices = [PhoneDevice(id: id, name: "하늘의 Galaxy", type: "phone", isPaired: false, isLinked: true, address: "192.168.0.24",
                                    pairing: words.contains("asked") ? .asked(code: "4F2A9C1E") : .none)]
+            if words.contains("blue") {
+                usesBluetooth = true
+                blueState = .on
+            }
             return
         }
         devices = [PhoneDevice(id: id, name: "하늘의 Galaxy", type: "phone", isPaired: true, isLinked: !words.contains("away"), address: "192.168.0.24",
@@ -832,6 +937,14 @@ final class PhoneCenter {
         if words.contains("cards") {
             cards.append(PhoneToast(id: "notice." + PhoneBook.id(device: id, key: "k1"), kind: .notice(PhoneBook.id(device: id, key: "k1")), until: nil))
             cards.append(PhoneToast(id: "alarm", kind: .word(symbol: "alarm.fill", title: "폰 알람", text: "하늘의 Galaxy에서 알람이 울리고 있어요"), until: nil))
+        }
+        if words.contains("blue") {
+            usesBluetooth = true
+            blueState = words.contains("blueask") ? .asking : words.contains("bluedenied") ? .denied : .on
+            if words.contains("bluelinked") {
+                devices[0].bluetooth = "aa-bb-cc-00-00-01"
+                devices[0].overBluetooth = true
+            }
         }
         if words.contains("quiet") { quietApps = ["카카오톡"] }
         if words.contains("hide") { hidesText = true }
@@ -863,8 +976,9 @@ final class PhoneCenter {
             case "ring": if let phone { ring(phone.id) }
             case "ping": if let phone { ping(phone.id) }
             case "refresh": refresh()
+            case "blue": setBluetooth(value != "off")
             case "state":
-                let people = devices.map { "\($0.name)[paired=\($0.isPaired) linked=\($0.isLinked) battery=\($0.battery.map { String($0.charge) } ?? "-") signal=\($0.signal.map { "\($0.kind)/\($0.bars)" } ?? "-") pairing=\($0.pairing)]" }
+                let people = devices.map { "\($0.name)[paired=\($0.isPaired) linked=\($0.isLinked) blue=\($0.overBluetooth) home=\($0.bluetooth ?? "-") battery=\($0.battery.map { String($0.charge) } ?? "-") signal=\($0.signal.map { "\($0.kind)/\($0.bars)" } ?? "-") pairing=\($0.pairing)]" }
                 trace?("state on=\(isOn) looking=\(isLooking) devices=\(people) notices=\(book.notices.map { "\($0.app)|\($0.summary)|reply=\($0.canReply)|actions=\($0.actions)|icon=\($0.iconHash.map { icons[$0] != nil } ?? false)" }) call=\(calls.current.map { "\($0.state) \($0.who) \($0.number) muted=\(ringerMuted)" } ?? "-") toasts=\(toasts.map(\.id)) trouble=\(trouble ?? "-")")
             default: trace?("unknown step \(step)")
             }

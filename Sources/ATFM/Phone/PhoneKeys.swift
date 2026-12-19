@@ -155,6 +155,30 @@ final class PhoneKeys {
 
     /// The eight characters both screens show while pairing: both public keys, the greater first, and the time the
     /// request was made, hashed. (A device that speaks the older version leaves the time out.)
+    // MARK: The certificate as text (Bluetooth: there is no TLS handshake to show it in, so each side says it)
+
+    var pem: String { Self.pem(certificate) }
+
+    static func pem(_ certificate: Data) -> String {
+        "-----BEGIN CERTIFICATE-----\n" + certificate.base64EncodedString(options: [.lineLength64Characters, .endLineWithLineFeed]) + "\n-----END CERTIFICATE-----\n"
+    }
+
+    /// The certificate out of its text form, however the lines are broken. nil: not one.
+    static func certificate(pem: String) -> Data? {
+        guard pem.utf8.count <= 16_384 else { return nil }
+        let letters = pem.replacingOccurrences(of: "-----BEGIN CERTIFICATE-----", with: "").replacingOccurrences(of: "-----END CERTIFICATE-----", with: "").filter { !$0.isWhitespace }
+        guard !letters.isEmpty, let data = Data(base64Encoded: letters), SecCertificateCreateWithData(nil, data as CFData) != nil else { return nil }
+        return data
+    }
+
+    /// The name a certificate is made out to — for a KDE Connect device, its id.
+    static func commonName(of certificate: Data) -> String? {
+        guard let parsed = SecCertificateCreateWithData(nil, certificate as CFData) else { return nil }
+        var name: CFString?
+        guard SecCertificateCopyCommonName(parsed, &name) == errSecSuccess else { return nil }
+        return name as String?
+    }
+
     static func verificationKey(_ one: Data, _ other: Data, timestamp: Int?) -> String {
         var data = one.lexicographicallyPrecedes(other) ? other + one : one + other
         if let timestamp { data.append(Data(String(timestamp).utf8)) }

@@ -829,8 +829,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// ATFM_DEBUG_PHONE, on scratch data only: made-up words for pictures ("fill", "call", "cards", "pairing", "setup",
-    /// "asked", "away", "quiet", "hide"; ATFM_DEBUG_PHONE_CARD=<png> keeps a picture of the cards), or with
-    /// ATFM_DEBUG_PHONE_PLAY=<steps> a run against a made-up phone on this Mac (ATFM_DEBUG_PHONE_NET names its ports).
+    /// "asked", "away", "quiet", "hide", "blue", "bluelinked"; ATFM_DEBUG_PHONE_CARD=<png> keeps a picture of the cards), or with
+    /// ATFM_DEBUG_PHONE_PLAY=<steps> a run against a made-up phone on this Mac (ATFM_DEBUG_PHONE_NET names its ports;
+    /// ATFM_DEBUG_PHONE_BLUE names the ports that stand in for Bluetooth).
     private func runPhoneDebug(_ phone: PhoneCenter, toasts: PhoneToastController) {
         let env = ProcessInfo.processInfo.environment
         guard PhoneCenter.scratch else { return }
