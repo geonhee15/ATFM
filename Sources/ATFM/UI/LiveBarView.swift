@@ -8,21 +8,31 @@ final class LiveBarState {
     var tallest: CGFloat = 420
 }
 
-/// The clear sheet the bar is drawn in: the bar hangs from its top, in the middle.
+/// How large the bar is drawn right now.
+private struct LiveBarSize: PreferenceKey {
+    static let defaultValue = CGSize.zero
+    static func reduce(value: inout CGSize, nextValue: () -> CGSize) { value = nextValue() }
+}
+
+/// What the bar's window holds: the bar, hanging from the top in the middle, at the size it wants to be. It
+/// tells the window that size, and the window makes itself no larger than that.
 struct LiveBarRoot: View {
     let state: LiveBarState
     let talk: LiveTalk
     let actions: LiveBarController
 
     var body: some View {
-        ZStack(alignment: .top) {
-            Color.clear
-            LiveBarView(talk: talk, actions: actions, tallest: state.tallest)
-                .scaleEffect(state.isShown ? 1 : 0.9, anchor: .top)
-                .offset(y: state.isShown ? 0 : -10)
-                .opacity(state.isShown ? 1 : 0)
-        }
-        .padding(LiveBarController.margin)
+        LiveBarView(talk: talk, actions: actions, tallest: state.tallest)
+            .fixedSize()
+            .background(GeometryReader { proxy in Color.clear.preference(key: LiveBarSize.self, value: proxy.size) })
+            .onPreferenceChange(LiveBarSize.self) { size in
+                MainActor.assumeIsolated { actions.viewSized(size) }
+            }
+            .scaleEffect(state.isShown ? 1 : 0.9, anchor: .top)
+            .offset(y: state.isShown ? 0 : -10)
+            .opacity(state.isShown ? 1 : 0)
+            .padding(LiveBarController.margin)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 }
 
@@ -63,7 +73,7 @@ struct LiveBarView: View {
         // The shadow only, cut out under the shape: it must not darken the glass.
         RoundedRectangle(cornerRadius: radius, style: .continuous)
             .fill(.black)
-            .shadow(color: .black.opacity(scheme == .dark ? 0.5 : 0.24), radius: 13, y: 5)
+            .shadow(color: .black.opacity(scheme == .dark ? 0.5 : 0.24), radius: 10, y: 4)
             .mask {
                 Rectangle().padding(-LiveBarController.margin)
                     .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).blendMode(.destinationOut))
