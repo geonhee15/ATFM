@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 
 /// ATFM_PROBE_ASSISTANT=live: the live bar — whose turn it is to talk, the few words answered on the Mac, tool
 /// calls handed over while an answer streams in, and whole turns against a made-up Mac and a model that answers
@@ -13,6 +14,27 @@ extension Probe {
         func check(_ name: String, _ ok: Bool, _ detail: @autoclosure () -> String = "") {
             if ok { passed += 1 } else { failed += 1 }
             print("  \(ok ? "ok  " : "FAIL") \(name)\(ok ? "" : "  — \(detail())")")
+        }
+
+        // MARK: What Swift cannot catch
+
+        print("live probe: Objective-C 예외")
+        do {
+            var ran = false
+            let through = ObjC.survives { ran = true }
+            check("예외 없이 끝난 일은 그대로 끝남", through && ran)
+            let none = NSArray()
+            check("Objective-C 예외를 잡음 (앱이 꺼지지 않음)", !ObjC.survives { _ = none.object(at: 3) })
+            // The call that ended the app: a tap that AVFAudio refuses. On a mixer of its own that is never started —
+            // no microphone, no sound.
+            let engine = AVAudioEngine(), mixer = AVAudioMixerNode()
+            engine.attach(mixer)
+            if let format = AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 1) {
+                let first = ObjC.survives { mixer.installTap(onBus: 0, bufferSize: 1024, format: format) { _, _ in } }
+                let second = ObjC.survives { mixer.installTap(onBus: 0, bufferSize: 1024, format: format) { _, _ in } }
+                mixer.removeTap(onBus: 0)
+                check("AVFAudio가 거절한 탭도 잡음", first && !second, "\(first) \(second)")
+            }
         }
 
         // MARK: Whose turn it is

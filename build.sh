@@ -41,10 +41,20 @@ if [[ -f "$CLT_INC/module.modulemap" && -f "$CLT_INC/bridging.modulemap" ]]; the
 fi
 EXTRA+=(-module-cache-path build/ModuleCache)
 
+# The few lines of Objective-C (Sources/ATFM/**/*.m): what Swift cannot do itself, such as catching an
+# Objective-C exception. Compiled on their own and linked in; Swift reaches them by name (@_silgen_name).
+OBJC=()
+mkdir -p build/objc
+for source in $(find Sources/ATFM -name '*.m' | sort); do
+  object="build/objc/$(basename "${source%.m}").o"
+  clang -fobjc-arc -O2 -target "${ARCH}-apple-macos14.0" -isysroot "$SDK" -c "$source" -o "$object"
+  OBJC+=("$object")
+done
+
 echo "▶ swiftc ($CONFIG, $ARCH)"
 swiftc "${OPT[@]}" -parse-as-library -swift-version 5 \
   -target "${ARCH}-apple-macos14.0" -sdk "$SDK" "${EXTRA[@]}" \
-  $(find Sources/ATFM -name '*.swift' | sort) \
+  $(find Sources/ATFM -name '*.swift' | sort) "${OBJC[@]}" \
   -o "build/$APP_NAME"
 
 # Now Playing bridge: a dylib that Apple's perl loads (see Sources/MediaRemoteBridge/Bridge.swift).

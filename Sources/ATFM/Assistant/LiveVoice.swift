@@ -295,7 +295,12 @@ enum VoiceState: Equatable {
 final class MicVoice: @unchecked Sendable {
     var onEvent: (@MainActor (VoiceEvent) -> Void)?
 
-    private let engine = AVAudioEngine()
+    private var engine = AVAudioEngine()
+    /// The Mac's own microphone could not be tapped after choosing it by hand: the system's input is used as it is.
+    private var plain = false
+    private var reopening: DispatchWorkItem?
+    /// When the engine last had to be set up again, to stop if that never ends.
+    private var reopened: [Date] = []
     private let queue = DispatchQueue(label: "com.geonhee.atfm.live.voice", qos: .userInitiated)
     private var turns = VoiceTurns()
     private var writer: SpeechWriter?
@@ -333,12 +338,13 @@ final class MicVoice: @unchecked Sendable {
             writer.stop()
             return .failed("마이크를 켜지 못했어요")
         }
-        // Headphones plugged in, the lid closed: the engine stops itself and has to be set up again.
-        observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
+        // Headphones plugged in, the lid closed, another microphone chosen: the engine stops itself and has to be
+        // set up again. (Choosing the Mac's own microphone in `open` does this once, too.)
+        observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: nil, queue: nil) { [weak self] note in
+            let changed = note.object as AnyObject?
             self?.queue.async {
-                guard let self, self.running else { return }
-                self.close()
-                if !self.open() { self.tell(.failed("마이크가 바뀌면서 끊겼어요")) }
+                guard let self, self.running, changed === self.engine else { return }
+                self.reopenSoon()
             }
         }
         return .on
@@ -348,6 +354,9 @@ final class MicVoice: @unchecked Sendable {
         if let observer { NotificationCenter.default.removeObserver(observer) }
         observer = nil
         queue.sync {
+            reopening?.cancel()
+            reopening = nil
+            reopened = []
             close()
             running = false
             writer?.stop()
@@ -376,29 +385,112 @@ final class MicVoice: @unchecked Sendable {
     // MARK: On the queue
 
     private func open() -> Bool {
+        if listen(builtIn: !plain) {
+            running = true
+            return true
+        }
+        guard !plain else { return false }
+        // Choosing the microphone by hand left this engine in a state it cannot listen in: a new one, with the
+        // system's input as it is.
+        plain = true
+        engine.inputNode.removeTap(onBus: 0)
+        if engine.isRunning { engine.stop() }
+        engine = AVAudioEngine()
+        guard listen(builtIn: false) else { return false }
+        running = true
+        return true
+    }
+
+    /// Taps the microphone and starts the engine.
+    ///
+    /// AVFAudio reports what it does not like here — a tap in another format than the microphone's, a second tap on
+    /// a bus — as an Objective-C exception, which ends the app unless it is caught. Hence `ObjC.survives`.
+    private func listen(builtIn: Bool) -> Bool {
+        let engine = engine
         let input = engine.inputNode
-        Self.preferBuiltIn(input)
-        let format = input.outputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0 else { return false }
-        input.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buffer, _ in
+        input.removeTap(onBus: 0)
+        if builtIn { Self.preferBuiltIn(input) }
+        // What the microphone delivers now. The node's own output format can still be that of the microphone it had
+        // a moment ago (44.1 kHz of one, 48 kHz of the other): a tap asked for in that one is the exception above.
+        let hardware = input.inputFormat(forBus: 0)
+        guard hardware.sampleRate > 0, hardware.channelCount > 0 else {
+            NSLog("ATFM live voice: no microphone format (%.0f Hz, %d ch)", hardware.sampleRate, Int(hardware.channelCount))
+            return false
+        }
+        let tap: AVAudioNodeTapBlock = { [weak self] buffer, _ in
             // The engine takes its buffer back after this call: what goes on to the queue is a copy.
             guard let self, let copy = Self.copy(buffer) else { return }
             self.queue.async { self.process(copy) }
         }
-        engine.prepare()
-        do {
-            try engine.start()
-            running = true
-            return true
-        } catch {
+        var tapped = ObjC.survives { input.installTap(onBus: 0, bufferSize: 2048, format: hardware, block: tap) }
+        if !tapped {
+            // Left to the engine, then: it takes the format the node has.
             input.removeTap(onBus: 0)
-            return false
+            tapped = ObjC.survives { input.installTap(onBus: 0, bufferSize: 2048, format: nil, block: tap) }
         }
+        var started = false
+        if tapped {
+            ObjC.survives {
+                engine.prepare()
+                started = (try? engine.start()) != nil
+            }
+        }
+        NSLog("ATFM live voice: microphone %.0f Hz, %d ch — built-in chosen %d, tapped %d, started %d", hardware.sampleRate, Int(hardware.channelCount),
+              builtIn ? 1 : 0, tapped ? 1 : 0, started ? 1 : 0)
+        if !started { input.removeTap(onBus: 0) }
+        return started
     }
 
     private func close() {
         engine.inputNode.removeTap(onBus: 0)
         if engine.isRunning { engine.stop() }
+    }
+
+    /// The engine stopped because the sound hardware changed. Several of these come in a row; it is set up again
+    /// once they are over — and not for ever: something that changes the hardware again every time would never end.
+    private func reopenSoon() {
+        reopening?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.running else { return }
+            self.reopening = nil
+            self.reopen(attempt: 0)
+        }
+        reopening = work
+        queue.asyncAfter(deadline: .now() + 0.25, execute: work)
+    }
+
+    private func reopen(attempt: Int) {
+        guard running else { return }
+        let now = Date()
+        reopened = reopened.filter { now.timeIntervalSince($0) < 10 } + [now]
+        close()
+        guard reopened.count <= 6 else {
+            NSLog("ATFM live voice: the sound hardware keeps changing, giving up")
+            return giveUp("마이크가 자꾸 바뀌어서 듣기를 멈췄어요")
+        }
+        if open() { return }
+        // In the middle of a change the microphone may have no format yet.
+        guard attempt < 3 else { return giveUp("마이크가 바뀌면서 끊겼어요") }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.reopening = nil
+            self.reopen(attempt: attempt + 1)
+        }
+        reopening = work
+        queue.asyncAfter(deadline: .now() + 0.4, execute: work)
+    }
+
+    /// Nothing is heard any more until listening is started again.
+    private func giveUp(_ words: String) {
+        running = false
+        reopening?.cancel()
+        reopening = nil
+        writer?.stop()
+        writer = nil
+        turns.reset()
+        recent = []
+        recentSeconds = 0
+        tell(.failed(words))
     }
 
     private func process(_ buffer: AVAudioPCMBuffer) {
