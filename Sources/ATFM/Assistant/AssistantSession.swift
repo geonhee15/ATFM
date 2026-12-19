@@ -215,9 +215,11 @@ final class AssistantSession {
         bubbles = [Bubble(role: .note, text: situation.isEmpty ? "도움을 시작했어" : "\(verdict == .right ? "" : "처음 짐작: ")\(situation)")]
         if verdict != .right || !spoken.isEmpty || !words.bubble.pieces.isEmpty { bubbles.append(words.bubble) }
         center.sessionMoved()
+        // What the Mac was playing in the last minute and a half, when the ear is on: "방금 뭐라고 했어?" needs it.
+        let heard = center.heardReport(seconds: 90, limit: 1800)
         func open() {
             let text = AssistantPrompt.helpOpening(scene: scene, situation: situation, verdict: verdict, words: spoken,
-                                                   asked: asked, now: Date(), hasPicture: picture != nil)
+                                                   asked: asked, now: Date(), hasPicture: picture != nil, heard: heard)
             messages = [["role": "user", "content": (picture.map { [$0.block] } ?? []) + [["type": "text", "text": text]] + words.attached]]
         }
         open()
@@ -390,6 +392,11 @@ final class AssistantSession {
             } catch {
                 return refuse("화면을 찍지 못함 (화면 기록 권한이 없을 수 있음). 사용자에게 말로 물어볼 것")
             }
+        case "listen":
+            activity = "들은 것 떠올리는 중"
+            let seconds = (call.input["seconds"] as? NSNumber)?.doubleValue ?? 60
+            guard center.isWatching, center.listens else { return say("들은 것이 없음: 상시 감시의 \"나오는 소리도 듣기\"가 꺼져 있음. 켜 두면 그때부터 들을 수 있다고 알려 줄 것") }
+            return say(center.heardReport(seconds: seconds) ?? "지난 \(Int(min(max(seconds, 10), 300)))초 동안 들린 소리가 없음")
         case "search_notes":
             activity = "기억 찾아보는 중"
             return say(center.memory.search(text("query")))

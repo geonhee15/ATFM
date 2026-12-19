@@ -133,18 +133,127 @@ struct AssistantView: View {
             }
             if case .trouble = center.rest { Button("다시 시도") { center.tryAgain() }.controlSize(.small) }
             Divider().opacity(0.5)
-            HStack {
-                Text("훑어보는 간격").font(.system(size: 12))
-                Spacer()
-                Picker("", selection: $center.pace) { ForEach(LookPace.allCases) { Text($0.title).tag($0) } }
-                    .labelsHidden().fixedSize().controlSize(.small)
+            settingRow("보는 방식") {
+                Picker("", selection: $center.style) { ForEach(WatchStyle.allCases) { Text($0.title).tag($0) } }
+                    .pickerStyle(.segmented).labelsHidden().fixedSize().controlSize(.small)
+            }
+            if center.style == .live {
+                settingRow("Claude에게 보여 주는 간격") {
+                    Picker("", selection: $center.feedPace) { ForEach(FeedPace.allCases) { Text($0.title).tag($0) } }
+                        .labelsHidden().fixedSize().controlSize(.small)
+                }
+                settingRow("지켜보는 모델") {
+                    Picker("", selection: $center.watcher) { ForEach(AssistantModel.watchers, id: \.self) { Text($0.title).tag($0) } }
+                        .labelsHidden().fixedSize().controlSize(.small)
+                }
+            } else {
+                settingRow("훑어보는 간격") {
+                    Picker("", selection: $center.pace) { ForEach(LookPace.allCases) { Text($0.title).tag($0) } }
+                        .labelsHidden().fixedSize().controlSize(.small)
+                }
             }
             Toggle("1시간 동안 조용하면 저절로 끄기", isOn: $center.offAfterHour).font(.system(size: 12)).toggleStyle(.checkbox)
-            Text("켜 두면 화면 사진이 Claude(Anthropic)에게 가요. 사진은 맥에 저장하지 않고, 화면이 그대로면 보내지 않아요.")
+            Text(center.style == .live
+                 ? "화면은 맥 안에서 끊김 없이 지켜보고, 달라진 장면만 간격을 두고 Claude(Anthropic)에게 보내요. 화면이 그대로면 아무것도 보내지 않고, 사진은 맥에 저장하지 않아요. \(center.watcher == .haiku ? "Haiku가 지켜보다가 도울 일 같으면 Sonnet이 한 번 더 확인하고 말을 걸어요." : "Sonnet이 직접 지켜봐요. Haiku보다 20배쯤 비싸요.")"
+                 : "켜 두면 화면 사진이 Claude(Anthropic)에게 가요. 사진은 맥에 저장하지 않고, 화면이 그대로면 보내지 않아요.")
                 .font(.system(size: 10.5)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
+            Divider().opacity(0.5)
+            earRows
         }
         .padding(14)
         .card()
+    }
+
+    private func settingRow(_ title: String, @ViewBuilder control: () -> some View) -> some View {
+        HStack {
+            Text(title).font(.system(size: 12))
+            Spacer()
+            control()
+        }
+    }
+
+    // MARK: Listening
+
+    @ViewBuilder private var earRows: some View {
+        HStack(spacing: 8) {
+            Image(systemName: center.listens ? "ear.fill" : "ear").font(.system(size: 13)).foregroundStyle(center.listens && center.isWatching ? Theme.accent : Color.secondary).frame(width: 18)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("나오는 소리도 듣기").font(.system(size: 12))
+                Text(earLine).font(.system(size: 10.5)).foregroundStyle(earIsBad ? Color.orange : Color.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 6)
+            Toggle("", isOn: $center.listens).toggleStyle(.switch).labelsHidden().controlSize(.small)
+        }
+        if center.listens {
+            HStack(spacing: 8) {
+                Toggle("말을 받아 적기", isOn: $center.writesWords).font(.system(size: 12)).toggleStyle(.checkbox)
+                Spacer()
+                if center.writesWords {
+                    Picker("", selection: $center.earLanguage) { ForEach(EarLanguage.allCases) { Text($0.title).tag($0) } }
+                        .labelsHidden().fixedSize().controlSize(.small)
+                }
+            }
+            if center.writesWords, center.isWatching {
+                switch center.live.speech {
+                case .missing:
+                    HStack(spacing: 8) {
+                        Text("\(center.earLanguage.title) 음성 인식 모델이 이 맥에 없어요.").font(.system(size: 11)).foregroundStyle(.orange)
+                        Spacer()
+                        Button("받기") { center.live.installLanguage() }.controlSize(.small)
+                    }
+                case .downloading(let done):
+                    HStack(spacing: 8) {
+                        ProgressView(value: done).controlSize(.small)
+                        Text("모델 받는 중 \(Int(done * 100))%").font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary)
+                    }
+                case .failed(let words):
+                    HStack(spacing: 8) {
+                        Text(words).font(.system(size: 11)).foregroundStyle(.orange)
+                        Spacer()
+                        Button("다시") { center.live.installLanguage() }.controlSize(.small)
+                    }
+                default: EmptyView()
+                }
+            }
+            if center.isWatching, !center.live.lastWords.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(center.live.lastWords) { line in
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Text(AssistantMemory.clock(line.at)).font(.system(size: 10)).monospacedDigit().foregroundStyle(.tertiary)
+                            Text(line.text).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(8)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.05)))
+            }
+            Text("소리 자체는 어디에도 보내거나 저장하지 않아요. 맥 안에서 소리의 종류를 알아내고 말을 글로 옮겨서, 그 글만 화면과 함께 Claude에게 가요. 다른 앱이 마이크를 쓰는 동안(통화 · 회의 · 녹음)과 안 보는 앱이 소리를 내는 동안은 듣지 않아요.")
+                .font(.system(size: 10.5)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private var earIsBad: Bool {
+        guard center.listens, center.isWatching else { return false }
+        if case .failed = center.live.speech { return center.writesWords }
+        return center.writesWords && (center.live.speech == .missing || center.live.speech == .unsupported)
+    }
+
+    private var earLine: String {
+        guard center.listens else { return "꺼져 있어요. 켜면 영상 · 강의 · 음악에서 나오는 소리도 함께 알아들어요" }
+        guard center.isWatching else { return "상시 감시를 켜면 함께 들어요" }
+        if let paused = center.live.earPaused { return paused }
+        if !center.live.isRunning { return "쉬는 중" }
+        var tail = ""
+        if center.writesWords {
+            switch center.live.speech {
+            case .old: tail = " · 말 받아 적기는 macOS 26부터 돼요"
+            case .unsupported: tail = " · \(center.earLanguage.title)는 이 맥에서 받아 적지 못해요"
+            case .missing: tail = " · 받아 적을 모델이 없어요"
+            default: break
+            }
+        }
+        return (center.live.hearingNow.map { "듣는 중 · \($0)" } ?? "듣는 중 · 지금은 조용함") + tail
     }
 
     private var statusIsBad: Bool {
@@ -162,14 +271,15 @@ struct AssistantView: View {
         case .away: return "자리를 비운 것 같아서 쉬는 중"
         case .locked: return "화면이 잠겨 있어서 쉬는 중"
         case .secret: return "비밀번호를 입력하는 중이라 안 봐요"
-        case .privateWindow: return "시크릿 창이라 안 봐요"
+        case .privateWindow: return "시크릿 창이 떠 있어서 안 봐요"
         case .hidden(let name): return "\(name)은(는) 안 보는 앱이라 쉬는 중"
         case .limit: return "오늘 한도(\(DayLimit.title(center.dayLimit)))를 다 써서 내일까지 쉬어요"
         case .noKey: return "Claude API 키가 없어요"
         case .notAllowed: return "화면 기록 권한이 없어서 볼 수 없어요"
         case .trouble(let words, let until): return "\(words) (\(AssistantMemory.clock(until))에 다시 해 봐요)"
         case nil:
-            if center.isLooking { return "화면 보는 중…" }
+            if center.isLooking { return center.style == .live ? "달라진 화면을 Claude에게 보여 주는 중…" : "화면 보는 중…" }
+            if center.style == .live { return center.lastLook.map { "실시간으로 지켜보는 중 · 마지막으로 보여 준 때 \(AssistantMemory.clock($0))" } ?? "실시간으로 지켜보는 중" }
             return center.lastLook.map { "조용히 지켜보는 중 · 마지막으로 본 때 \(AssistantMemory.clock($0))" } ?? "조용히 지켜보는 중"
         }
     }
@@ -449,14 +559,15 @@ struct AssistantView: View {
                 Text(String(format: "이번 달 $%.2f", center.spentThisMonth)).font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary)
             }
             if center.dayLimit > 0 { UsageBar(fraction: today.watching / center.dayLimit, color: Theme.accent, height: 6) }
-            Text(String(format: "오늘 지켜보기 $%.2f (%d번 봄) · 돕기 $%.2f", today.watching, today.looks, today.helping)).font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary)
+            Text(String(format: "오늘 지켜보기 $%.2f (%d번 보여 줌) · 돕기 $%.2f", today.watching, today.looks, today.helping)).font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary)
             HStack {
                 Text("지켜보기 한도").font(.system(size: 12))
                 Spacer()
                 Picker("", selection: $center.dayLimit) { ForEach(DayLimit.choices, id: \.self) { Text(DayLimit.title($0)).tag($0) } }
                     .labelsHidden().fixedSize().controlSize(.small)
             }
-            Text("한도에 닿으면 감시만 쉬고, 직접 부르는 도움은 계속 돼요.").font(.system(size: 10.5)).foregroundStyle(.tertiary)
+            Text("한도에 닿으면 감시만 쉬고, 직접 부르는 도움은 계속 돼요. 실시간으로 볼 때는 한도의 절반을 쓰면 보여 주는 간격이 2배, 80%를 쓰면 4배로 늘어나요.")
+                .font(.system(size: 10.5)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
         }
         .padding(14)
         .card()
@@ -474,7 +585,7 @@ struct AssistantView: View {
                 }
                 .menuStyle(.button).controlSize(.small).fixedSize()
             }
-            Text("이 앱이 앞에 있으면 보지 않고, 뒤에 있어도 사진에서 빼요. 암호 앱과 시크릿 창은 항상 빠져요.")
+            Text("이 앱이 앞에 있으면 보지 않고, 뒤에 있어도 화면과 소리에서 빼요. 암호 앱은 항상 빠지고, 시크릿 창이 화면에 떠 있는 동안은 아예 보지 않아요.")
                 .font(.system(size: 10.5)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
             FlowRow(spacing: 6) {
                 ForEach(center.hiddenApps) { app in

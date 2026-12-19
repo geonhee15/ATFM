@@ -194,9 +194,9 @@ enum AssistantAPI {
             "model": call.model.rawValue, "max_tokens": call.maxTokens, "stream": true,
             "thinking": ["type": "adaptive"], "output_config": output,
             "system": [system], "messages": call.messages,
-            // A request one model's safety filter declines is handed to another within the same call.
-            "fallbacks": "default",
         ]
+        // A request one model's safety filter declines is handed to another within the same call.
+        if call.model.hasFallback { body["fallbacks"] = "default" }
         if !call.tools.isEmpty {
             body["tools"] = call.tools
             if call.caches { body["cache_control"] = ["type": "ephemeral"] }      // a conversation: cache up to its end
@@ -210,7 +210,7 @@ enum AssistantAPI {
         http.setValue("application/json", forHTTPHeaderField: "Content-Type")
         http.setValue(call.apiKey, forHTTPHeaderField: "x-api-key")
         http.setValue(ClaudeAPI.version, forHTTPHeaderField: "anthropic-version")
-        http.setValue(ClaudeAPI.fallbackBeta, forHTTPHeaderField: "anthropic-beta")
+        if call.model.hasFallback { http.setValue(ClaudeAPI.fallbackBeta, forHTTPHeaderField: "anthropic-beta") }
         http.httpBody = try JSONSerialization.data(withJSONObject: body(call))
         return http
     }

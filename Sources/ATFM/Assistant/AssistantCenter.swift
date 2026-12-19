@@ -5,9 +5,11 @@ import Observation
 /// ⌘F1 is pressed. It keeps a diary of what it sees, learns from "응" and "아니" when to offer, and looks after
 /// what all of this costs.
 ///
-/// Watching costs nothing by itself: a timer asks the system how long ago a key was touched. Only when
-/// `WatchSense` finds a moment worth a look is one picture taken, and only a picture that differs from the
-/// last one is sent.
+/// There are two ways to watch. "실시간" (`WatchStyle.live`): the screen — and, when asked for, what is playing —
+/// comes in without a break through `LiveWatch`; that part runs on the Mac alone and costs no money. Claude is
+/// shown only what changed, once it has settled (`FeedMind`), by the cheapest model; before the user is
+/// disturbed a stronger one looks again. "가끔 한 장" (`WatchStyle.photo`): a timer asks the system how long ago
+/// a key was touched, and only when `WatchSense` finds a moment worth a look is one picture taken.
 @MainActor
 @Observable
 final class AssistantCenter {
@@ -34,6 +36,16 @@ final class AssistantCenter {
     // Settings
     private(set) var isWatching = false
     var pace: LookPace { didSet { keep(pace.rawValue, "assistantPace"); sense.pace = pace.seconds } }
+    var style: WatchStyle { didSet { keep(style.rawValue, "assistantStyle"); if style != oldValue { styleChanged() } } }
+    /// The least time between two looks at the live feed.
+    var feedPace: FeedPace { didSet { keep(feedPace.rawValue, "assistantFeedPace") } }
+    /// Who watches the live feed.
+    var watcher: AssistantModel { didSet { keep(watcher.rawValue, "assistantWatcher") } }
+    /// Also listen to what the Mac is playing.
+    var listens: Bool { didSet { keep(listens, "assistantListens"); if listens != oldValue { styleChanged() } } }
+    /// Write down what is said in it.
+    var writesWords: Bool { didSet { keep(writesWords, "assistantWritesWords"); live.setEar(writes: writesWords, language: earLanguage, hidden: hiddenIDs) } }
+    var earLanguage: EarLanguage { didSet { keep(earLanguage.rawValue, "assistantEarLanguage"); live.setEar(writes: writesWords, language: earLanguage, hidden: hiddenIDs) } }
     /// Dollars a day for watching and tidying. Help the user asks for is never held back.
     var dayLimit: Double { didSet { keep(dayLimit, "assistantDayLimit") } }
     /// Switch off by itself after an hour without a touch.
@@ -55,6 +67,8 @@ final class AssistantCenter {
     private(set) var lacksAccessibility = false
 
     let memory: AssistantMemory
+    /// The feed, the ear, and what of them is worth showing.
+    let live = LiveWatch()
 
     // Lent by the rest of ATFM
     @ObservationIgnored var key: () -> String = { "" }
@@ -77,6 +91,12 @@ final class AssistantCenter {
     private static let beat: TimeInterval = {
         scratch ? ProcessInfo.processInfo.environment["ATFM_DEBUG_ASSISTANT_BEAT"].flatMap(Double.init) ?? 10 : 10
     }()
+    /// How soon after a frame of the live feed the next beat comes: time for the change to settle.
+    private static let liveBeat: TimeInterval = 1.5
+    /// Hands off this long is "nobody there" even while a film plays.
+    static let awayForSure: TimeInterval = 1800
+    /// A made-up run may set its own pace (seconds).
+    private static let debugGap: TimeInterval? = scratch ? ProcessInfo.processInfo.environment["ATFM_DEBUG_ASSISTANT_GAP"].flatMap(Double.init) : nil
 
     @ObservationIgnored private let directory: URL
     @ObservationIgnored private var sense = WatchSense()
@@ -92,6 +112,14 @@ final class AssistantCenter {
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
     @ObservationIgnored private var lastTidy = Date.distantPast
     @ObservationIgnored private var started = false
+    /// What Claude said it saw the last few times; goes back with the next look.
+    @ObservationIgnored private var seen: [(at: Date, text: String)] = []
+    /// The stronger model is not asked to look again before this: a watcher that raises its hand at everything
+    /// must not cost a second opinion every few seconds.
+    @ObservationIgnored private var confirmAfter = Date.distantPast
+    @ObservationIgnored private var feedStarting = false
+    @ObservationIgnored private var feedRetryAt = Date.distantPast
+    @ObservationIgnored private var offDisplayBeats = 0
 
     private struct Saved: Codable { var policy: HelpPolicy; var offers: [HelpOffer] }
 
@@ -102,9 +130,18 @@ final class AssistantCenter {
         pace = (real ? LookPace(rawValue: defaults.integer(forKey: "assistantPace")) : nil) ?? .standard
         dayLimit = (real ? defaults.object(forKey: "assistantDayLimit") as? Double : nil) ?? DayLimit.standard
         offAfterHour = (real ? defaults.object(forKey: "assistantOffAfterHour") as? Bool : nil) ?? true
+        let environment = ProcessInfo.processInfo.environment
+        style = (real ? defaults.string(forKey: "assistantStyle") : environment["ATFM_DEBUG_ASSISTANT_STYLE"]).flatMap { WatchStyle(rawValue: $0) } ?? .live
+        feedPace = (real ? FeedPace(rawValue: defaults.integer(forKey: "assistantFeedPace")) : nil) ?? .standard
+        watcher = (real ? defaults.string(forKey: "assistantWatcher") : environment["ATFM_DEBUG_ASSISTANT_WATCHER"]).flatMap { AssistantModel(rawValue: $0) }.flatMap { AssistantModel.watchers.contains($0) ? $0 : nil } ?? .haiku
+        listens = (real ? defaults.object(forKey: "assistantListens") as? Bool : nil) ?? true
+        writesWords = (real ? defaults.object(forKey: "assistantWritesWords") as? Bool : nil) ?? true
+        earLanguage = (real ? defaults.string(forKey: "assistantEarLanguage").flatMap { EarLanguage(rawValue: $0) } : nil) ?? .standard
         let stored = real ? defaults.data(forKey: "assistantHiddenApps").flatMap { try? JSONDecoder().decode([HiddenApp].self, from: $0) } : nil
         hiddenApps = stored ?? ScreenEye.hiddenAtFirst.map { HiddenApp(id: $0.id, name: $0.name) }
         sense.pace = pace.seconds
+        live.onFrame = { [weak self] in self?.frameArrived() }
+        live.onStop = { [weak self] byUser in self?.feedEnded(byUser) }
         if let data = try? Data(contentsOf: stateURL), let saved = try? Self.decoder.decode(Saved.self, from: data) {
             policy = saved.policy
             offers = saved.offers
@@ -124,6 +161,12 @@ final class AssistantCenter {
         return spent.reduce(0) { $0 + ($1.key.hasPrefix(month) ? $1.value.total : 0) }
     }
     private var isOverLimit: Bool { dayLimit > 0 && spentToday.watching >= dayLimit }
+    /// The least time between two looks at the live feed right now: the pace, stretched as the day's money runs out.
+    var gap: TimeInterval { Self.debugGap ?? FeedPace.gap(feedPace, used: dayLimit > 0 ? spentToday.watching / dayLimit : 0) }
+    /// What the Mac was playing in the last seconds, as text. Nil when nothing was heard (or nobody listens).
+    func heardReport(seconds: TimeInterval, limit: Int = 2400) -> String? {
+        isWatching && listens ? live.report(seconds: min(max(seconds, 10), EarTimeline.keeps), limit: limit) : nil
+    }
 
     func appName(_ id: String) -> String { offers.last { $0.signal.app == id }?.signal.appName ?? id }
 
@@ -141,7 +184,16 @@ final class AssistantCenter {
             })
         }
         watch(NSWorkspace.didActivateApplicationNotification) { if $0.isWatching { $0.sense.switchedApp(at: Date()) } }
-        watch(NSWorkspace.screensDidSleepNotification) { $0.displaysAsleep = true }
+        // An app that is not to be seen was opened after the feed began: the feed has to be told to leave it out.
+        observers.append(center.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] note in
+            let id = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier ?? ""
+            MainActor.assumeIsolated {
+                guard let self, self.live.isRunning, ScreenEye.alwaysHidden.contains(id) || self.hiddenIDs.contains(id) else { return }
+                self.live.refilter(hidden: self.hiddenIDs)
+            }
+        })
+        // Runs on made-up data go by their script, not by what the real display happens to do meanwhile.
+        watch(NSWorkspace.screensDidSleepNotification) { $0.displaysAsleep = !Self.scratch }
         watch(NSWorkspace.screensDidWakeNotification) { $0.displaysAsleep = false }
         if !Self.scratch, UserDefaults.standard.bool(forKey: "assistantWatching") { setWatching(true, told: false) }
     }
@@ -152,6 +204,7 @@ final class AssistantCenter {
         job?.cancel()
         tidyJob?.cancel()
         session?.close()
+        live.stop()
         for token in observers { NSWorkspace.shared.notificationCenter.removeObserver(token) }
         observers = []
     }
@@ -172,9 +225,12 @@ final class AssistantCenter {
         trace?("watching \(on ? "on" : "off")")
         if on {
             sense.begin(at: Date())
+            live.mind.begin(at: Date(), gap: gap)
+            seen = []
+            feedRetryAt = .distantPast
             lastTouch = Date()
             lastPrint = nil
-            beat(after: Self.beat)
+            beat(after: style == .live ? 0.4 : Self.beat)
             if told {
                 if ScreenEye.isAllowed { notify?("상시 감시를 켰어요", "eye") } else { notify?("화면 기록 권한이 없어서 아직 볼 수 없어요 · ATFM Assistant 탭을 열어 주세요", "eye.trianglebadge.exclamationmark") }
             }
@@ -185,6 +241,7 @@ final class AssistantCenter {
             job?.cancel()
             job = nil
             isLooking = false
+            live.stop()
             if session?.stage == .offer { withdrawOffer() }
             if told { notify?("상시 감시를 껐어요", "eye.slash") }
             tidyIfDue()
@@ -195,11 +252,26 @@ final class AssistantCenter {
         guard !hiddenApps.contains(where: { $0.id == app.id }) else { return }
         hiddenApps.append(app)
         if let data = try? JSONEncoder().encode(hiddenApps) { keep(data, "assistantHiddenApps") }
+        live.refilter(hidden: hiddenIDs)
     }
 
     func unhide(_ id: String) {
         hiddenApps.removeAll { $0.id == id }
         if let data = try? JSONEncoder().encode(hiddenApps) { keep(data, "assistantHiddenApps") }
+        live.refilter(hidden: hiddenIDs)
+    }
+
+    /// The way of watching, or whether to listen, changed while watching: the feed starts over.
+    private func styleChanged() {
+        guard isWatching else { return }
+        job?.cancel()
+        job = nil
+        isLooking = false
+        live.stop()
+        live.mind.begin(at: Date(), gap: gap)
+        seen = []
+        feedRetryAt = .distantPast
+        beat(after: 0.3)
     }
 
     // MARK: The heartbeat
@@ -234,16 +306,39 @@ final class AssistantCenter {
         let scene = ScreenEye.scene()
         let reason = restReason(scene: scene, idle: idle, at: now)
         setRest(reason)
-        defer { if isWatching { beat(after: reason == .away || reason == .locked ? Self.beat * 3 : Self.beat) } }
+        steerFeed(reason, at: now)
+        live.publishHearing(at: now)
+        defer { if isWatching { beat(after: pause(reason, at: Date())) } }
         // While a card is up the user is being looked after already.
-        guard reason == nil, session == nil, !isLooking, let trigger = sense.reason(at: now, idle: idle) else { return }
-        look(trigger, scene: scene, idle: idle)
+        guard reason == nil, session == nil, !isLooking else { return }
+        if style == .photo {
+            if let trigger = sense.reason(at: now, idle: idle) { look(trigger, scene: scene, idle: idle) }
+        } else if let trigger = liveReason(at: now, idle: idle) {
+            glance(trigger, scene: scene, idle: idle)
+        }
+    }
+
+    /// Until the next beat.
+    private func pause(_ reason: Rest?, at now: Date) -> TimeInterval {
+        if reason == .away || reason == .locked { return Self.beat * 3 }
+        guard style == .live, reason == nil, session == nil, live.isRunning, live.mind.pending.share >= FeedMind.drip else { return Self.beat }
+        // Something is waiting to be shown: back when it may be, and then often enough to catch it settling.
+        let since = live.mind.lastGlance.map { now.timeIntervalSince($0) } ?? .infinity
+        let left = live.mind.wait(gap: gap, at: now) - since
+        return min(Self.beat, max(Self.liveBeat, left + 0.2))
+    }
+
+    /// Nobody there? With the live feed a film or a lecture counts as somebody watching — for half an hour.
+    private func isAway(idle: TimeInterval, at now: Date) -> Bool {
+        guard WatchSense.isAway(idle: idle) else { return false }
+        guard style == .live, idle < Self.awayForSure else { return true }
+        return !(live.mind.moved(within: 60, at: now) || live.timeline.sounded(within: 60, at: now))
     }
 
     private func restReason(scene: ScreenScene, idle: TimeInterval, at now: Date) -> Rest? {
         if displaysAsleep || (!Self.scratch && StatusTicker.screenIsLocked) { return .locked }
         if !hasKey { return .noKey }
-        if WatchSense.isAway(idle: idle) { return .away }
+        if isAway(idle: idle, at: now) { return .away }
         if isOverLimit { return .limit }
         if case .trouble(_, let until) = rest, now < until { return rest }
         if !ScreenEye.isAllowed { return .notAllowed }
@@ -287,20 +382,205 @@ final class AssistantCenter {
         }
     }
 
+    // MARK: The live feed
+
+    /// A frame came in: the next beat comes soon enough to show it once it has settled.
+    private func frameArrived() {
+        guard isWatching, style == .live, rest == nil, !isLooking, let timer else { return }
+        let wanted = pause(nil, at: Date())
+        if timer.fireDate.timeIntervalSinceNow > wanted + 0.3 { beat(after: wanted) }
+    }
+
+    /// The feed runs while there is something to watch or to listen to, and takes nothing in while it must not.
+    private func steerFeed(_ reason: Rest?, at now: Date) {
+        var wanted = isWatching && (style == .live || listens)
+        var gate = false
+        switch reason {
+        case .locked, .noKey, .notAllowed, .limit: wanted = false
+        case .secret, .privateWindow, .hidden: gate = true
+        default: break
+        }
+        guard wanted else { return live.stop() }
+        live.setGate(gate, at: now)
+        if !live.isRunning {
+            guard !feedStarting, now >= feedRetryAt else { return }
+            feedStarting = true
+            trace?("feed start")
+            Task { [weak self] in
+                guard let self else { return }
+                do {
+                    try await self.live.start(hidden: self.hiddenIDs, video: self.style == .live, listens: self.listens, writes: self.writesWords, language: self.earLanguage)
+                } catch {
+                    self.feedRetryAt = Date().addingTimeInterval(60)
+                    self.trace?("feed failed")
+                    if case ScreenEyeError.notAllowed = error { self.setRest(.notAllowed) } else if self.style == .live { self.setRest(.trouble("화면을 받아 오지 못했어요", until: self.feedRetryAt)) }
+                }
+                self.feedStarting = false
+                if !self.isWatching { self.live.stop() }
+            }
+        } else if !Self.scratch, style == .live {
+            // The pointer has been on another display for two beats: the feed follows it.
+            offDisplayBeats = LiveFeed.displayUnderPointer() == live.displayID ? 0 : offDisplayBeats + 1
+            if offDisplayBeats >= 2 {
+                offDisplayBeats = 0
+                live.refilter(hidden: hiddenIDs)
+            }
+        }
+    }
+
+    private func feedEnded(_ byUser: Bool) {
+        trace?("feed ended byUser=\(byUser)")
+        guard isWatching else { return }
+        if byUser {
+            setWatching(false, told: false)
+            notify?("화면 공유를 멈춰서 상시 감시를 껐어요", "eye.slash")
+        } else {
+            feedRetryAt = Date().addingTimeInterval(20)
+        }
+    }
+
+    /// Why to show Claude the feed now, if at all.
+    private func liveReason(at now: Date, idle: TimeInterval) -> LookTrigger? {
+        guard live.isRunning else { return nil }
+        if let trigger = sense.reason(at: now, idle: idle), trigger != .routine { return live.latest == nil ? nil : trigger }
+        if live.mind.due(at: now, gap: gap) { return .routine }
+        // Sound while the screen stands still: a lecture behind another window, a podcast.
+        let since = live.mind.lastGlance ?? .distantPast
+        if listens, now.timeIntervalSince(since) >= (Self.debugGap.map { $0 * 2 } ?? max(gap * 2, Self.heardGap)), live.timeline.words(since: since) >= Self.heardWords { return .heard }
+        return nil
+    }
+
+    static func words(for plan: FeedMind.Plan) -> String {
+        var words: String
+        switch plan.shape {
+        case .same: words = "그대로"
+        case .patch: words = "한 부분만 바뀜"
+        case .full: words = plan.change.share >= FeedMind.cut ? "장면이 바뀜" : plan.change.share >= 0.08 ? "꽤 바뀜" : plan.change.share >= FeedMind.drip ? "조금 바뀜" : "거의 그대로"
+        }
+        if plan.steady { words += " · 쉬지 않고 움직이는 중 (영상이나 스크롤)" }
+        if !plan.earlier.isEmpty { words += " · 그사이 다른 화면이 \(plan.earlier.count)번 지나감" }
+        return words
+    }
+
+    /// Shows Claude what changed on the feed since the last time.
+    private func glance(_ trigger: LookTrigger, scene: ScreenScene, idle: TimeInterval) {
+        let now = Date()
+        let plan = live.mind.plan(at: now, whole: trigger == .stall || trigger == .thrash)
+        guard live.latest != nil || trigger == .heard else { return }
+        let shot = live.shot(plan)
+        isLooking = true
+        // Only the looks the hands brought about count for the next pause: the feed shows something every few seconds.
+        if trigger == .stall || trigger == .thrash { sense.looked(trigger, at: now, idle: idle) }
+        let since = live.mind.lastGlance.map { max($0, now.addingTimeInterval(-EarTimeline.keeps)) } ?? now.addingTimeInterval(-60)
+        var words = AssistantPrompt.LiveWords(seen: seen, screen: live.mind.sent == nil ? "처음 보는 화면" : Self.words(for: plan), heard: nil, listening: listens && live.earPaused == nil)
+        if listens { words.heard = live.timeline.report(since: since, now: now) }
+        live.mind.glanced(at: now, shape: plan.shape)
+        let model = watcher
+        trace?(String(format: "glance %@ %@ earlier=%d change=%.3f gap=%.0f", trigger.rawValue, "\(plan.shape)".components(separatedBy: "(")[0], plan.earlier.count, plan.change.share, gap))
+        job = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let clip = await LiveWatch.clip(shot)
+                try Task.checkCancellation()
+                self.trace?("clip \(clip.parts.map { "\($0.width)x\($0.height)" }.joined(separator: " ")) ≈\(clip.tokens) tokens")
+                var by = model
+                var seenNow: ScreenLook?
+                do {
+                    seenNow = try await self.read(clip.blocks, scene: scene, trigger: trigger, idle: idle, model: model, live: words)
+                } catch ClaudeError.refusal where model == .haiku {
+                    // The small model has nobody to hand a declined request to; the stronger one has, so it looks
+                    // instead — but not every few seconds.
+                    if Date() >= self.confirmAfter {
+                        self.trace?("watcher declined; the stronger model looks")
+                        self.confirmAfter = Date().addingTimeInterval(Self.confirmGap)
+                        by = .sonnet
+                        seenNow = try await self.read(clip.blocks, scene: scene, trigger: trigger, idle: idle, model: .sonnet, live: words, caches: false)
+                    } else {
+                        self.trace?("watcher declined; skipped")
+                    }
+                }
+                try Task.checkCancellation()
+                guard let look = seenNow else {
+                    self.isLooking = false
+                    self.job = nil
+                    return
+                }
+                self.lastLook = Date()
+                if !look.seen.isEmpty, look.seen != self.seen.last?.text {
+                    self.seen.append((Date(), look.seen))
+                    if self.seen.count > 6 { self.seen.removeFirst(self.seen.count - 6) }
+                }
+                self.memory.note(title: look.noteTitle, detail: look.note, app: scene.appName, dayTitle: look.dayTitle, at: Date())
+                try await self.weigh(look, by: by, frame: shot.frame, trigger: trigger, scene: scene, idle: idle, live: words)
+                self.failures = 0
+            } catch {
+                if Task.isCancelled { return }
+                self.stumbled(error)
+            }
+            self.isLooking = false
+            self.job = nil
+        }
+    }
+
+    /// The watcher thinks help is wanted. When the watcher is the small model, that is only a hand raised:
+    /// before the user is disturbed, Sonnet looks at the whole sharp picture — unless what has been learnt says
+    /// the offer would not be made anyway.
+    private func weigh(_ look: ScreenLook, by model: AssistantModel, frame: FeedFrame?, trigger: LookTrigger, scene: ScreenScene, idle: TimeInterval,
+                       live words: AssistantPrompt.LiveWords) async throws {
+        guard look.needsHelp, !look.situation.isEmpty, session == nil, isWatching, Date() >= quietUntil, let frame else { return }
+        guard model != .sonnet else {
+            if let picture = await LiveWatch.picture(of: frame) { consider(look, trigger: trigger, scene: scene, picture: picture) }
+            return
+        }
+        let signal = HelpSignal(kind: look.kind, trigger: trigger, app: scene.bundleID.isEmpty ? scene.appName : scene.bundleID, appName: scene.appName, confidence: look.confidence)
+        guard look.confidence >= Self.handRaised, policy.chance(signal) >= 0.3 else {
+            trace?(String(format: "hand raised, not passed on (sure %.2f, chance %.2f)", look.confidence, policy.chance(signal)))
+            return
+        }
+        guard Date() >= confirmAfter else { trace?("hand raised, second look not yet"); return }
+        guard let picture = await LiveWatch.picture(of: frame) else { return }
+        try Task.checkCancellation()
+        var again = words
+        again.screen = ""
+        again.guess = "\(look.situation) (확신 \(Int(look.confidence * 100))%)"
+        confirmAfter = Date().addingTimeInterval(Self.confirmGap)
+        let second = try await read([picture.block], scene: scene, trigger: trigger, idle: idle, model: .sonnet, live: again, caches: false)
+        try Task.checkCancellation()
+        // "No" from the stronger model: the same hand is not looked at again for a while.
+        if !second.needsHelp { confirmAfter = Date().addingTimeInterval(Self.confirmGap * 3) }
+        consider(second, trigger: trigger, scene: scene, picture: picture)
+    }
+
+    /// Sound alone brings a look about when this many letters were said since the last one …
+    static let heardWords = 120
+    /// … and no more often than this.
+    static let heardGap: TimeInterval = 30
+    /// How sure the watcher has to be before the stronger model is asked.
+    static let handRaised = 0.5
+    /// The least time between two second looks.
+    static let confirmGap: TimeInterval = scratch ? 0 : 60
+
     /// One picture to Claude: what is going on, is help wanted, what to write down.
     func read(_ picture: ScreenPicture, scene: ScreenScene, trigger: LookTrigger, idle: TimeInterval = 0, spent onSpent: ((Double) -> Void)? = nil) async throws -> ScreenLook {
+        var words = AssistantPrompt.LiveWords(seen: isWatching ? seen : [], listening: isWatching && listens && live.earPaused == nil)
+        words.heard = heardReport(seconds: 60, limit: 1200)
+        return try await read([picture.block], scene: scene, trigger: trigger, idle: idle, model: .sonnet, live: words, caches: style == .photo && pace.seconds < 300, spent: onSpent)
+    }
+
+    /// Pictures and words to Claude; what comes back says what it saw, whether help is wanted, what to write down.
+    func read(_ pictures: [[String: Any]], scene: ScreenScene, trigger: LookTrigger, idle: TimeInterval, model: AssistantModel, live words: AssistantPrompt.LiveWords,
+              caches: Bool = true, spent onSpent: ((Double) -> Void)? = nil) async throws -> ScreenLook {
         let now = Date()
-        let text = AssistantPrompt.lookText(scene: scene, trigger: trigger, idle: idle, switches: sense.switchCount(at: now), now: now, day: memory.today, offers: offers)
-        let model = AssistantModel.sonnet
+        let text = AssistantPrompt.lookText(scene: scene, trigger: trigger, idle: idle, switches: sense.switchCount(at: now), now: now, day: memory.today, offers: offers, live: words)
         let call = AssistantAPI.Call(apiKey: key(), model: model, effort: "low", system: AssistantPrompt.lookSystem(memory: memory.prompt(whileLooking: true)),
-                                     messages: [["role": "user", "content": [picture.block, ["type": "text", "text": text]] as [[String: Any]]]],
-                                     schema: AssistantPrompt.lookSchema, maxTokens: 5000, caches: pace.seconds < 300)
+                                     messages: [["role": "user", "content": pictures + [["type": "text", "text": text]]]],
+                                     schema: AssistantPrompt.lookSchema, maxTokens: 5000, caches: caches)
         let reply = try await AssistantAPI.send(call)
         let cost = reply.usage.dollars(model)
         charge(cost, help: trigger == .asked, isLook: trigger != .asked)
         onSpent?(cost)
         guard let look = ScreenLook(json: reply.text) else { throw ClaudeError.empty(stopReason: reply.stopReason) }
-        trace?("saw kind=\(look.kind.rawValue) help=\(look.needsHelp) sure=\(look.confidence) helper=\(look.helper.word) note=\(look.note.isEmpty ? 0 : 1)")
+        trace?("saw by=\(model.word) kind=\(look.kind.rawValue) help=\(look.needsHelp) sure=\(look.confidence) helper=\(look.helper.word) note=\(look.note.isEmpty ? 0 : 1) seen=\(look.seen.count)")
         return look
     }
 
@@ -598,6 +878,18 @@ final class AssistantCenter {
             case "tidy": tidyNow()
             case "tell": trace?("told \(memory.tell(rest).map { "\($0.day == nil ? "늘" : "오늘"): \($0.text)" })")
             case "limit": dayLimit = Double(rest) ?? 1
+            case "frame": if let frame = FeedSample.frame(rest) { live.took(frame) }
+            case "heard": live.heard(.said(rest))
+            case "kinds":
+                var kinds: [String: Double] = [:]
+                for pair in rest.components(separatedBy: ",") { let p = pair.components(separatedBy: "="); if p.count == 2 { kinds[p[0]] = Double(p[1]) ?? 0 } }
+                live.heard(.kinds(kinds))
+            case "beat": tick()
+            case "style": style = WatchStyle(rawValue: rest) ?? .live
+            case "listens": listens = rest != "off"
+            case "watcher": watcher = AssistantModel(rawValue: rest) ?? AssistantModel.watchers.first { $0.word == rest } ?? .haiku
+            case "speech": live.debugSpeech(rest == "missing" ? .missing : rest == "ready" ? .ready : rest == "old" ? .old : .off)
+            case "paused": live.debugSpeech(live.speech, paused: rest.isEmpty ? nil : rest)
             default: continue
             }
             if !["say-now", "stop"].contains(parts[0]), !step.hasSuffix("!") { await settle() } else { await nap(0.15) }

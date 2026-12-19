@@ -7,6 +7,8 @@ struct AudioProcess: Equatable {
     let pid: pid_t
     let bundleID: String?
     let isRunningOutput: Bool
+    /// Recording from an input device (the microphone) right now.
+    var isRunningInput = false
 }
 
 enum AudioProcesses {
@@ -36,7 +38,11 @@ enum AudioProcesses {
             var runningSize = UInt32(MemoryLayout<UInt32>.size)
             var runningAddress = address(kAudioProcessPropertyIsRunningOutput)
             _ = AudioObjectGetPropertyData(id, &runningAddress, 0, nil, &runningSize, &running)
-            return AudioProcess(objectID: id, pid: pid, bundleID: (bundleID?.isEmpty ?? true) ? nil : bundleID, isRunningOutput: running != 0)
+            var recording: UInt32 = 0
+            var recordingSize = UInt32(MemoryLayout<UInt32>.size)
+            var recordingAddress = address(kAudioProcessPropertyIsRunningInput)
+            _ = AudioObjectGetPropertyData(id, &recordingAddress, 0, nil, &recordingSize, &recording)
+            return AudioProcess(objectID: id, pid: pid, bundleID: (bundleID?.isEmpty ?? true) ? nil : bundleID, isRunningOutput: running != 0, isRunningInput: recording != 0)
         }
     }
 

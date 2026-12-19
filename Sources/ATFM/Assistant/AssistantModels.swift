@@ -1,12 +1,20 @@
 import Foundation
 
-/// The Claude models the assistant works with. Claude itself picks one for each situation (see
-/// `AssistantPrompt`); watching is always done by the cheapest. Prices are list prices in US dollars per
-/// million tokens (as of November 2026) and only feed the estimates shown in the tab and the daily limit.
+/// The Claude models the assistant works with. Claude itself picks one of `helpers` for each situation (see
+/// `AssistantPrompt`). Haiku only ever watches the live feed: it is a twentieth of Sonnet's price, which is what
+/// makes looking every few seconds affordable; before anything is said to the user, Sonnet looks again.
+/// Prices are list prices in US dollars per million tokens (as of December 2026) and only feed the estimates
+/// shown in the tab and the daily limit.
 enum AssistantModel: String, Codable, CaseIterable {
     case sonnet = "claude-sonnet-5-5"
     case opus = "claude-opus-5-5"
     case fable = "claude-fable-5-2"
+    case haiku = "claude-haiku-5-5"
+
+    /// The ones that help. Claude chooses among these.
+    static let helpers: [AssistantModel] = [.sonnet, .opus, .fable]
+    /// The ones that can watch the live feed.
+    static let watchers: [AssistantModel] = [.haiku, .sonnet]
 
     /// The name Claude uses for it in its answers.
     var word: String {
@@ -14,11 +22,13 @@ enum AssistantModel: String, Codable, CaseIterable {
         case .sonnet: return "sonnet"
         case .opus: return "opus"
         case .fable: return "fable"
+        case .haiku: return "haiku"
         }
     }
 
+    /// A helper by the name Claude gave it.
     init?(word: String) {
-        guard let match = Self.allCases.first(where: { $0.word == word.lowercased() }) else { return nil }
+        guard let match = Self.helpers.first(where: { $0.word == word.lowercased() }) else { return nil }
         self = match
     }
 
@@ -27,8 +37,12 @@ enum AssistantModel: String, Codable, CaseIterable {
         case .sonnet: return "Sonnet 5.5"
         case .opus: return "Opus 5.5"
         case .fable: return "Fable 5.2"
+        case .haiku: return "Haiku 5.5"
         }
     }
+
+    /// Whether a request its safety filter declines can be handed to another model by the API itself.
+    var hasFallback: Bool { self != .haiku }
 
     /// How hard it thinks while helping (`output_config.effort`).
     var helpEffort: String { self == .fable ? "high" : "medium" }
@@ -38,6 +52,7 @@ enum AssistantModel: String, Codable, CaseIterable {
         case .sonnet: return (2, 2.5, 0.10, 10)
         case .opus: return (4, 5, 0.20, 20)
         case .fable: return (8, 10, 0.20, 40)
+        case .haiku: return (0.10, 0.125, 0.01, 0.50)             // for prompts up to 100,000 tokens; ours are a few thousand
         }
     }
 }
@@ -82,6 +97,7 @@ enum LookTrigger: String, Codable {
     case stall              // the hands went still for a while
     case thrash             // jumping between apps
     case asked              // the user pressed the shortcut
+    case heard              // something was said or played while the screen stood still
 
     var title: String {
         switch self {
@@ -89,12 +105,15 @@ enum LookTrigger: String, Codable {
         case .stall: return "손을 멈추고 뜸들일 때"
         case .thrash: return "앱 사이를 왔다 갔다 할 때"
         case .asked: return "직접 불렀을 때"
+        case .heard: return "소리를 듣고 있을 때"
         }
     }
 }
 
 /// What Claude made of one picture of the screen.
 struct ScreenLook: Equatable {
+    /// What is on the screen and what changed, in a line: the next look gets it back, so Claude knows what it saw.
+    var seen = ""
     var situation = ""
     var needsHelp = false
     var confidence = 0.0            // 0…1
@@ -108,6 +127,7 @@ struct ScreenLook: Equatable {
     init?(json text: String) {
         guard let object = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] else { return nil }
         func line(_ key: String) -> String { (object[key] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
+        seen = String(line("seen").replacingOccurrences(of: "\n", with: " ").prefix(200))
         situation = Self.blank(line("situation"))
         needsHelp = object["needs_help"] as? Bool ?? false
         confidence = min(1, max(0, (object["confidence"] as? NSNumber)?.doubleValue ?? 0) / 100)

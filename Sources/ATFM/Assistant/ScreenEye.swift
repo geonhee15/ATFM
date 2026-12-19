@@ -7,10 +7,15 @@ struct ScreenScene: Equatable {
     var appName = ""
     var bundleID = ""
     var windowTitle = ""
+    /// A private browser window is somewhere on screen, behind the front window perhaps.
+    var privateBehind = false
 
-    /// Browsers say so in the title of a private window. Those are not looked at unasked.
-    var isPrivateWindow: Bool {
-        let title = windowTitle.lowercased()
+    /// Browsers say so in the title of a private window. Those are not looked at unasked — also when one is only
+    /// showing behind another window: a feed that never stops would have it in the picture all the same.
+    var isPrivateWindow: Bool { privateBehind || Self.isPrivate(windowTitle) }
+
+    static func isPrivate(_ title: String) -> Bool {
+        let title = title.lowercased()
         return ["incognito", "시크릿 모드", "(시크릿)", "private browsing", "개인정보 보호 브라우징", "사생활 보호", "inprivate"].contains { title.contains($0) }
     }
 }
@@ -43,7 +48,7 @@ enum ScreenEyeError: Error {
 @MainActor
 enum ScreenEye {
     /// Password managers: always left out.
-    static let alwaysHidden: Set<String> = [
+    nonisolated static let alwaysHidden: Set<String> = [
         "com.apple.Passwords", "com.apple.keychainaccess", "com.1password.1password", "com.agilebits.onepassword7",
         "com.bitwarden.desktop", "com.dashlane.dashlanephonefinal", "com.lastpass.LastPass", "org.keepassxc.keepassxc",
     ]
@@ -67,6 +72,7 @@ enum ScreenEye {
         let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
         let front = windows.first { ($0[kCGWindowOwnerPID as String] as? pid_t) == app.processIdentifier && ($0[kCGWindowLayer as String] as? Int ?? 0) == 0 }
         scene.windowTitle = String((front?[kCGWindowName as String] as? String ?? "").prefix(160))
+        scene.privateBehind = windows.contains { ($0[kCGWindowLayer as String] as? Int ?? 0) == 0 && ScreenScene.isPrivate($0[kCGWindowName as String] as? String ?? "") }
         return scene
     }
 
@@ -90,7 +96,7 @@ enum ScreenEye {
 
     /// The size a picture is sent at: no wider than asked, and within what the models take without shrinking it
     /// themselves (2576 px and 4784 tiles of 28 × 28), so coordinates in an answer match the picture.
-    static func fit(_ size: CGSize, width limit: CGFloat) -> (width: Int, height: Int) {
+    nonisolated static func fit(_ size: CGSize, width limit: CGFloat) -> (width: Int, height: Int) {
         guard size.width > 0, size.height > 0 else { return (1, 1) }
         var width = min(size.width, limit)
         func tiles(_ width: CGFloat) -> CGFloat { (width / 28).rounded(.up) * (width * size.height / size.width / 28).rounded(.up) }
@@ -135,9 +141,9 @@ enum ScreenEye {
 
     // MARK: Has anything changed?
 
-    private static let printSize = (width: 48, height: 30)
+    nonisolated private static let printSize = (width: 48, height: 30)
 
-    static func print(of image: CGImage) -> [UInt8] {
+    nonisolated static func print(of image: CGImage) -> [UInt8] {
         var pixels = [UInt8](repeating: 0, count: printSize.width * printSize.height)
         pixels.withUnsafeMutableBytes { buffer in
             guard let context = CGContext(data: buffer.baseAddress, width: printSize.width, height: printSize.height, bitsPerComponent: 8,
@@ -149,7 +155,7 @@ enum ScreenEye {
     }
 
     /// The share of the picture that differs noticeably, 0…1. The menu bar (clock, tickers) does not count.
-    static func difference(_ a: [UInt8], _ b: [UInt8]) -> Double {
+    nonisolated static func difference(_ a: [UInt8], _ b: [UInt8]) -> Double {
         guard a.count == b.count, a.count > printSize.width * 2 else { return 1 }
         let skip = printSize.width * 2
         var changed = 0
