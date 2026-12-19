@@ -7,6 +7,8 @@ extension Probe {
     @MainActor
     static func probePalette() {
         var passed = 0, failed = 0
+        // What the installed app has saved may well be there: the probe only must not change it.
+        let realUsage = UserDefaults.standard.data(forKey: "paletteUsage")
         func check(_ name: String, _ ok: Bool, _ detail: @autoclosure () -> String = "") {
             if ok { passed += 1 } else { failed += 1 }
             print("  \(ok ? "✓" : "✗") \(name)\(ok ? "" : " — " + detail())")
@@ -183,7 +185,7 @@ extension Probe {
         check("things kept are not counted as used", palette.recentCount == 2, "\(palette.recentCount)")
         palette.forgetUsage()
         check("forgetting what was used", palette.recentCount == 0 && !palette.hasUsage)
-        check("nothing was written to the real settings", UserDefaults.standard.data(forKey: "paletteUsage") == nil || !CommandPalette.scratch)
+        check("nothing was written to the real settings", UserDefaults.standard.data(forKey: "paletteUsage") == realUsage || !CommandPalette.scratch)
 
         print("command palette — speed")
         var big = world

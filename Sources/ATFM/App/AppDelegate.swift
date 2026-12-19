@@ -734,6 +734,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        AssistantHands.active?.releaseAll("quit")
+        ScreenMarks.shared.clear("quit")
         monitor?.stop()
         systemMonitor?.setActive(false)
         networkMonitor?.setActive(false)

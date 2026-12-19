@@ -391,6 +391,11 @@ struct AssistantCardView: View {
                     .onSubmit { if session.hasWords { session.send() } else if session.stage == .guess, !session.wantsWords { session.guessIsRight() } }
                     .padding(.bottom, 1)
                 if session.busy {
+                    // Words typed meanwhile cut in: they are sent, and what was under way stops for them.
+                    if session.canSend {
+                        Button { session.send() } label: { Image(systemName: "arrow.up.circle.fill").font(.system(size: 19)).foregroundStyle(Theme.accent) }
+                            .buttonStyle(.plain).help("끼어들어 보내기 (Return)")
+                    }
                     Button { session.stopAnswer() } label: { Image(systemName: "stop.circle.fill").font(.system(size: 19)).foregroundStyle(.red) }
                         .buttonStyle(.plain).help("멈추기 (Esc)")
                 } else if session.hasWords || session.stage == .talk || session.wantsWords {

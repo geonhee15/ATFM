@@ -2,66 +2,221 @@ import AppKit
 
 /// Moves the mouse and types for the user: one task at a time, only after the user pressed "허락", and never a
 /// moment longer than the user keeps their own hands off — any touch of the mouse or keyboard ends it.
+///
+/// A task is a loop: the model sees the screen, decides on a few actions, they are done one by one, and what
+/// the screen looks like afterwards goes back with their results. Around that loop:
+/// - a watch that runs the whole time, also while the model is thinking: the moment the user touches anything,
+///   the screen locks or something private comes up, the request is dropped and nothing more is posted;
+/// - a record of what is held down (the mouse button, keys), let go of on every way out;
+/// - a look at the Mac before the first action of each answer: if the app in front or the window under the spot
+///   is no longer what the model saw, the action is not done and the model gets a new picture instead.
 @MainActor
 final class AssistantHands {
-    enum Stop: Error {
-        case notAllowed                 // no Accessibility permission
+    enum Stop: Error, Equatable {
+        case notAllowed                 // no Accessibility permission (any more)
+        case blind                      // no picture of the screen (Screen Recording was taken away)
         case touched                    // the user took over
         case secret                     // a password field, a password manager or a system prompt is in front
         case tooLong
+        case unsteady                   // the screen changed under every attempt
 
         var words: String {
             switch self {
             case .notAllowed: return "손쉬운 사용 권한이 없어서 대신 움직일 수 없음"
+            case .blind: return "화면을 찍을 수 없어서 멈춤 (화면 기록 권한이 꺼졌을 수 있음)"
             case .touched: return "사용자가 마우스나 키보드를 건드려서 멈춤"
             case .secret: return "비밀번호 입력칸, 시스템 확인 창, 시스템 설정처럼 대신 만지지 않는 화면이 나와서 멈춤. 사용자가 직접 해야 함"
             case .tooLong: return "정해진 걸음 수를 다 써서 멈춤"
+            case .unsteady: return "화면이 계속 바뀌어서 어디를 눌러야 할지 확인하지 못하고 멈춤"
             }
         }
     }
 
     /// One thing the model asked for could not be done; it is told so and may try something else.
-    struct Refused: Error { var reason: String }
+    struct Refused: Error {
+        var reason: String
+        /// The screen is not what the model last saw: the answer carries a new picture of it.
+        var changed = false
+    }
+
+    /// How carefully the loop goes. All off is the loop as it first was: the model asks for every picture
+    /// itself, and whatever it asks for is done wherever the pointer lands.
+    struct Options: Equatable {
+        /// What the screen looks like goes back after each answer's actions, once it has come to rest.
+        var observes = true
+        /// Before an answer's first action: is the app in front, and the window under the spot, what it was?
+        var verifies = true
+        /// The model may ask for one part of the screen at full sharpness.
+        var zooms = true
+
+        static let key = "assistantCarefulHands"
+        static let plain = Options(observes: false, verifies: false, zooms: false)
+        static var current: Options { UserDefaults.standard.object(forKey: key) as? Bool ?? true ? Options() : plain }
+    }
+
+    struct Stats: Equatable {
+        var requests = 0, actions = 0, refused = 0, changed = 0, observed = 0, retries = 0, dropped = 0
+        /// Seconds of waiting the actions themselves asked for (a run on made-up data skips most of it).
+        var waited = 0.0
+    }
 
     static let mostSteps = 40
     static let pictureWidth: CGFloat = 1440
     /// Runs on scratch data go through the same motions and post nothing.
-    static let dry = ProcessInfo.processInfo.environment["ATFM_DEBUG_DATA_DIR"] != nil
+    nonisolated static let dry = ProcessInfo.processInfo.environment["ATFM_DEBUG_DATA_DIR"] != nil
+    static let guarded = ScreenEye.alwaysHidden.union(["com.apple.SecurityAgent", "com.apple.loginwindow", "com.apple.UserNotificationCenter",
+                                                       "com.apple.coreservices.uiagent", "com.apple.systempreferences"])
+    /// The one at work, so that quitting ATFM lets go of what it holds.
+    private(set) static weak var active: AssistantHands?
 
     /// Says what is being done, for the banner.
     var onStep: ((String) -> Void)?
     var onUsage: ((AssistantUsage) -> Void)?
     var trace: ((String) -> Void)?
     var hidden: Set<String> = []
+    /// The way to the model; the checks put a scripted one here.
+    var ask: (AssistantAPI.Call) async throws -> AssistantMessage = { try await AssistantAPI.send($0) }
+    private(set) var stats = Stats()
 
-    private let source = CGEventSource(stateID: .privateState)
+    private let world: HandsWorld
+    private let options: Options
+    /// Waits are cut short where nothing real happens (made-up data, the checks).
+    private let quick: Bool
+
+    /// What the model last saw: coordinates in its answers are pixels of this picture.
     private var picture: ScreenPicture?
+    private var pictures = 0
+    /// The Mac at the moment of that picture: what the next answer's first action may count on.
+    private var expected: (front: String, windows: [HandsWindow])?
+    /// The picture showed a screen at rest, so a spot that looks different now has really changed.
+    private var steady = true
+    private var display: CGDirectDisplayID?
     private var armedAt = Date.distantFuture
     private var lastPosted = Date.distantPast
     private var pointer = CGPoint.zero
+    private var buttonDown = false
+    private var keysDown: [(code: UInt16, flags: UInt64)] = []
+    private var tripped: Stop?
+    private var beats = 0
+    /// Answers in a row that met a changed screen: the third ends the task.
+    private var doubts = 0
+    private var did: [String: Int] = [:]
+    private var work: Task<String, Error>?
+
+    init(world: HandsWorld? = nil, options: Options = .current, quick: Bool = AssistantHands.dry) {
+        self.world = world ?? SystemWorld.shared
+        self.options = options
+        self.quick = quick
+    }
 
     static var isAllowed: Bool { dry || AXIsProcessTrusted() }
+
+    /// What was done so far, for whoever picks the task up again: "클릭 2번, 글자 입력 1번".
+    var summary: String {
+        let names = [("click", "클릭"), ("drag", "끌기"), ("type", "글자 입력"), ("key", "키 누르기"), ("scroll", "스크롤")]
+        let parts = names.compactMap { key, word in did[key].map { "\(word) \($0)번" } }
+        return parts.isEmpty ? "아직 아무것도 하지 않음" : parts.joined(separator: ", ")
+    }
+
+    // MARK: A task
 
     /// Does the task. Returns what the model says it did.
     func run(task: String, apiKey: String, model: AssistantModel) async throws -> String {
         guard Self.isAllowed else { throw Stop.notAllowed }
         // The hand that pressed "허락" gets a moment to leave the mouse; only then does a touch mean "stop".
         let patience = Date().addingTimeInterval(8)
-        while !Self.dry, ScreenEye.idle < 1, Date() < patience {
+        while !quick, Date().timeIntervalSince(world.lastTouch) < 1, Date() < patience {
             try Task.checkCancellation()
             try await Task.sleep(nanoseconds: 100_000_000)
         }
+        arm()
+        let work = Task { try await self.loop(task: task, apiKey: apiKey, model: model) }
+        self.work = work
+        // The watch does not wait for the model, a pause or an action to end.
+        let watch = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                if let stop = self.violation() {
+                    self.trip(stop)
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 40_000_000)
+            }
+        }
+        defer {
+            watch.cancel()
+            self.work = nil
+            disarm()
+        }
+        do {
+            // Waits until the loop has really ended, also when stopped: nothing is posted after this returns.
+            return try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+        } catch {
+            if let tripped { throw tripped }
+            throw error
+        }
+    }
+
+    /// Ends the task from outside (new words from the user, the card closing).
+    func stop() {
+        work?.cancel()
+    }
+
+    /// From here on a touch means "stop".
+    func arm() {
         armedAt = Date()
-        defer { armedAt = .distantFuture }
+        pointer = world.mouse
+        tripped = nil
+        Self.active = self
+    }
+
+    /// The end of a task, however it ended: nothing stays pressed.
+    func disarm() {
+        releaseAll("end")
+        armedAt = .distantFuture
+        if Self.active === self { Self.active = nil }
+        let s = stats
+        trace?(String(format: "hands stats requests=%d actions=%d refused=%d changed=%d observed=%d retries=%d dropped=%d waited=%.2f pictures=%d",
+                      s.requests, s.actions, s.refused, s.changed, s.observed, s.retries, s.dropped, s.waited, pictures))
+    }
+
+    private func trip(_ stop: Stop) {
+        guard tripped == nil else { return }
+        trace?("watch: \(stop)")
+        releaseAll("stopped")
+        tripped = stop
+        work?.cancel()
+    }
+
+    private func loop(task: String, apiKey: String, model: AssistantModel) async throws -> String {
         let first = try await look()
-        var messages: [[String: Any]] = [["role": "user", "content": [
-            ["type": "text", "text": "부탁받은 일: \(task)\n\n지금 화면은 아래와 같습니다 (\(first.width) × \(first.height))."], first.block,
-        ] as [[String: Any]]]]
-        for _ in 0..<Self.mostSteps {
-            let call = AssistantAPI.Call(apiKey: apiKey, model: model, effort: "medium", system: AssistantPrompt.handsSystem,
-                                         messages: messages, tools: AssistantPrompt.handsTools)
-            let reply = try await AssistantAPI.send(call)
+        let all = world.displays
+        var words = "부탁받은 일: \(task)\n\n지금 화면은 아래와 같습니다 (\(first.width) × \(first.height))."
+        if all.count > 1, let index = all.firstIndex(where: { $0.id == first.display }) {
+            words += " 디스플레이 \(all.count)개 중 \(index + 1)번입니다. 다른 디스플레이는 switch_display로 봅니다."
+        }
+        var messages: [[String: Any]] = [["role": "user", "content": [["type": "text", "text": words], first.block] as [[String: Any]]]]
+        let tools = AssistantPrompt.handsTools(zoom: options.zooms, displays: all.count)
+        let system = AssistantPrompt.handsSystem(careful: options.observes)
+        var steps = 0
+        while steps < Self.mostSteps {
+            try check()
+            let call = AssistantAPI.Call(apiKey: apiKey, model: model, effort: "medium", system: system, messages: messages, tools: tools)
+            let reply: AssistantMessage
+            do {
+                reply = try await ask(call)
+            } catch where Self.isPassing(error) && stats.retries < 2 && !Task.isCancelled {
+                // The network hiccuped or the service is busy: twice at most, a little later each time.
+                stats.retries += 1
+                trace?("request failed; trying again (\(stats.retries))")
+                onStep?("연결이 끊겨서 다시 시도하는 중")
+                try await pause(1.5 * Double(stats.retries), always: true)
+                continue
+            }
+            steps += 1
+            stats.requests += 1
             onUsage?(reply.usage)
+            // An answer that arrives after the user took over is not acted on.
             try check()
             messages.append(["role": "assistant", "content": reply.replay])
             let calls = reply.toolCalls
@@ -74,10 +229,22 @@ final class AssistantHands {
         throw Stop.tooLong
     }
 
-    /// Runs a turn's actions in order. After one that failed, none of the rest is run.
+    /// Worth one more try: not an answer about the request itself.
+    static func isPassing(_ error: Error) -> Bool {
+        switch error {
+        case let failure as URLError:
+            return [.timedOut, .networkConnectionLost, .notConnectedToInternet, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed].contains(failure.code)
+        case ClaudeError.http(let status, _, _, _): return [429, 500, 502, 503, 504, 529].contains(status)
+        case ClaudeError.stream(let type, _): return type == "overloaded_error" || type == "api_error"
+        default: return false
+        }
+    }
+
+    /// Runs one answer's actions in order. After one that failed, none of the rest is run — and nothing stays
+    /// pressed. When all went through, the last result also shows the screen as it is now.
     func results(for calls: [AssistantMessage.ToolCall]) async throws -> [[String: Any]] {
         var results: [[String: Any]] = [], failed = false
-        for call in calls {
+        for (index, call) in calls.enumerated() {
             var result: [String: Any] = ["type": "tool_result", "tool_use_id": call.id]
             if let toolset = call.toolset { result["toolset_name"] = toolset }
             if failed {
@@ -86,125 +253,269 @@ final class AssistantHands {
             } else {
                 do {
                     guard !call.broken else { throw Refused(reason: "The arguments were not valid JSON.") }
-                    result["content"] = try await perform(call.name, call.input)
+                    result["content"] = try await perform(call.name, call.input, first: index == 0)
                 } catch let refused as Refused {
                     failed = true
+                    stats.refused += 1
+                    trace?("refused \(call.name): \(refused.changed ? "screen changed" : "bad request")")
+                    releaseAll("failed action")
                     result["is_error"] = true
-                    result["content"] = refused.reason
+                    var content: [[String: Any]] = [["type": "text", "text": refused.reason]]
+                    if refused.changed {
+                        stats.changed += 1
+                        doubts += 1
+                        if doubts >= 3 { throw Stop.unsteady }
+                        let seen = try await look()
+                        content.append(["type": "text", "text": "The screen as it is now (\(seen.width) × \(seen.height)):"])
+                        content.append(seen.block)
+                    }
+                    result["content"] = content
                 }
             }
             results.append(result)
+        }
+        if options.observes, !failed, let last = calls.last, !["screenshot", "zoom", "switch_display", "cursor_position"].contains(last.name) {
+            let seen = try await observe()
+            var content = results[results.count - 1]["content"] as? [[String: Any]] ?? []
+            content.append(["type": "text", "text": "The screen after \(calls.count == 1 ? "this action" : "these actions") (\(seen.width) × \(seen.height))\(steady ? "" : ", still changing (an animation or a video)"):"])
+            content.append(seen.block)
+            results[results.count - 1]["content"] = content
         }
         return results
     }
 
     // MARK: The user comes first
 
-    /// Throws when the user touched anything since we began, or something private has come up.
+    /// Why the task has to end right now, if it has to.
+    private func violation() -> Stop? {
+        let touch = world.lastTouch
+        // What is posted here may itself look like a touch for a moment: one that close to a post is not the user's.
+        if touch > armedAt, touch.timeIntervalSince(lastPosted) > 0.1 || lastPosted.timeIntervalSince(touch) > 0.05 { return .touched }
+        if world.isTypingSecret { return .secret }
+        beats += 1
+        guard beats % 4 == 1 else { return nil }
+        if world.isLocked { return .touched }
+        if Self.guarded.contains(world.frontApp) { return .secret }
+        if !quick, beats % 24 == 1, !AXIsProcessTrusted() { return .notAllowed }
+        return nil
+    }
+
+    /// Throws when the user touched anything since the task began, or something private has come up.
     private func check() throws {
+        if tripped == nil, let stop = violation() { trip(stop) }
+        if let tripped { throw tripped }
         try Task.checkCancellation()
-        if !Self.dry {
-            let lastTouch = Date().addingTimeInterval(-ScreenEye.idle)
-            if lastTouch > armedAt, lastTouch.timeIntervalSince(lastPosted) > 0.1 { throw Stop.touched }
-            if StatusTicker.screenIsLocked { throw Stop.touched }
-            if ScreenEye.isTypingSecret { throw Stop.secret }
-            let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
-            let guarded = ScreenEye.alwaysHidden.union(["com.apple.SecurityAgent", "com.apple.loginwindow", "com.apple.UserNotificationCenter", "com.apple.coreservices.uiagent", "com.apple.systempreferences"])
-            if guarded.contains(front) { throw Stop.secret }
-        }
     }
 
     /// Waits in small steps, so a touch is noticed at once.
-    private func pause(_ seconds: Double) async throws {
-        let end = Date().addingTimeInterval(Self.dry ? min(seconds, 0.02) : seconds)
+    private func pause(_ seconds: Double, always: Bool = false) async throws {
+        stats.waited += seconds
+        let end = Date().addingTimeInterval(quick && !always ? min(seconds, 0.02) : seconds)
         repeat {
             try check()
-            try await Task.sleep(nanoseconds: UInt64(max(0.01, min(0.1, end.timeIntervalSinceNow)) * 1_000_000_000))
+            try await Task.sleep(nanoseconds: UInt64(max(0.01, min(0.05, end.timeIntervalSinceNow)) * 1_000_000_000))
         } while Date() < end
+        try check()
     }
 
+    /// Lets go of everything held down. Safe at any time, any number of times.
+    func releaseAll(_ why: String) {
+        guard buttonDown || !keysDown.isEmpty else { return }
+        trace?("release (\(why))")
+        if buttonDown {
+            buttonDown = false
+            post(.mouse(.up, at: pointer, button: 0, clicks: 1, flags: 0), letGo: true)
+        }
+        for key in keysDown.reversed() { post(.key(code: key.code, down: false, flags: key.flags), letGo: true) }
+        keysDown = []
+    }
+
+    // MARK: Seeing
+
     private func look() async throws -> ScreenPicture {
-        let taken = try await ScreenEye.look(width: Self.pictureWidth, hiding: hidden)
+        let taken: ScreenPicture
+        do { taken = try await world.look(display: display, width: Self.pictureWidth, hiding: hidden) } catch is ScreenEyeError { throw Stop.blind }
+        try check()
         picture = taken
+        pictures += 1
+        display = taken.display
+        expected = (world.frontApp, world.windows())
         return taken
+    }
+
+    /// A picture of the screen once it has stopped moving — or after a second and a bit, if it never does.
+    private func observe() async throws -> ScreenPicture {
+        onStep?("결과 확인 중")
+        stats.observed += 1
+        let began = Date()
+        var before: [UInt8]?, calm = false
+        try await pause(0.12)
+        while Date().timeIntervalSince(began) < 1.2 {
+            guard let now = await world.glance(display: display, hiding: hidden) else { break }
+            try check()
+            if let before, ScreenEye.difference(before, now) < 0.004 {
+                calm = true
+                break
+            }
+            before = now
+            try await pause(0.12)
+        }
+        let taken = try await look()
+        steady = calm
+        return taken
+    }
+
+    /// Before an answer's first action: is the Mac still what the model saw?
+    private func verify(_ point: CGPoint?, first: Bool) async throws {
+        guard options.verifies, first, let expected else { return }
+        func changed(_ why: String) -> Refused {
+            Refused(reason: "Not executed: the screen is no longer what you last saw — \(why). Nothing was clicked or typed. Decide again from the new screenshot.", changed: true)
+        }
+        guard world.frontApp == expected.front else { throw changed("another app came to the front") }
+        guard let point else { return }
+        guard HandsWindow.same(HandsWindow.top(at: point, in: world.windows()), HandsWindow.top(at: point, in: expected.windows)) else {
+            throw changed("the window under that spot moved, closed or was covered")
+        }
+        // Against the very picture the model decided from: a page that shifted while it was thinking.
+        if steady, let picture, let now = await world.glance(display: display, hiding: hidden) {
+            try check()
+            let spot = picture.pixel(of: point)
+            let share = ScreenEye.difference(picture.print, now, aroundX: Double(spot.x) / Double(max(1, picture.width)), y: Double(spot.y) / Double(max(1, picture.height)))
+            if share > 0.5 {
+                steady = false                  // not twice in a row: a video under the spot never comes to rest
+                trace?(String(format: "around the spot %.2f changed", share))
+                throw changed("what is drawn around that spot changed while you were deciding")
+            }
+        }
     }
 
     // MARK: Actions
 
-    private func perform(_ name: String, _ input: [String: Any]) async throws -> [[String: Any]] {
+    private func perform(_ name: String, _ input: [String: Any], first: Bool) async throws -> [[String: Any]] {
         try check()
         let ok: [[String: Any]] = [["type": "text", "text": "OK"]]
         let flags = try modifiers(input["text"] as? String, unless: ["type", "key", "hold_key"].contains(name))
         switch name {
         case "screenshot":
             onStep?("화면 확인 중")
+            if options.observes { return [try await observe().block] }
             try await pause(0.45)
             return [try await look().block]
+        case "zoom":
+            guard options.zooms else { throw Refused(reason: "zoom is not available here.") }
+            guard let numbers = input["region"] as? [NSNumber], numbers.count == 4, let picture else { throw Refused(reason: "region must be [x0, y0, x1, y1] in the last screenshot.") }
+            let edge = numbers.map(\.doubleValue)
+            guard edge[2] - edge[0] >= 8, edge[3] - edge[1] >= 8, let from = picture.point(x: edge[0], y: edge[1]), let to = picture.point(x: edge[2], y: edge[3]) else {
+                throw Refused(reason: "region must lie inside the screenshot (\(picture.width) × \(picture.height)) and be at least 8 pixels each way.")
+            }
+            onStep?("자세히 보는 중")
+            let part: ScreenPicture
+            do { part = try await world.zoom(CGRect(x: from.x, y: from.y, width: to.x - from.x, height: to.y - from.y), display: display, hiding: hidden) } catch {
+                throw Refused(reason: "That part of the screen could not be captured.")
+            }
+            try check()
+            return [part.block, ["type": "text", "text": "That region enlarged (\(part.width) × \(part.height)). Coordinates still refer to the full screenshot."]]
+        case "switch_display":
+            let all = world.displays
+            guard let number = (input["display"] as? NSNumber)?.intValue, all.indices.contains(number - 1) else { throw Refused(reason: "display must be a number from 1 to \(all.count).") }
+            releaseAll("another display")
+            display = all[number - 1].id
+            onStep?("다른 화면 보는 중")
+            let seen = try await look()
+            steady = true
+            return [seen.block, ["type": "text", "text": "Display \(number) of \(all.count) (\(seen.width) × \(seen.height)). Coordinates now refer to this screenshot."]]
         case "left_click", "right_click", "middle_click", "double_click", "triple_click":
             let point = try self.point(input["coordinate"]) ?? pointer
             try refuseOwnWindows(at: point)
+            try await verify(point, first: first)
             onStep?(name == "right_click" ? "오른쪽 클릭하는 중" : "클릭하는 중")
-            let button: CGMouseButton = name == "right_click" ? .right : name == "middle_click" ? .center : .left
+            releaseAll("a click")
+            let button = name == "right_click" ? 1 : name == "middle_click" ? 2 : 0
             try await click(point, button: button, times: name == "double_click" ? 2 : name == "triple_click" ? 3 : 1, flags: flags)
+            did["click", default: 0] += 1
         case "left_click_drag":
             guard let from = try point(input["start_coordinate"]), let to = try point(input["coordinate"]) else { throw Refused(reason: "start_coordinate and coordinate are required.") }
             try refuseOwnWindows(at: from)
+            try await verify(from, first: first)
             onStep?("끌어서 옮기는 중")
+            releaseAll("a drag")
             move(to: from)
             try await pause(0.08)
-            mouse(.leftMouseDown, from, flags: flags)
+            press(at: from, flags: flags)
             for step in 1...12 {
                 let share = CGFloat(step) / 12
-                mouse(.leftMouseDragged, CGPoint(x: from.x + (to.x - from.x) * share, y: from.y + (to.y - from.y) * share), flags: flags)
+                post(.mouse(.drag, at: CGPoint(x: from.x + (to.x - from.x) * share, y: from.y + (to.y - from.y) * share), button: 0, clicks: 1, flags: flags.rawValue))
                 try await pause(0.015)
             }
-            mouse(.leftMouseUp, to, flags: flags)
+            lift(at: to, flags: flags)
+            did["drag", default: 0] += 1
         case "mouse_move":
             guard let to = try point(input["coordinate"]) else { throw Refused(reason: "coordinate is required.") }
-            move(to: to)
+            // With the button down a move is a drag: that is what moves a slider or draws a selection.
+            if buttonDown { post(.mouse(.drag, at: to, button: 0, clicks: 1, flags: 0)) } else { move(to: to) }
         case "left_mouse_down":
+            guard !buttonDown else { throw Refused(reason: "The left button is already down.") }
             try refuseOwnWindows(at: pointer)
-            mouse(.leftMouseDown, pointer)
+            try await verify(pointer, first: first)
+            press(at: pointer, flags: [])
         case "left_mouse_up":
-            mouse(.leftMouseUp, pointer)
+            guard buttonDown else { return [["type": "text", "text": "OK (the button was not down)"]] }
+            lift(at: pointer, flags: [])
+            did["drag", default: 0] += 1
         case "cursor_position":
-            let at = picture.map { CGPoint(x: (pointer.x - $0.bounds.minX) * CGFloat($0.width) / $0.bounds.width, y: (pointer.y - $0.bounds.minY) * CGFloat($0.height) / $0.bounds.height) } ?? pointer
+            let at = picture.map { $0.pixel(of: pointer) } ?? pointer
             return [["type": "text", "text": "X=\(Int(at.x)), Y=\(Int(at.y))"]]
         case "scroll":
+            let at = try point(input["coordinate"])
+            if let at {
+                try refuseOwnWindows(at: at)
+                try await verify(at, first: first)
+                if buttonDown { post(.mouse(.drag, at: at, button: 0, clicks: 1, flags: 0)) } else { move(to: at) }
+            } else {
+                try await verify(nil, first: first)
+            }
             onStep?("스크롤하는 중")
-            if let at = try point(input["coordinate"]) { move(to: at) }
             let amount = Int32(min(30, max(1, (input["scroll_amount"] as? NSNumber)?.intValue ?? 3))) * 60
             let way = input["scroll_direction"] as? String ?? "down"
-            let wheel = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2,
-                                wheel1: way == "up" ? amount : way == "down" ? -amount : 0, wheel2: way == "left" ? amount : way == "right" ? -amount : 0, wheel3: 0)
-            wheel?.flags = flags
-            post(wheel, "scroll \(way) \(amount)")
+            post(.scroll(vertical: way == "up" ? amount : way == "down" ? -amount : 0, horizontal: way == "left" ? amount : way == "right" ? -amount : 0, flags: flags.rawValue))
+            did["scroll", default: 0] += 1
         case "type":
             guard let text = input["text"] as? String else { throw Refused(reason: "text is required.") }
+            try await verify(nil, first: first)
             onStep?("글자를 입력하는 중")
             try await type(text)
+            did["type", default: 0] += 1
         case "key":
             guard let text = input["text"] as? String else { throw Refused(reason: "text is required.") }
-            onStep?("\(text) 누르는 중")
             let (code, flags) = try Self.combination(text)
+            try await verify(nil, first: first)
+            onStep?("\(text) 누르는 중")
             for _ in 0..<min(100, max(1, (input["repeat"] as? NSNumber)?.intValue ?? 1)) {
                 try check()
                 key(code, down: true, flags: flags)
                 key(code, down: false, flags: flags)
                 try await pause(0.03)
             }
+            did["key", default: 0] += 1
         case "hold_key":
             guard let text = input["text"] as? String else { throw Refused(reason: "text is required.") }
             let (code, flags) = try Self.combination(text)
-            key(code, down: true, flags: flags)
-            defer { key(code, down: false, flags: flags) }
-            try await pause(min(5, (input["duration"] as? NSNumber)?.doubleValue ?? 1))
+            try await verify(nil, first: first)
+            onStep?("\(text) 누르고 있는 중")
+            if post(.key(code: code, down: true, flags: flags.rawValue)) { keysDown.append((code, flags.rawValue)) }
+            try await pause(min(10, max(0.05, (input["duration"] as? NSNumber)?.doubleValue ?? 1)), always: true)
+            key(code, down: false, flags: flags)
+            keysDown.removeAll { $0.code == code }
+            did["key", default: 0] += 1
         case "wait":
             onStep?("기다리는 중")
-            try await pause(min(10, (input["duration"] as? NSNumber)?.doubleValue ?? 1))
+            try await pause(min(10, max(0, (input["duration"] as? NSNumber)?.doubleValue ?? 1)))
+            return ok
         default:
             throw Refused(reason: "\(name) is not available here.")
         }
+        stats.actions += 1
+        doubts = 0
         try await pause(0.12)
         return ok
     }
@@ -213,72 +524,65 @@ final class AssistantHands {
     private func point(_ value: Any?) throws -> CGPoint? {
         guard let value else { return nil }
         guard let pair = value as? [NSNumber], pair.count == 2, let picture else { throw Refused(reason: "coordinate must be [x, y] in the last screenshot.") }
-        let x = pair[0].doubleValue, y = pair[1].doubleValue
-        guard x >= 0, y >= 0, x <= Double(picture.width), y <= Double(picture.height) else { throw Refused(reason: "coordinate is outside the screenshot (\(picture.width) × \(picture.height)).") }
-        let bounds = picture.bounds
-        return CGPoint(x: min(bounds.maxX - 1, bounds.minX + x * bounds.width / Double(picture.width)),
-                       y: min(bounds.maxY - 1, bounds.minY + y * bounds.height / Double(picture.height)))
+        guard let point = picture.point(x: pair[0].doubleValue, y: pair[1].doubleValue) else {
+            throw Refused(reason: "coordinate is outside the screenshot (\(picture.width) × \(picture.height)).")
+        }
+        return point
     }
 
     /// ATFM is not operated by its own assistant: its buttons are the user's way of saying yes.
     private func refuseOwnWindows(at point: CGPoint) throws {
-        guard !Self.dry, let main = NSScreen.screens.first else { return }
-        let number = NSWindow.windowNumber(at: NSPoint(x: point.x, y: main.frame.maxY - point.y), belowWindowWithWindowNumber: 0)
-        if NSApp.windows.contains(where: { $0.windowNumber == number && !$0.ignoresMouseEvents }) {
-            throw Refused(reason: "That spot belongs to ATFM itself, which must not be clicked.")
-        }
+        if world.isOwn(point) { throw Refused(reason: "That spot belongs to ATFM itself, which must not be clicked.") }
     }
 
     // MARK: Events
 
-    private func post(_ event: CGEvent?, _ what: String) {
-        trace?(what)
-        guard !Self.dry else { return }
-        lastPosted = Date()
-        event?.post(tap: .cgSessionEventTap)
-    }
-
-    private func mouse(_ type: CGEventType, _ point: CGPoint, button: CGMouseButton = .left, clicks: Int64 = 1, flags: CGEventFlags = []) {
-        pointer = point
-        let event = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: point, mouseButton: button)
-        event?.setIntegerValueField(.mouseEventClickState, value: clicks)
-        event?.flags = flags
-        post(event, "\(Self.name(type)) \(Int(point.x)),\(Int(point.y))")
-    }
-
-    private static func name(_ type: CGEventType) -> String {
-        switch type {
-        case .mouseMoved: return "move"
-        case .leftMouseDown: return "down"
-        case .leftMouseUp: return "up"
-        case .rightMouseDown: return "right down"
-        case .rightMouseUp: return "right up"
-        case .leftMouseDragged: return "drag"
-        default: return "other button"
+    /// Nothing goes out once the task was stopped — except letting go.
+    @discardableResult
+    private func post(_ input: HandsInput, letGo: Bool = false) -> Bool {
+        guard tripped == nil || letGo else {
+            stats.dropped += 1
+            return false
         }
+        trace?(input.words)
+        if case .mouse(_, let at, _, _, _) = input { pointer = at }
+        lastPosted = Date()
+        world.post(input)
+        return true
     }
 
-    private func move(to point: CGPoint) { mouse(.mouseMoved, point) }
+    private func move(to point: CGPoint) { post(.mouse(.move, at: point, button: 0, clicks: 1, flags: 0)) }
 
-    private func click(_ point: CGPoint, button: CGMouseButton, times: Int, flags: CGEventFlags) async throws {
+    private func press(at point: CGPoint, flags: CGEventFlags) {
+        if post(.mouse(.down, at: point, button: 0, clicks: 1, flags: flags.rawValue)) { buttonDown = true }
+    }
+
+    private func lift(at point: CGPoint, flags: CGEventFlags) {
+        buttonDown = false
+        post(.mouse(.up, at: point, button: 0, clicks: 1, flags: flags.rawValue), letGo: true)
+    }
+
+    private func click(_ point: CGPoint, button: Int, times: Int, flags: CGEventFlags) async throws {
         move(to: point)
         try await pause(0.06)
-        let (down, up): (CGEventType, CGEventType) = button == .left ? (.leftMouseDown, .leftMouseUp) : button == .right ? (.rightMouseDown, .rightMouseUp) : (.otherMouseDown, .otherMouseUp)
         for count in 1...times {
-            mouse(down, point, button: button, clicks: Int64(count), flags: flags)
-            mouse(up, point, button: button, clicks: Int64(count), flags: flags)
+            // Down and up go together or not at all.
+            if post(.mouse(.down, at: point, button: button, clicks: count, flags: flags.rawValue)) {
+                post(.mouse(.up, at: point, button: button, clicks: count, flags: flags.rawValue), letGo: true)
+            }
             if count < times { try await pause(0.05) }
         }
     }
 
     private func key(_ code: CGKeyCode, down: Bool, flags: CGEventFlags) {
-        let event = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down)
-        event?.flags = flags
-        post(event, "key \(code) \(down ? "down" : "up") flags \(flags.rawValue)")
+        post(.key(code: code, down: down, flags: flags.rawValue), letGo: !down)
     }
 
-    /// Any script, whatever keyboard layout is on: the characters ride on the event itself.
+    /// Any script, whatever keyboard layout is on: the characters ride on the event itself. Stops in the middle
+    /// when another app takes the keyboard, so the rest does not land in the wrong window.
     private func type(_ text: String) async throws {
+        let front = world.frontApp
+        var typed = 0
         for (index, line) in text.components(separatedBy: "\n").enumerated() {
             if index > 0 {
                 key(36, down: true, flags: [])
@@ -288,17 +592,16 @@ final class AssistantHands {
             var rest = Substring(line)
             while !rest.isEmpty {
                 try check()
+                if options.verifies, world.frontApp != front {
+                    throw Refused(reason: "Stopped typing after \(typed) characters: another app took the keyboard. Decide again from the new screenshot.", changed: true)
+                }
                 var units: [UniChar] = []
                 while let next = rest.first, units.isEmpty || units.count + next.utf16.count <= 16 {
                     units += Array(next.utf16)
                     rest = rest.dropFirst()
+                    typed += 1
                 }
-                for down in [true, false] {
-                    let event = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: down)
-                    event?.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
-                    event?.flags = []
-                    post(event, down ? "type \(units.count) units" : "type up")
-                }
+                if post(.text(units: units, down: true)) { post(.text(units: units, down: false), letGo: true) }
                 try await pause(0.02)
             }
         }
@@ -348,6 +651,7 @@ final class AssistantHands {
         ".": 47, "period": 47, "tab": 48, "space": 49, " ": 49, "`": 50, "grave": 50, "backspace": 51, "escape": 53, "esc": 53,
         "delete": 117, "home": 115, "end": 119, "page_up": 116, "pageup": 116, "prior": 116, "page_down": 121, "pagedown": 121, "next": 121,
         "left": 123, "right": 124, "down": 125, "up": 126, "arrowleft": 123, "arrowright": 124, "arrowdown": 125, "arrowup": 126,
+        "shift": 56, "ctrl": 59, "control": 59, "alt": 58, "option": 58, "super": 55, "cmd": 55, "command": 55,
         "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97, "f7": 98, "f8": 100, "f9": 101, "f10": 109, "f11": 103, "f12": 111,
     ]
     private static let shiftedKeys: [String: String] = [

@@ -607,6 +607,8 @@ final class AssistantCenter {
 
     private func consider(_ look: ScreenLook, trigger: LookTrigger, scene: ScreenScene, picture: ScreenPicture) {
         guard look.needsHelp, !look.situation.isEmpty, session == nil, isWatching else { return }
+        // What was read is a few seconds old by now: help for a screen the user has already left is not offered.
+        guard ScreenEye.scene().bundleID == scene.bundleID else { trace?("stale: the app in front changed while reading"); return }
         let now = Date()
         guard now >= quietUntil else { trace?("keeps quiet for \(Int(quietUntil.timeIntervalSince(now)))s more"); return }
         let signal = HelpSignal(kind: look.kind, trigger: trigger, app: scene.bundleID.isEmpty ? scene.appName : scene.bundleID, appName: scene.appName, confidence: look.confidence)
@@ -692,6 +694,21 @@ final class AssistantCenter {
     }
 
     func controlChanged(_ on: Bool, _ step: String) { bannerChanged?(on, step) }
+
+    /// Only the moment is kept, and only while the Mac is being operated: if ATFM goes away in the middle,
+    /// the next start says so instead of leaving it a mystery. Nothing is ever picked up again by itself.
+    static let openControlKey = "assistantControlOpenedAt"
+    private(set) var leftover: Date? = AssistantCenter.takeLeftover()
+
+    private static func takeLeftover() -> Date? {
+        guard !scratch, let at = UserDefaults.standard.object(forKey: openControlKey) as? Date else { return nil }
+        UserDefaults.standard.removeObject(forKey: openControlKey)
+        return at
+    }
+
+    func controlOpened() { if !Self.scratch { UserDefaults.standard.set(Date(), forKey: Self.openControlKey) } }
+    func controlClosed() { if !Self.scratch { UserDefaults.standard.removeObject(forKey: Self.openControlKey) } }
+    func dismissLeftover() { leftover = nil }
     func needsAccessibility() { lacksAccessibility = true }
     func refreshPermissions() {
         if lacksAccessibility, AXIsProcessTrusted() { lacksAccessibility = false }
@@ -852,7 +869,9 @@ final class AssistantCenter {
             for _ in 0..<400 where isLooking || isTidying || session?.stage == .looking || (session?.busy == true && session?.permission == nil) || (session?.loadingAttachments ?? 0) > 0 { await nap(0.05) }
         }
         await nap(1)
-        for step in script.components(separatedBy: ";") {
+        for written in script.components(separatedBy: ";") {
+            // "allow!": on to the next step at once, without waiting for things to settle.
+            let hurried = written.hasSuffix("!"), step = hurried ? String(written.dropLast()) : written
             let parts = step.split(separator: ":", maxSplits: 1).map(String.init), rest = parts.count > 1 ? parts[1] : ""
             switch parts[0] {
             case "look": debugLook(LookTrigger(rawValue: rest) ?? .routine)
@@ -892,7 +911,7 @@ final class AssistantCenter {
             case "paused": live.debugSpeech(live.speech, paused: rest.isEmpty ? nil : rest)
             default: continue
             }
-            if !["say-now", "stop"].contains(parts[0]), !step.hasSuffix("!") { await settle() } else { await nap(0.15) }
+            if !["say-now", "stop"].contains(parts[0]), !hurried { await settle() } else { await nap(0.05) }
             let last = session?.bubbles.last.map { "\($0.role): \($0.text.replacingOccurrences(of: "\n", with: "⏎")) [\($0.sources.count) sources]" } ?? "-"
             trace?("PLAY \(step.prefix(60)) → \(session.map { "\($0.stage)" } ?? "no card") wantsWords=\(session?.wantsWords == true) situation=\(session?.situation ?? "-") model=\(session?.model.word ?? "-") permission=\(session?.permission != nil) problem=\(session?.problem ?? "-") watching=\(isWatching) rest=\(self.rest.map { "\($0)" } ?? "none") last=\(last)")
         }

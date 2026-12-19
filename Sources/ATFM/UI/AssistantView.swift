@@ -10,6 +10,7 @@ struct AssistantView: View {
     @State private var showAllNotes = false
     @State private var confirmForget = false
     @State private var trusted = true
+    @AppStorage(AssistantHands.Options.key) private var carefulHands = true
     @State private var canSee = true
     /// What is being typed into the box at the bottom, and where it would go if not guessed.
     @State private var telling = ProcessInfo.processInfo.environment["ATFM_DEBUG_ASSISTANT_TELLING"] ?? ""
@@ -28,8 +29,10 @@ struct AssistantView: View {
                 VStack(spacing: 10) {
                     if !center.hasKey { keyCard }
                     if !canSee { permissionCard("화면 기록 권한이 필요해요", "화면을 봐야 도와줄 수 있어요. 허용한 뒤 ATFM을 다시 실행해 주세요.", "Privacy_ScreenCapture") }
+                    if let at = center.leftover { leftoverCard(at) }
                     watchCard
                     shortcutCard
+                    handsCard
                     if center.lacksAccessibility { permissionCard("대신 조작하려면 손쉬운 사용 권한이 필요해요", "대신 해 달라고 부탁할 때만 써요.", "Privacy_Accessibility") }
                     notesCard
                     learningCard
@@ -282,6 +285,39 @@ struct AssistantView: View {
             if center.style == .live { return center.lastLook.map { "실시간으로 지켜보는 중 · 마지막으로 보여 준 때 \(AssistantMemory.clock($0))" } ?? "실시간으로 지켜보는 중" }
             return center.lastLook.map { "조용히 지켜보는 중 · 마지막으로 본 때 \(AssistantMemory.clock($0))" } ?? "조용히 지켜보는 중"
         }
+    }
+
+    /// ATFM went away while it was operating the Mac: said once, and nothing is picked up again by itself.
+    private func leftoverCard(_ at: Date) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "hand.raised").font(.system(size: 17)).foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("대신 조작하던 중에 ATFM이 꺼졌어요").font(.system(size: 12, weight: .semibold))
+                Text("\(at.formatted(date: .omitted, time: .shortened))에 하던 일은 거기서 멈췄고, 이어서 하지 않아요. 어디까지 됐는지 화면에서 확인해 주세요.")
+                    .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 4)
+            Button("알겠어요") { withAnimation(.snappy(duration: 0.2)) { center.dismissLeftover() } }.controlSize(.small)
+        }
+        .padding(12)
+        .card()
+    }
+
+    private var handsCard: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: "cursorarrow.rays").font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.accent)
+                Text("대신 조작").font(.system(size: 12.5, weight: .semibold))
+                Spacer(minLength: 8)
+                Toggle("꼼꼼하게", isOn: $carefulHands).toggleStyle(.switch).controlSize(.mini).font(.system(size: 11))
+            }
+            Text(carefulHands
+                 ? "누르기 전에 화면이 그대로인지 확인하고, 동작마다 결과 화면을 다시 봐요. 부탁하고 허락을 눌러야 시작하고, 마우스나 키보드를 건드리면 바로 멈추며 누르고 있던 것도 놓아요."
+                 : "예전 방식이에요. 화면 확인을 Claude가 따로 요청할 때만 해요. 마우스나 키보드를 건드리면 멈추는 것은 같아요.")
+                .font(.system(size: 10.5)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+        .card()
     }
 
     private var shortcutCard: some View {

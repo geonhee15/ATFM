@@ -1,0 +1,1 @@
+{"look": [{"json": {"seen": "메모 앱", "situation": "메모 앱에 글을 쓰려는 것", "needs_help": true, "confidence": 80, "kind": "error", "helper": "sonnet", "day_title": "메모", "note_title": "메모", "note": "메모를 씀."}, "delay": 1.5}], "tidy": [{"json": {"day_title": "메모", "day_summary": "메모를 씀."}}], "help": [{"blocks": [{"type": "text", "text": "응."}]}]}

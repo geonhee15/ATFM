@@ -81,6 +81,20 @@ final class AssistantSession {
     @ObservationIgnored private var lastFlush = Date.distantPast
     @ObservationIgnored private var unshown = ""
     @ObservationIgnored private var paused = false
+    /// The bubble the answer is being written into.
+    @ObservationIgnored private var place = UUID()
+    /// What the user said while Claude was busy, until the model gets it.
+    @ObservationIgnored private var waiting: [[String: Any]] = []
+    /// The one request to the model that is under way.
+    @ObservationIgnored private var asking: Task<AssistantMessage, Error>?
+    /// At work on the Mac right now.
+    @ObservationIgnored private var hands: AssistantHands?
+    /// The last whole picture of the screen the model was given, and the Mac at that moment: where marks may go.
+    @ObservationIgnored private var shown: (picture: ScreenPicture, front: String, windows: [HandsWindow])?
+
+    private func took(_ picture: ScreenPicture) {
+        shown = (picture, SystemWorld.shared.frontApp, SystemWorld.shared.windows())
+    }
 
     static let mostTurns = 14
     static let pictureWidth: CGFloat = 1680
@@ -117,6 +131,7 @@ final class AssistantSession {
                 let picture = try await ScreenEye.look(width: Self.pictureWidth, hiding: self.center.hiddenIDs)
                 self.picture = picture
                 self.pictureAt = Date()
+                self.took(picture)
                 let look = try await self.center.read(picture, scene: scene, trigger: .asked) { self.dollars += $0 }
                 try Task.checkCancellation()
                 self.situation = look.situation
@@ -168,11 +183,13 @@ final class AssistantSession {
     }
 
     var hasWords: Bool { !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty }
-    var canSend: Bool { hasWords && !busy && loadingAttachments == 0 && stage != .offer && stage != .looking }
+    /// Also while Claude is busy: what is said then cuts in (see `interject`).
+    var canSend: Bool { hasWords && loadingAttachments == 0 && stage != .offer && stage != .looking && (!busy || stage == .talk) }
 
     func send() {
         guard canSend else { return }
         if stage == .guess { return begin(wantsWords && !situation.isEmpty ? .wrong : .explained) }
+        if busy { return interject() }
         let words = takeWords()
         // An answer that broke off in the middle of a search cannot be followed by new words.
         if paused, messages.last?["role"] as? String == "assistant" { messages.removeLast() }
@@ -184,9 +201,50 @@ final class AssistantSession {
 
     /// A ready-made line from a button.
     func say(_ text: String) {
-        guard stage == .talk, !busy else { return }
+        guard stage == .talk else { return }
         draft = text
         send()
+    }
+
+    /// Words sent while Claude is still busy are not lost: an answer in the middle of being written is cut off,
+    /// a question about taking over the Mac counts as answered with no, hands at work stop — and the words go
+    /// to the model together with whatever was under way.
+    private func interject() {
+        let words = takeWords()
+        bubbles.append(words.bubble)
+        waiting += words.blocks
+        center.trace?("said while busy")
+        activity = "방금 한 말부터 보는 중"
+        if permission != nil { settlePermission(false) }
+        hands?.stop()
+        asking?.cancel()
+    }
+
+    /// Puts what was said meanwhile in front of the model, and opens a new bubble below it for the answer.
+    private func deliverWaiting(cut: Bool) {
+        guard !waiting.isEmpty else { return }
+        flush(force: true)
+        let said = bubbles.first(where: { $0.id == place })?.text ?? ""
+        if said.isEmpty { bubbles.removeAll { $0.id == place } }
+        let next = Bubble(role: .assistant, text: "")
+        bubbles.append(next)
+        place = next.id
+        unshown = ""
+        brokeOff = false
+        let note = cut && !said.isEmpty
+            ? "(사용자가 답이 끝나기 전에 끊고 새로 말했습니다. 끊기기 전까지 사용자에게 보인 답의 끝부분: \"\(String(said.suffix(500)))\")"
+            : "(사용자가 기다리는 동안 새로 말했습니다. 앞의 부탁과 어긋나면 이 말을 따릅니다.)"
+        let blocks = [["type": "text", "text": note] as [String: Any]] + waiting
+        waiting = []
+        // An answer that broke off in the middle of a search cannot be followed by new words.
+        if paused, messages.last?["role"] as? String == "assistant" { messages.removeLast() }
+        paused = false
+        if var last = messages.last, last["role"] as? String == "user", let content = last["content"] as? [[String: Any]] {
+            last["content"] = content + blocks
+            messages[messages.count - 1] = last
+        } else {
+            messages.append(["role": "user", "content": blocks])
+        }
     }
 
     func retry() {
@@ -197,6 +255,9 @@ final class AssistantSession {
     func stopAnswer() {
         job?.cancel()
         job = nil
+        waiting = []
+        asking = nil
+        hands?.stop()
         settlePermission(false)
         flush(force: true)
         busy = false
@@ -234,6 +295,7 @@ final class AssistantSession {
             guard !Task.isCancelled else { return }
             if let fresh {
                 self.picture = fresh
+                self.took(fresh)
                 open()
             }
             self.run()
@@ -288,10 +350,10 @@ final class AssistantSession {
         brokeOff = false
         let bubble = Bubble(role: .assistant, text: "")
         bubbles.append(bubble)
-        let place = bubble.id
+        place = bubble.id
         job = Task { [weak self] in
             do {
-                try await self?.converse(into: place)
+                try await self?.converse()
             } catch {
                 if Task.isCancelled { return }
                 self?.problem = AssistantAPI.words(for: error)
@@ -301,17 +363,48 @@ final class AssistantSession {
             self.busy = false
             self.activity = ""
             self.job = nil
-            if let index = self.bubbles.firstIndex(where: { $0.id == place }), self.bubbles[index].text.isEmpty { self.bubbles.remove(at: index) }
+            if let index = self.bubbles.firstIndex(where: { $0.id == self.place }), self.bubbles[index].text.isEmpty { self.bubbles.remove(at: index) }
             self.focusRequests += 1
         }
     }
 
-    private func converse(into place: UUID) async throws {
+    private func converse() async throws {
+        var retried = false
         for _ in 0..<Self.mostTurns {
+            deliverWaiting(cut: false)
             let call = AssistantAPI.Call(apiKey: center.key(), model: model, effort: model.helpEffort, system: system, messages: messages,
                                          tools: AssistantPrompt.helpTools, maxTokens: 24000)
             center.trace?("help asks \(model.word) · \(messages.count) messages")
-            let reply = try await AssistantAPI.send(call) { [weak self] in self?.show($0, in: place) }
+            let spot = place, before = bubbles.first(where: { $0.id == spot })?.text ?? ""
+            // A task of its own, so that new words can cut this one answer off without ending the conversation.
+            let request = Task { try await AssistantAPI.send(call) { [weak self] in self?.show($0, in: spot) } }
+            asking = request
+            let reply: AssistantMessage
+            do {
+                reply = try await withTaskCancellationHandler { try await request.value } onCancel: { request.cancel() }
+                asking = nil
+            } catch {
+                asking = nil
+                guard !Task.isCancelled else { throw error }
+                if !waiting.isEmpty {
+                    center.trace?("answer cut by new words")
+                    deliverWaiting(cut: true)
+                    activity = "생각하는 중"
+                    continue
+                }
+                // The network hiccuped or the service is busy: once more, from where this answer began.
+                if !retried, AssistantHands.isPassing(error) {
+                    retried = true
+                    center.trace?("help request failed; trying again")
+                    unshown = ""
+                    if let index = bubbles.firstIndex(where: { $0.id == spot }) { bubbles[index].text = before }
+                    activity = "연결이 끊겨서 다시 시도하는 중"
+                    try await Task.sleep(nanoseconds: AssistantHands.dry ? 50_000_000 : 1_500_000_000)
+                    activity = "생각하는 중"
+                    continue
+                }
+                throw error
+            }
             let cost = reply.usage.dollars(model)
             dollars += cost
             center.charge(cost, help: true)
@@ -337,6 +430,7 @@ final class AssistantSession {
             messages.append(["role": "assistant", "content": content])
             paused = reply.stopReason == "pause_turn"
             if paused { continue }
+            if !waiting.isEmpty { continue }            // said in the very moment the answer ended
             return
         }
         throw ClaudeError.stream(type: "too_many_turns", message: "")
@@ -365,7 +459,7 @@ final class AssistantSession {
     private func flush(force: Bool) {
         guard !unshown.isEmpty, force || Date().timeIntervalSince(lastFlush) > 0.08 else { return }
         lastFlush = Date()
-        guard let index = bubbles.lastIndex(where: { $0.role == .assistant }) else { unshown = ""; return }
+        guard let index = bubbles.firstIndex(where: { $0.id == place }) ?? bubbles.lastIndex(where: { $0.role == .assistant }) else { unshown = ""; return }
         let piece = unshown
         unshown = ""
         bubbles[index].text += piece
@@ -384,14 +478,63 @@ final class AssistantSession {
         case "look_at_screen":
             activity = "화면 보는 중"
             guard !ScreenEye.isTypingSecret else { return refuse("비밀번호 입력칸이 열려 있어서 화면을 찍지 않음") }
+            let all = SystemWorld.shared.displays
+            var display: CGDirectDisplayID?
+            if let number = (call.input["display"] as? NSNumber)?.intValue {
+                guard all.indices.contains(number - 1) else { return refuse("display는 1에서 \(max(1, all.count)) 사이여야 함") }
+                display = all[number - 1].id
+            }
             do {
-                let picture = try await ScreenEye.look(width: Self.pictureWidth, hiding: center.hiddenIDs)
+                // One part, as sharp as the display has it: for small print.
+                if let numbers = call.input["region"] as? [NSNumber] {
+                    let edge = numbers.map(\.doubleValue)
+                    guard edge.count == 4, let shown, edge[2] - edge[0] >= 8, edge[3] - edge[1] >= 8,
+                          let from = shown.picture.point(x: edge[0], y: edge[1]), let to = shown.picture.point(x: edge[2], y: edge[3]) else {
+                        return refuse("region은 가장 최근에 받은 전체 화면 사진 안의 [x0, y0, x1, y1]이어야 함. 사진이 없으면 region 없이 먼저 볼 것")
+                    }
+                    let part = try await ScreenEye.look(width: 1568, hiding: center.hiddenIDs, display: shown.picture.display,
+                                                        region: CGRect(x: from.x, y: from.y, width: to.x - from.x, height: to.y - from.y))
+                    result["content"] = [part.block, ["type": "text", "text": "그 부분을 크게 본 것 (\(part.width) × \(part.height)). point_at_screen의 좌표는 여전히 전체 화면 사진 기준"]] as [[String: Any]]
+                    return result
+                }
+                let picture = try await ScreenEye.look(width: Self.pictureWidth, hiding: center.hiddenIDs, display: display)
+                took(picture)
                 let scene = ScreenEye.scene()
-                result["content"] = [picture.block, ["type": "text", "text": "앞에 있는 앱: \(scene.appName)\(scene.windowTitle.isEmpty ? "" : " · 창: \(scene.windowTitle)")"]] as [[String: Any]]
+                var words = "앞에 있는 앱: \(scene.appName)\(scene.windowTitle.isEmpty ? "" : " · 창: \(scene.windowTitle)") · 사진 크기 \(picture.width) × \(picture.height)"
+                if all.count > 1, let index = all.firstIndex(where: { $0.id == picture.display }) { words += " · 디스플레이 \(all.count)개 중 \(index + 1)번" }
+                result["content"] = [picture.block, ["type": "text", "text": words]] as [[String: Any]]
                 return result
             } catch {
                 return refuse("화면을 찍지 못함 (화면 기록 권한이 없을 수 있음). 사용자에게 말로 물어볼 것")
             }
+        case "point_at_screen":
+            activity = "화면에 표시하는 중"
+            guard let shown else { return refuse("가장 최근에 받은 전체 화면 사진이 없거나 오래됨. look_at_screen으로 화면을 본 뒤에 표시할 것") }
+            guard let list = call.input["marks"] as? [[String: Any]], !list.isEmpty else { return refuse("marks가 비어 있음") }
+            let world = SystemWorld.shared
+            guard !world.isLocked, !world.isTypingSecret else { return refuse("지금은 화면에 표시하지 않음") }
+            // Drawn only where the screen is still what the model saw: a ring around the wrong thing is worse than none.
+            guard world.frontApp == shown.front else { return refuse("그 사진을 찍은 뒤로 앞에 있는 앱이 바뀌어서 표시하지 않음. look_at_screen으로 다시 보고 표시할 것") }
+            let windows = world.windows(), scale = shown.picture.bounds.width / CGFloat(max(1, shown.picture.width))
+            var marks: [ScreenMark] = []
+            for (index, entry) in list.prefix(4).enumerated() {
+                guard let x = (entry["x"] as? NSNumber)?.doubleValue, let y = (entry["y"] as? NSNumber)?.doubleValue, let center = shown.picture.point(x: x, y: y) else {
+                    return refuse("\(index + 1)번의 x, y가 사진(\(shown.picture.width) × \(shown.picture.height)) 밖임")
+                }
+                let label = (entry["label"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\n", with: " ")
+                guard !label.isEmpty else { return refuse("\(index + 1)번에 label이 없음") }
+                let window = HandsWindow.top(at: center, in: windows)
+                guard HandsWindow.same(window, HandsWindow.top(at: center, in: shown.windows)) else {
+                    return refuse("\(index + 1)번 자리의 창이 사진을 찍은 뒤로 움직이거나 닫혀서 표시하지 않음. look_at_screen으로 다시 보고 표시할 것")
+                }
+                let width = min(shown.picture.bounds.width, CGFloat(max(0, (entry["width"] as? NSNumber)?.doubleValue ?? 0)) * scale)
+                let height = min(shown.picture.bounds.height, CGFloat(max(0, (entry["height"] as? NSNumber)?.doubleValue ?? 0)) * scale)
+                marks.append(ScreenMark(target: CGRect(x: center.x - width / 2, y: center.y - height / 2, width: width, height: height),
+                                        label: String(label.prefix(28)), number: index + 1, window: window))
+            }
+            ScreenMarks.shared.trace = center.trace
+            ScreenMarks.shared.show(marks, world: world, hiding: center.hiddenIDs)
+            return say("화면에 \(marks.count)개 표시함. 같은 내용을 글로 길게 되풀이하지 말 것")
         case "listen":
             activity = "들은 것 떠올리는 중"
             let seconds = (call.input["seconds"] as? NSNumber)?.doubleValue ?? 60
@@ -427,18 +570,25 @@ final class AssistantSession {
             answerPermission = continuation
             permission = Permission(task: task, plan: plan.isEmpty ? task : plan)
         }
-        guard allowed, !Task.isCancelled else { return "사용자가 허락하지 않음. 직접 하는 방법을 알려 줄 것" }
+        guard allowed, !Task.isCancelled else {
+            return waiting.isEmpty ? "사용자가 허락하지 않음. 직접 하는 방법을 알려 줄 것" : "사용자가 허락을 누르지 않고 새로 말함 (그 말은 아래에 있음). 조작은 시작하지 않았음"
+        }
         guard AssistantHands.isAllowed else {
             center.needsAccessibility()
             return "손쉬운 사용 권한이 없어서 시작하지 못함. 사용자에게 시스템 설정 → 개인정보 보호 및 보안 → 손쉬운 사용에서 ATFM을 켜 달라고 할 것"
         }
         controlling = true
+        ScreenMarks.shared.clear("control")
         center.controlChanged(true, "곧 시작해 · 마우스와 키보드에서 손을 떼 줘")
+        center.controlOpened()
+        let hands = AssistantHands()
+        self.hands = hands
         defer {
             controlling = false
+            self.hands = nil
+            center.controlClosed()
             center.controlChanged(false, "")
         }
-        let hands = AssistantHands()
         hands.hidden = center.hiddenIDs
         hands.trace = center.trace
         hands.onStep = { [weak self] in self?.center.controlChanged(true, $0) }
@@ -450,11 +600,20 @@ final class AssistantSession {
         }
         do {
             try await Task.sleep(nanoseconds: AssistantHands.dry ? 100_000_000 : 2_200_000_000)
-            return "한 일: " + (try await hands.run(task: task, apiKey: center.key(), model: model))
+            // Said something in the moment before the start: then it does not start.
+            guard waiting.isEmpty else { throw CancellationError() }
+            center.trace?("control begin")
+            let done = try await hands.run(task: task, apiKey: center.key(), model: model)
+            center.trace?("control end: done")
+            return "한 일: " + done
         } catch let stop as AssistantHands.Stop {
-            return "중간에 멈춤: \(stop.words). 어디까지 됐는지는 look_at_screen으로 확인할 수 있음"
+            center.trace?("control end: \(stop)")
+            return "중간에 멈춤: \(stop.words). 멈추기 전까지 한 것: \(hands.summary). 어디까지 됐는지는 look_at_screen으로 확인할 수 있음"
         } catch {
-            return "중간에 멈춤: \(Task.isCancelled ? "사용자가 멈춤" : AssistantAPI.words(for: error))"
+            let why = Task.isCancelled ? "cancelled" : !waiting.isEmpty ? "new words" : "error"
+            center.trace?("control end: \(why)")
+            let words = Task.isCancelled ? "사용자가 멈춤" : !waiting.isEmpty ? "사용자가 새로 말해서 멈춤 (그 말은 아래에 있음)" : AssistantAPI.words(for: error)
+            return "중간에 멈춤: \(words). 멈추기 전까지 한 것: \(hands.summary)"
         }
     }
 
@@ -508,6 +667,9 @@ final class AssistantSession {
     func close() {
         job?.cancel()
         job = nil
+        waiting = []
+        hands?.stop()
+        ScreenMarks.shared.clear("closed")
         settlePermission(false)
         busy = false
     }

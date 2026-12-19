@@ -447,9 +447,22 @@ Finder의 파일과 폴더에 태그 · 설명을 붙이는 파일 태그 · 안
     1분에 한 번까지(아니라고 하면 3분). Haiku는 도우미로는 뽑히지 않음
   - **할 수 있는 것**: 웹 검색 · 링크 읽기, 화면 다시 보기, 지난 노트 찾기, 기억하기, 체크리스트에 추가. 첨부는 이미지 · 영상 · PDF · 글 파일 ·
     화면 일부 · 클립보드(⊕ 메뉴, 끌어다 놓기, ⌘V). 영상은 소리 없이 장면 사진 최대 12장으로 바꿔 보냄
-  - **대신 해 주기**(마우스 · 키보드): 직접 부탁했을 때만, 무엇을 할지 보여 주고 **허락**을 눌러야 시작. 하는 동안 마우스나 키보드를 건드리면 바로
-    멈추고, 최대 40단계. 비밀번호 칸 · 확인 창 · 시스템 설정 · 비밀번호 앱이 나오면 멈추고, 결제 · 보내기 · 지우기는 하지 않도록 지시해 둠.
-    손쉬운 사용 권한 필요
+  - **대신 해 주기**(마우스 · 키보드, `AssistantHands`): 직접 부탁했을 때만, 무엇을 할지 보여 주고 **허락**을 눌러야 시작. 최대 40단계.
+    비밀번호 칸 · 확인 창 · 시스템 설정 · 비밀번호 앱이 나오면 멈추고, 결제 · 보내기 · 지우기는 하지 않도록 지시해 둠. 손쉬운 사용 권한 필요
+    - **손대면 바로 멈춤**: Claude가 생각하는 동안에도 0.04초마다 지켜보다가, 마우스나 키보드를 건드리면 하던 요청을 버리고 멈춤. 그 뒤에 도착한
+      답은 실행하지 않고, 누르고 있던 마우스 버튼과 키는 어떤 식으로 끝나든(멈춤 · 오류 · 카드 닫기 · ATFM 종료) 놓음
+    - **누르기 전에 확인**: Claude가 화면을 본 뒤로 앞의 앱이 바뀌었거나, 누를 자리의 창이 움직이거나 닫히거나 가려졌거나, 그 자리의 그림이
+      달라졌으면 누르지 않고 새 화면을 보여 주고 다시 정하게 함. 글자를 넣는 중에 다른 앱이 키보드를 가져가면 거기서 멈춤. 세 번 내리 달라지면 그만둠
+    - **결과를 매번 확인**: 동작 뒤에 화면이 멈추기를 기다렸다가(최대 1.2초) 그 화면을 결과와 함께 돌려줌 — Claude가 화면을 따로 청하는 왕복이
+      없어짐. 작은 글자는 그 부분만 선명하게 확대해서 봄(`zoom`). 묶음 가운데 하나가 실패하면 그 뒤는 실행하지 않음
+    - **디스플레이가 여러 개**여도 사진의 좌표를 그 디스플레이의 위치와 배율에 맞춰 옮기고, 다른 디스플레이로 넘어가 볼 수 있음
+    - 연결이 끊기거나 서버가 바쁘면 두 번까지만 다시 시도. 탭의 **대신 조작 → 꼼꼼하게**를 끄면 확인 없이 움직이던 예전 방식으로 돌아감
+    - 조작하던 중에 ATFM이 꺼지면 다음에 켤 때 탭에서 한 번 알려 주고, 하던 일을 저절로 이어서 하지 않음
+  - **화면에 직접 가리키기**(`ScreenMarks`): "어디 눌러?"처럼 말로 풀기 번거로운 자리는 Claude가 화면 위에 동그라미와 짧은 라벨로 표시(최대 4개).
+    클릭을 막지 않고 라벨은 대상을 가리지 않는 쪽에 놓임. 창이 움직이면 따라가고, 창이 닫히거나 가려지거나 크기가 바뀌거나, 그 자리 내용이
+    바뀌거나(스크롤), 그곳을 누르거나, 45초가 지나거나, 카드를 닫으면 지워짐. Claude가 본 화면과 지금 화면이 다르면 그리지 않음
+  - **답하는 중에 끼어들기**: Claude가 답을 쓰거나 도구를 쓰는 중에도 입력해서 보낼 수 있음. 쓰던 답은 거기서 멈추고 새 말이 바로 전해짐
+    (예전에는 버려졌음). 허락을 묻는 중에 말하면 허락하지 않은 것으로 치고 그 말을 전함
   - **실시간으로 지켜보기**(`LiveFeed` · `FeedMind`, 기본): 몇 분에 한 장 찍는 대신 ScreenCaptureKit 스트림 하나로 화면을 끊김 없이 받음(초당 2장까지,
     화면이 그대로면 시스템이 프레임을 주지 않음). Claude API는 영상 · 소리 입력을 받지 않아서 영상을 통째로 흘려보내는 방식은 쓸 수 없고, 대신 영상
     코덱처럼 **달라진 것만** 보냄 — 프레임마다 64 × 40칸 밝기 지문으로 줄여 맥 안에서 비교하고,
@@ -630,6 +643,8 @@ Xcode가 있다면 `Package.swift` 를 열어서 빌드해도 됩니다.
 | `ATFM_DEBUG_CLAUDE_URL=http://127.0.0.1:<포트>` (+`ATFM_DEBUG_DATA_DIR`) | Claude API 대신 이 Mac의 대역 서버로 요청합니다(루프백 주소만, 스크래치 데이터일 때만). `ATFM_DEBUG_CLAUDE_KEY`가 가짜 키, `ATFM_DEBUG_IDEAS_RUN=1`이 루프의 한 줄 한 줄(요청 · 토큰 · 생각 시간 · 표시 · 답 · 프로세스 CPU)을 로그로, `ATFM_DEBUG_IDEAS_ANSWER=approve,reject,open,none`이 차례대로 ✓ ✗ 클릭을 대신하고, `ATFM_DEBUG_IDEAS_THINK` · `ATFM_DEBUG_IDEAS_HOLD`가 최소 생각 시간 · 머무는 시간(초)을 바꿉니다. 스크래치 실행은 실제 키를 읽지 않고 알림음도 내지 않습니다 |
 | `ATFM_DEBUG_IDEAS_SAMPLE=1` (+`ATFM_DEBUG_IDEAS_OPEN=1`, `ATFM_DEBUG_IDEAS_DRAFT="키워드"`) | 아이디어 공장 탭을 가짜 공장 둘로 채웁니다(스냅샷용). OPEN은 첫 공장의 보관함을 펼치고, DRAFT는 그 키워드로 "공장을 만들까요?" 카드를 띄웁니다. `ATFM_DEBUG_IDEAS_PLAN="open:4,ask:1,wait:2,error:6"`은 첫 공장의 그 번호 아이디어 밑에 계획 영역을 펼칩니다(wait는 쓰는 중, error는 실패한 모습 — 요청은 없음) |
 | `ATFM_DEBUG_IDEAS_GROW="plan:4,send:2,step:4,clear:4"` (+`ATFM_DEBUG_DATA_DIR`) | "키우기"를 마우스 없이 차례로 실행합니다(첫 공장의 아이디어 번호로) — plan은 계획 요청(`ATFM_DEBUG_CLAUDE_URL`의 대역 서버가 있을 때만 나감), send는 아이디어를 "언젠가"로, step은 첫걸음을 오늘 할 일로, clear는 계획 지우기. `ATFM_DEBUG_IDEAS_RUN=1`과 함께면 단계마다 "ATFM ideas: grow …"가 남고, 체크리스트도 지정 폴더의 것만 씀 |
+| `ATFM_PROBE_ASSISTANT=hands ATFM --probe` | 컴퓨터 조작과 화면 표시를 **가짜 맥**(가짜 창 목록 · 가짜 화면 · 입력을 받아 적기만 하는 대역)과 **각본대로 답하는 가짜 모델**로 검사합니다 — 동작 순서와 실패 뒤 중단, 디스플레이 · 배율 좌표, 손대면 멈추기와 누른 것 놓기, 권한 철회 · 비밀번호 칸 · 잠금, 화면이 바뀌었을 때 누르지 않기, 끊긴 연결 다시 시도, 라벨 자리 잡기와 표시 지우기. 실제 화면 · 키 · 네트워크는 쓰지 않습니다. `windows`는 실제 창 목록을 **숫자만**(층 · 개수) 보여 주고, `marks:<파일.png>`(+`ATFM_DEBUG_DATA_DIR`)는 표시가 그려진 모습을 가짜 화면 위에 그려 파일로 남깁니다 |
+| `Scripts/assistant-bench/suite.sh <이름>` | `./build.sh debug` 뒤에 실행하면 Assistant를 **각본대로 답하는 대역 서버**(`stub.py`)에 붙여 같은 일을 여러 번 시키고 요약합니다 — 허락부터 끝날 때까지 걸린 시간과 요청 수, 손댄 뒤 멈출 때까지, 누른 버튼을 놓았는지, 바뀐 화면에 누른 횟수, 답하는 중에 한 말이 전해졌는지, 지켜보던 화면을 떠났을 때, 화면 표시, 서버가 바쁠 때. 가짜 화면 · 입력 없음 · 실제 API 없음. 원자료는 `$TMPDIR/atfm-assistant-bench/<이름>/`에 남습니다 |
 | `ATFM_PROBE_ASSISTANT=1\|eye\|feed\|stream ATFM --probe` | ATFM Assistant의 판단하는 부분을 **화면도 요청도 없이** 검사합니다 — 언제 볼지(가짜 하루), 응 / 아니로 배우기, 기억 파일, 직접 알려 주기(늘 / 오늘 짐작, 손으로 고친 파일 읽기, 요청에 넣는 범위), 단축키 이름, 미디어 키. `feed`는 실시간 피드와 귀를 **가짜 프레임 · 가짜 소리**로 검사합니다 — 언제 보여 줄지(가만히 있는 화면, 타자, 장면 전환, 영상, 깜빡이는 커서), 보낼 사진의 크기와 이름표, 들은 것을 글로 만드는 법, 통화 중 판단, 만든 소리(재생하지 않음)로 분류기 돌리기, Haiku 요청 모양. `eye`와 `stream`은 화면 기록 권한이 이미 있을 때만 실제 화면을 메모리에서 한 번 찍거나 스트림을 몇 초 열어 프레임 수 · 크기 · 시간 · 소리 형식 같은 숫자만 출력합니다(내용을 보지 않고, 저장 · 전송 없음) |
 | `ATFM_PROBE_PALETTE=1 ATFM --probe` | 명령 팔레트의 판단하는 부분을 **창도 키 입력도 없이** 가짜 데이터로 검사합니다 — 조합 중인 한글 · 초성 · 다른 이름으로 찾기, 시간 길이와 계산식 읽기, 한 줄 명령, 넣어 둔 것의 순서, 상태에 따른 켜기/끄기, 고르기와 최근에 쓴 것, 속도. 고른 것은 실행하지 않고 이름만 적습니다 |
 | `ATFM_DEBUG_PALETTE="fill;open;type:글;down;run;shot:<png>;close"` (+`ATFM_DEBUG_DATA_DIR`) | 팔레트를 마우스 · 키보드 없이 차례로 움직입니다(가짜 복사 기록 · 할 일 · 메모 채우기, 열기, 치기, ↑↓, Enter, 그림 저장). 창은 화면 밖에 있고 키보드를 받지 않으며, 고른 것은 로그에만 적고 실행하지 않습니다 |
@@ -688,7 +703,7 @@ Sources/ATFM
 ├── Awake/       절전 방지 (IOPMAssertion, pmset disablesleep)
 ├── AI/          Gemini REST 클라이언트(SSE 스트리밍) + 대화 저장
 ├── Ideas/       아이디어 공장 (ClaudeAPI: Messages API 스트리밍 · IdeaPrompt: 프롬프트/중복 판별 · IdeaPlan: 승인한 아이디어의 세 줄 계획 · IdeaFactoryCenter: 공장 · 보관함 · 가동 루프 · IdeaChime: 합성한 알림음 · KeyVault: 키체인)
-├── Assistant/   ATFM Assistant (ScreenEye: 화면 찍기와 가릴 앱 · LiveFeed: 화면 · 소리 스트림 · FeedMind: 무엇을 언제 보여 줄까 · LiveWatch: 보낼 사진 만들기 · AssistantEar: 소리 종류와 받아쓰기 · WatchSense: 언제 볼까 · HelpPolicy: 응/아니로 배우기 · AssistantMemory: 마크다운 기억과 직접 알려 준 것 · AssistantSession: 대화와 도구 · AssistantHands: 컴퓨터 조작 · AssistantCard: 카드 창 · AssistantAPI/Prompt · AssistantCenter: 전체 흐름)
+├── Assistant/   ATFM Assistant (ScreenEye: 화면 찍기와 가릴 앱 · LiveFeed: 화면 · 소리 스트림 · FeedMind: 무엇을 언제 보여 줄까 · LiveWatch: 보낼 사진 만들기 · AssistantEar: 소리 종류와 받아쓰기 · WatchSense: 언제 볼까 · HelpPolicy: 응/아니로 배우기 · AssistantMemory: 마크다운 기억과 직접 알려 준 것 · AssistantSession: 대화와 도구 · AssistantHands: 컴퓨터 조작 · HandsWorld: 조작이 닿는 맥(창 · 화면 · 입력)의 경계 · ScreenMarks: 화면 위 표시 · AssistantCard: 카드 창 · AssistantAPI/Prompt · AssistantCenter: 전체 흐름)
 ├── Palette/     명령 팔레트 (PaletteText: 한글을 자판 단위로 풀어 맞추기 · PaletteParser: 시간 길이 · 계산식 · 한 줄 명령 · PaletteItems: 명령 목록과 넣어 둔 것 · CommandPalette: 순서 매기기와 최근에 쓴 것 · PalettePanel: 창과 키)
 ├── Phone/       폰 연결 (PhonePacket: KDE Connect 패킷과 기기 소개 · PhoneKeys: 이 맥의 열쇠 · 직접 만든 인증서 · 페어링 코드 · PhoneTLS: 소켓 위의 TLS 1.2(역할이 뒤집힘) · PhoneLan: UDP로 찾기, 양방향 연결, 파일 받기 · PhoneMux: 블루투스 채널 하나에 여러 흐름 싣기 · PhoneBlue: 블루투스 인사와 다시 걸기 · PhoneRadio: 맥의 블루투스(서비스 등록 · 직렬 채널) · PhoneBook: 알림과 전화의 규칙 · PhoneCenter: 페어링과 상태 · PhoneToasts: 구석 카드)
 ├── FileTags/    파일 태그 (FileMark: 표시 하나 · FileTagStore: 저장과 파일 따라가기 · FinderLens: Finder에게 묻기(손쉬운 사용) · FileTagHover: 마우스가 멈추면 카드와 그 자리 · FileTagEditor: 입력창 · FileTagServices: 우클릭 서비스)
