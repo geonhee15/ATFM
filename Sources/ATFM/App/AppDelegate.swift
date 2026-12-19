@@ -51,6 +51,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var miniPlayer: MiniPlayerController?
     private let palette = CommandPalette()
     private var palettePanel: PalettePanelController?
+    private var phone: PhoneCenter?
+    private var phoneToasts: PhoneToastController?
     private var fileTags: FileTagStore?
     private var fileTagHover: FileTagHover?
     private var fileTagEditor: FileTagEditorController?
@@ -176,6 +178,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.fileTagHover = fileTagHover
         self.fileTagEditor = fileTagEditor
         setUpFileTags(fileTags, hover: fileTagHover, editor: fileTagEditor)
+        // "폰 연결": an Android phone's notifications and calls, over the KDE Connect protocol. Nothing runs until it is switched on.
+        let phone = PhoneCenter(directory: store.directory)
+        let phoneToasts = PhoneToastController(center: phone)
+        phone.copy = gemini.copyToPasteboard
+        phone.hidesNow = { [weak self] in self?.chatPrivacy.isEnabled ?? false }
+        phone.musicIsPlaying = { [weak nowPlaying] in nowPlaying?.track?.isPlaying ?? false }
+        phone.toggleMusic = { [weak nowPlaying] in nowPlaying?.togglePlayPause() }
+        self.phone = phone
+        self.phoneToasts = phoneToasts
         let miniPlayer = MiniPlayerController(monitor: nowPlaying)
         self.miniPlayer = miniPlayer
         miniPlayer.notch.start()
@@ -195,6 +206,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             keepAwake: keepAwake, gemini: gemini, ideas: ideas, assistant: assistant, converter: converter, downloader: downloader, audioEditor: audioEditor, screenTools: screenTools, autoScroller: autoScroller, autoClicker: autoClicker, chatPrivacy: chatPrivacy, cctv: cctv, bridge: bridge,
                             nowPlaying: nowPlaying, miniPlayer: miniPlayer, sound: soundPanel,
                             fileTags: fileTags, fileTagHover: fileTagHover, editFileTags: { [weak fileTagEditor] in fileTagEditor?.open($0) },
+                            phone: phone,
                             quit: { NSApp.terminate(nil) })
         mark("root view")
         let heightOverride = Double(ProcessInfo.processInfo.environment["ATFM_PANEL_HEIGHT"] ?? "")
@@ -385,6 +397,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         assistant.addToChecklist = { [weak checklist] text, someday in checklist?.add(text, someday: someday) }
         runAssistantDebug(assistant, card: assistantCard)
         assistant.start()
+        runPhoneDebug(phone, toasts: phoneToasts)
+        phone.resume()
         cctv.notify = { [weak self] title, message in
             self?.screenTools.hud.show(.message("\(title) · \(message)", symbol: "web.camera"), duration: 2.5)
         }
@@ -696,6 +710,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         palettePanel?.appearance = appearance
         fileTagHover?.appearance = appearance
         fileTagEditor?.appearance = appearance
+        phoneToasts?.appearance = appearance
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -722,6 +737,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         notchTitle?.shutdown()
         ideas?.shutdown()
         assistant?.shutdown()
+        phone?.shutDown()
         dates?.flush()
         nowPlaying.stop()
     }
@@ -809,6 +825,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { MainActor.assumeIsolated { card.debugSnapshot(to: path) } }
                 }
             }
+        }
+    }
+
+    /// ATFM_DEBUG_PHONE, on scratch data only: made-up words for pictures ("fill", "call", "cards", "pairing", "setup",
+    /// "asked", "away", "quiet", "hide"; ATFM_DEBUG_PHONE_CARD=<png> keeps a picture of the cards), or with
+    /// ATFM_DEBUG_PHONE_PLAY=<steps> a run against a made-up phone on this Mac (ATFM_DEBUG_PHONE_NET names its ports).
+    private func runPhoneDebug(_ phone: PhoneCenter, toasts: PhoneToastController) {
+        let env = ProcessInfo.processInfo.environment
+        guard PhoneCenter.scratch else { return }
+        if let script = env["ATFM_DEBUG_PHONE_PLAY"] {
+            phone.trace = { NSLog("ATFM phone: %@", $0) }
+            Task { await phone.debugPlay(script) }
+        }
+        guard let words = env["ATFM_DEBUG_PHONE"] else { return }
+        phone.debugFill(Set(words.split(separator: ",").map(String.init)))
+        if let path = env["ATFM_DEBUG_PHONE_CARD"] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { MainActor.assumeIsolated { toasts.debugSnapshot(to: path) } }
         }
     }
 
@@ -932,6 +965,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         world.stopwatchHasTime = timers.stopwatchElapsed() > 0
         world.awake = keepAwake.isActive
         world.watching = assistant?.isWatching ?? false
+        world.phoneOn = phone?.isOn ?? false
+        world.phoneConnected = phone?.isConnected ?? false
         world.privacyOn = chatPrivacy.isEnabled
         world.autoClickRunning = autoClicker.isRunning
         world.autoScrollOn = autoScroller.isEnabled
@@ -1067,6 +1102,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .speedTest:
             reveal(.network)
             speedTester.run()
+        case .phoneLink(let on):
+            phone?.setOn(on)
+            say(on ? "폰 연결을 켰어요" : "폰 연결을 껐어요", "smartphone")
+        case .phoneRing:
+            if let phone, let device = phone.phone, device.isLinked {
+                phone.ring(device.id)
+                say("\(device.name)을 울리고 있어요", "bell.and.waves.left.and.right")
+            } else {
+                say("연결된 폰이 없어요", "iphone.slash")
+            }
         case .tagFiles:
             tagFinderSelection()
         case .newNote(let text):

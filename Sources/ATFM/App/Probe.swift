@@ -183,6 +183,10 @@ enum Probe {
             MainActor.assumeIsolated { probeIdeas(); probeIdeaGrowth() }
             return
         }
+        if ProcessInfo.processInfo.environment["ATFM_PROBE_PHONE"] != nil {   // the phone link on made-up packets, and two made-up devices that find each other on this Mac's own address (nothing leaves the Mac, no phone is looked for)
+            MainActor.assumeIsolated { probePhone() }
+            return
+        }
         if let mode = ProcessInfo.processInfo.environment["ATFM_PROBE_FILETAGS"] {   // "1" — file tags on made-up files in the scratch folder: marks that follow a rename, a move and a copy, tags, where the card goes · "finder" — whether Finder tells which file is where (counts only, no names)
             MainActor.assumeIsolated { mode == "finder" ? probeFileTagsFinder() : probeFileTags() }
             return

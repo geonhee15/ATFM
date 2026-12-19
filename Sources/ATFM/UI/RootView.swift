@@ -26,6 +26,7 @@ enum AppTab: String, CaseIterable, Identifiable {
     case ideas
     case assistant
     case files
+    case phone
     case settings
 
     var id: String { rawValue }
@@ -57,6 +58,7 @@ enum AppTab: String, CaseIterable, Identifiable {
         case .ideas: return "lightbulb"
         case .assistant: return "sparkle.magnifyingglass"
         case .files: return "tag"
+        case .phone: return "smartphone"
         case .settings: return "gearshape"
         }
     }
@@ -88,6 +90,7 @@ enum AppTab: String, CaseIterable, Identifiable {
         case .ideas: return "아이디어 공장"
         case .assistant: return "ATFM Assistant"
         case .files: return "파일 태그"
+        case .phone: return "폰 연결"
         case .settings: return "설정"
         }
     }
@@ -134,6 +137,7 @@ struct RootView: View {
     var fileTags: FileTagStore
     var fileTagHover: FileTagHover
     var editFileTags: ([URL]) -> Void
+    var phone: PhoneCenter
     var quit: () -> Void
 
     private var tab: Binding<AppTab> {
@@ -206,6 +210,8 @@ struct RootView: View {
                     }
                 case .files:
                     FileTagsView(store: fileTags, hover: fileTagHover, hotkeys: screenTools.hotkeys, edit: editFileTags)
+                case .phone:
+                    PhoneView(center: phone)
                 case .settings:
                     SettingsView(vm: viewModel, appState: appState, hotkeys: screenTools.hotkeys)
                 }

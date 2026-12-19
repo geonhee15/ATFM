@@ -38,7 +38,7 @@
 		<true/>
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>퀵 CCTV가 같은 Wi-Fi에 있는 폰의 IP 카메라 앱 스트림에 연결하기 위해 필요합니다.</string>
+	<string>같은 Wi-Fi에 있는 폰을 찾아 알림과 전화를 받아 오고(폰 연결), 폰의 IP 카메라 앱 스트림에 연결하기 위해(퀵 CCTV) 필요합니다.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>퀵 CCTV 탭에서 iPhone(연속성 카메라)이나 Mac 카메라의 영상을 보여주고 움직임을 감지하기 위해 필요합니다. 영상은 이 Mac에만 남습니다.</string>
 	<key>NSAudioCaptureUsageDescription</key>

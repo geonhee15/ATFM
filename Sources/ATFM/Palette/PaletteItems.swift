@@ -27,6 +27,8 @@ enum PaletteAction: Equatable {
     case mute(Bool)
     case speedTest
     case tagFiles
+    case phoneLink(Bool)
+    case phoneRing
     case newNote(String)
     case addTodo(String, someday: Bool)
     case toggleTodo(UUID)
@@ -82,6 +84,8 @@ struct PaletteWorld {
     var stopwatchHasTime = false
     var awake = false
     var watching = false
+    var phoneOn = false
+    var phoneConnected = false
     var privacyOn = false
     var autoClickRunning = false
     var autoScrollOn = false
@@ -128,6 +132,7 @@ enum PaletteCatalog {
         .ideas: ["ideas", "아이디어", "claude", "클로드"],
         .assistant: ["assistant", "어시스턴트", "도우미", "상시 감시", "직접 알려 주기"],
         .files: ["files", "file tags", "태그", "꼬리표", "파일 설명", "finder"],
+        .phone: ["phone", "핸드폰", "휴대폰", "안드로이드", "android", "알림", "전화", "kde connect", "갤럭시"],
         .settings: ["settings", "환경설정", "preferences", "테마", "로그인 시 실행"],
     ]
 
@@ -170,6 +175,9 @@ enum PaletteCatalog {
             ["chat privacy", "대화 가리기", "블러"])
         add("watch", world.watching ? "상시 감시 끄기" : "상시 감시 켜기", world.watching ? "eye.slash.circle" : "eye.circle", .assistantWatch(!world.watching),
             ["assistant watch", "어시스턴트", "화면 지켜보기"])
+        add("phone", world.phoneOn ? "폰 연결 끄기" : "폰 연결 켜기", world.phoneOn ? "iphone.slash" : "smartphone", .phoneLink(!world.phoneOn),
+            ["phone link", "핸드폰", "휴대폰", "안드로이드", "알림 받기"])
+        if world.phoneConnected { add("phone.ring", "폰 울리기", "bell.and.waves.left.and.right", .phoneRing, ["find my phone", "폰 찾기", "핸드폰 찾기", "휴대폰 찾기", "벨"]) }
         add("help", "도움 부르기", "sparkle.magnifyingglass", .assistantHelp, ["assistant help", "어시스턴트", "도와줘", "claude"])
         add("autoclick", world.autoClickRunning ? "오토클릭 정지" : "오토클릭 시작", "cursorarrow.click.2", .autoClick(!world.autoClickRunning),
             ["auto click", "자동 클릭"], subtitle: world.autoClickRunning ? nil : "탭에서 정한 대로 바로 누르기 시작해요")
