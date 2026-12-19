@@ -170,6 +170,16 @@ enum EarLanguage: String, CaseIterable, Identifiable {
         }
     }
 
+    /// From a word for it, as a model would write one: "ko", "en-US", "日本語".
+    init?(word: String) {
+        let word = word.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !word.isEmpty else { return nil }
+        if word.hasPrefix("ko") || word.contains("한국") { self = .korean }
+        else if word.hasPrefix("en") || word.contains("영어") { self = .english }
+        else if word.hasPrefix("ja") || word.hasPrefix("jp") || word.contains("일본") || word.contains("日本") { self = .japanese }
+        else { return nil }
+    }
+
     static var standard: EarLanguage {
         switch Locale.current.language.languageCode?.identifier {
         case "ko": return .korean
@@ -565,6 +575,50 @@ final class SpeechWriter: @unchecked Sendable {
         Task {
             await analyzer.cancelAndFinishNow()
             reader?.cancel()
+        }
+    }
+
+    /// All the sound has been given: it is written down to the end, and the writer is done. Comes back when the
+    /// last line is out — or after `seconds`, with what there is by then.
+    func finish(within seconds: Double) async {
+        let input = lock.withLock { () -> AsyncStream<AnalyzerInput>.Continuation? in
+            let input = self.input
+            self.input = nil
+            return input
+        }
+        input?.finish()
+        let analyzer = analyzer, reader = reader
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            let once = Once { done.resume() }
+            Task {
+                try? await analyzer.finalizeAndFinishThroughEndOfInput()
+                await reader?.value
+                once.fire()
+            }
+            Task {
+                try? await Task.sleep(nanoseconds: UInt64(max(1, seconds) * 1_000_000_000))
+                guard once.fire() else { return }
+                reader?.cancel()
+                await analyzer.cancelAndFinishNow()
+            }
+        }
+    }
+
+    /// Something that happens once, whoever gets there first.
+    private final class Once: @unchecked Sendable {
+        private let lock = NSLock()
+        private var body: (() -> Void)?
+        init(_ body: @escaping () -> Void) { self.body = body }
+
+        /// True for the one who did it.
+        @discardableResult func fire() -> Bool {
+            let body = lock.withLock { () -> (() -> Void)? in
+                let body = self.body
+                self.body = nil
+                return body
+            }
+            body?()
+            return body != nil
         }
     }
 }

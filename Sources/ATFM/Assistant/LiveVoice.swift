@@ -25,14 +25,26 @@ enum VoicePatience: String, CaseIterable, Identifiable {
 /// What to do with what the microphone hears while the Mac itself is playing something out loud (a video, a
 /// lecture): most of it is not the user then.
 enum LoudMode: String, CaseIterable, Identifiable {
+    /// The Mac's own sound is taken out of what the microphone hears: the user's voice is what is left.
+    case separate
     case call, all, none
 
     var id: String { rawValue }
     var title: String {
         switch self {
+        case .separate: return "내 목소리만 가려 듣기"
         case .call: return "\"클로드\"라고 부를 때만"
         case .all: return "다 듣기"
         case .none: return "듣지 않기"
+        }
+    }
+
+    var about: String {
+        switch self {
+        case .separate: return "맥에서 나는 소리(영상 · 음악)는 덜어 내고 내 목소리만 들어요. 맥의 소리는 덜어 내는 데만 쓰고(최근 45초만 메모리에 둬요), 그 소리에 대해 물을 때만 맥 안에서 받아 적어요. 맥의 소리를 읽으려면 macOS가 \"시스템 오디오 녹음\" 권한을 한 번 물을 수 있어요. 권한이 없거나 소리를 읽지 못하면 \"클로드\"라고 부를 때만 들어요."
+        case .call: return "맥에서 소리가 나는 동안에는 \"클로드\"라고 부른 말만 받아요."
+        case .all: return "맥에서 소리가 나도 들리는 말을 모두 받아요. 영상 속의 말에 반응할 수 있어요."
+        case .none: return "맥에서 소리가 나는 동안에는 마이크를 듣지 않아요."
         }
     }
 }
@@ -54,6 +66,28 @@ enum VoiceRoute {
         // The built-in output with something in the jack reads 'hdpn'.
         if transport == kAudioDeviceTransportTypeBuiltIn, number(kAudioDevicePropertyDataSource, kAudioObjectPropertyScopeOutput) == 0x6864_706E { return false }
         return true
+    }
+
+    /// Nothing comes out although something plays: the output is muted, or turned all the way down.
+    static func isSilenced() -> Bool {
+        guard let device = AudioProcesses.defaultOutputDevice() else { return false }
+        var mute = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyMute, mScope: kAudioObjectPropertyScopeOutput, mElement: kAudioObjectPropertyElementMain)
+        var muted: UInt32 = 0, size = UInt32(MemoryLayout<UInt32>.size)
+        if AudioObjectHasProperty(device.id, &mute), AudioObjectGetPropertyData(device.id, &mute, 0, nil, &size, &muted) == noErr, muted != 0 { return true }
+        // 'vmvc': the volume as the menu bar shows it.
+        var volume = AudioObjectPropertyAddress(mSelector: 0x766D_7663, mScope: kAudioObjectPropertyScopeOutput, mElement: kAudioObjectPropertyElementMain)
+        var value: Float32 = 1
+        size = UInt32(MemoryLayout<Float32>.size)
+        if AudioObjectHasProperty(device.id, &volume), AudioObjectGetPropertyData(device.id, &volume, 0, nil, &size, &value) == noErr, value < 0.005 { return true }
+        return false
+    }
+
+    /// The Mac's sound reaches its microphone, and from where: the device it comes out of, by the system's own
+    /// name for it. Nil when it does not (headphones, muted). What was learned about one way out is no use for
+    /// another; the name never leaves the app's memory.
+    static func room() -> String? {
+        guard playsAloud(), !isSilenced() else { return nil }
+        return AudioProcesses.defaultOutputDevice()?.uid ?? "?"
     }
 }
 
@@ -296,6 +330,49 @@ enum VoiceWords {
     }
 }
 
+/// How much of an utterance was the Mac's own sound: the microphone's power while somebody (or something) was
+/// as loud as a voice, and the part of it the Mac's sound accounts for. The pause after the words does not
+/// count — that belongs to the Mac anyway — and what was loud just before the utterance was noticed does.
+struct MacShare {
+    private var lately: [(raw: Float, mac: Float, loud: Bool)] = []
+    private var counting = false
+    private var raw: Float = 0
+    private var mac: Float = 0
+
+    /// One buffer: the microphone's power, the Mac's part of it, and whether what is left is as loud as a voice.
+    mutating func add(raw: Float, mac: Float, loud: Bool) {
+        if counting, loud {
+            self.raw += raw
+            self.mac += mac
+        }
+        lately.append((raw, mac, loud))
+        if lately.count > 6 { lately.removeFirst() }
+    }
+
+    /// An utterance began, a few buffers ago.
+    mutating func begin() {
+        counting = true
+        raw = 0
+        mac = 0
+        for past in lately where past.loud {
+            raw += past.raw
+            mac += past.mac
+        }
+    }
+
+    /// It is over. Nil when none was under way.
+    mutating func end() -> Float? {
+        guard counting else { return nil }
+        counting = false
+        return raw > 0 ? min(1, mac / raw) : 0
+    }
+
+    mutating func reset() {
+        counting = false
+        lately = []
+    }
+}
+
 /// What the microphone side tells the bar. Everything arrives on the main thread, in order.
 enum VoiceEvent: Equatable {
     /// How loud it is right now, 0...1, for the orb.
@@ -305,6 +382,9 @@ enum VoiceEvent: Equatable {
     case said(String)
     case dropped
     case failed(String)
+    /// How much of the utterance that `said` is about to bring was the Mac's own sound, 0...1. Only comes while
+    /// that sound is being taken out of the microphone's, and then right before every `said`.
+    case mac(Float)
 }
 
 /// Where the microphone stands.
@@ -354,6 +434,26 @@ final class MicVoice: @unchecked Sendable {
     private var running = false
     private var lastLevel = Date.distantPast
     private var observer: NSObjectProtocol?
+    /// Takes the Mac's own sound out, while that is wanted; the way out the sound takes that it has learned.
+    private var cut: EchoCut?
+    private var room = ""
+    private var down: ToSixteen?
+    private var downFed = 0
+    /// What has come out of `cut` and is not a whole buffer yet.
+    private var cleaned: [Float] = []
+    private var cleanedFrames: [EchoCut.Frame] = []
+    private var share = MacShare()
+    /// What each way out has taught, for the next time it is the one (in memory only).
+    private static let rooms = Rooms()
+
+    private final class Rooms: @unchecked Sendable {
+        private let lock = NSLock()
+        private var known: [String: EchoCut.Memory] = [:]
+        subscript(room: String) -> EchoCut.Memory? {
+            get { lock.withLock { known[room] } }
+            set { lock.withLock { known[room] = newValue } }
+        }
+    }
 
     static var isAllowed: Bool { AVCaptureDevice.authorizationStatus(for: .audio) == .authorized }
 
@@ -375,6 +475,7 @@ final class MicVoice: @unchecked Sendable {
             self.writer = writer
             self.turns = VoiceTurns(settings: settings)
             self.gated = false
+            self.share.reset()
             return self.open()
         }
         guard opened else {
@@ -407,6 +508,16 @@ final class MicVoice: @unchecked Sendable {
             turns.reset()
             recent = []
             recentSeconds = 0
+            separate(from: nil)
+        }
+    }
+
+    /// The Mac's own sound is taken out of what the microphone hears, while a room is given: the name of the way
+    /// out the sound takes (`VoiceRoute.room`). Nil: the microphone's sound as it is.
+    func setSeparation(room: String?, source: MacSound = .shared) {
+        queue.async {
+            guard self.running || room == nil else { return }
+            self.separate(from: room, source: source)
         }
     }
 
@@ -426,6 +537,85 @@ final class MicVoice: @unchecked Sendable {
     func update(_ settings: VoiceTurns.Settings) { queue.async { self.turns.settings = settings } }
 
     // MARK: On the queue
+
+    private func separate(from next: String?, source: MacSound = .shared) {
+        guard next != (cut == nil ? nil : room) else { return }
+        if let cut {
+            // Worth keeping once most of it is known.
+            if cut.learned > EchoCut.bins / 2 { Self.rooms[room] = cut.memory }
+            source.setListener(nil, for: "voice")
+        }
+        cut = nil
+        down = nil
+        downFed = 0
+        cleaned = []
+        cleanedFrames = []
+        share.reset()
+        // The sound changes its rate here: whoever was speaking says it again.
+        if turns.isFeeding {
+            writer?.pause()
+            tell(.dropped)
+        }
+        turns.reset()
+        sense.reset()
+        recent = []
+        recentSeconds = 0
+        guard let next else { return }
+        let cut = EchoCut()
+        if let memory = Self.rooms[next] { cut.memory = memory }
+        self.cut = cut
+        room = next
+        source.setListener({ [weak self] chunk, time in
+            self?.queue.async { self?.reference(chunk, at: time) }
+        }, for: "voice")
+    }
+
+    /// What the Mac played, from its tap.
+    private func reference(_ chunk: [Float], at time: Double) {
+        guard running, !gated, let cut else { return }
+        absorb(cut.reference(chunk, at: time))
+    }
+
+    /// The microphone's sound goes through `cut`, at 16 kHz; what comes out goes on as the microphone's did.
+    private func clean(_ buffer: AVAudioPCMBuffer, at time: Double, with cut: EchoCut) -> Bool {
+        let rate = buffer.format.sampleRate
+        if down == nil || down?.from != rate {
+            down = ToSixteen(from: rate)
+            downFed = 0
+        }
+        guard var down, let data = buffer.floatChannelData else { return false }
+        let count = Int(buffer.frameLength)
+        let at = down.nextAt
+        let low = down.take(data[0], count: count)
+        self.down = down
+        // The first sample out lies this far into (or before) this buffer.
+        let offset = (at - Double(downFed)) / rate
+        downFed += count
+        if !low.isEmpty { absorb(cut.microphone(low, at: time + offset)) }
+        return true
+    }
+
+    private func absorb(_ out: EchoCut.Out) {
+        guard !out.samples.isEmpty else { return }
+        cleaned.append(contentsOf: out.samples)
+        cleanedFrames.append(contentsOf: out.frames)
+        // 64 ms at a time: four of its frames.
+        let size = 4 * EchoCut.hop
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: EchoCut.rate, channels: 1) else { return }
+        while cleaned.count >= size {
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(size)), let data = buffer.floatChannelData else { break }
+            cleaned.withUnsafeBufferPointer { data[0].update(from: $0.baseAddress!, count: size) }
+            buffer.frameLength = AVAudioFrameCount(size)
+            var raw: Float = 0, mac: Float = 0
+            for frame in cleanedFrames.prefix(4) {
+                raw += frame.raw
+                mac += frame.mac
+            }
+            cleaned.removeFirst(size)
+            cleanedFrames.removeFirst(min(4, cleanedFrames.count))
+            hear(buffer, whose: (raw, mac))
+        }
+    }
 
     private func open() -> Bool {
         if listen(builtIn: !plain) {
@@ -460,10 +650,11 @@ final class MicVoice: @unchecked Sendable {
             NSLog("ATFM live voice: no microphone format (%.0f Hz, %d ch)", hardware.sampleRate, Int(hardware.channelCount))
             return false
         }
-        let tap: AVAudioNodeTapBlock = { [weak self] buffer, _ in
+        let tap: AVAudioNodeTapBlock = { [weak self] buffer, when in
             // The engine takes its buffer back after this call: what goes on to the queue is a copy.
             guard let self, let copy = Self.copy(buffer) else { return }
-            self.queue.async { self.process(copy) }
+            let time = when.isHostTimeValid ? AVAudioTime.seconds(forHostTime: when.hostTime) : nil
+            self.queue.async { self.process(copy, at: time) }
         }
         var tapped = ObjC.survives { input.installTap(onBus: 0, bufferSize: 2048, format: hardware, block: tap) }
         if !tapped {
@@ -536,11 +727,19 @@ final class MicVoice: @unchecked Sendable {
         tell(.failed(words))
     }
 
-    private func process(_ buffer: AVAudioPCMBuffer) {
+    private func process(_ buffer: AVAudioPCMBuffer, at time: Double?) {
         guard running, !gated else { return }
+        if let cut, let time, clean(buffer, at: time, with: cut) { return }
+        hear(buffer, whose: nil)
+    }
+
+    /// One buffer of what is listened to: the microphone's sound, or that with the Mac's own taken out — then
+    /// with how much of the microphone's power was the Mac's.
+    private func hear(_ buffer: AVAudioPCMBuffer, whose: (raw: Float, mac: Float)?) {
         let seconds = Double(buffer.frameLength) / buffer.format.sampleRate
         let decibels = AssistantEar.level(buffer)
         let wasFeeding = turns.isFeeding
+        if let whose { share.add(raw: whose.raw, mac: whose.mac, loud: decibels > turns.threshold - 4) }
         // Is there a voice in it? Only looked into when it is loud enough to matter.
         var voiced = 0.0
         if decibels > turns.threshold - 10, let data = buffer.floatChannelData {
@@ -552,6 +751,7 @@ final class MicVoice: @unchecked Sendable {
         if commands.contains(.begin) {
             for old in recent { writer?.feed(old) }
             tell(.began)
+            if whose != nil { share.begin() } else { share.reset() }
         }
         // From the first syllable to the pause after the last one — the pause too: whoever only took a breath is still heard.
         if wasFeeding || turns.isFeeding { writer?.feed(buffer) }
@@ -579,8 +779,12 @@ final class MicVoice: @unchecked Sendable {
     private func act(on command: VoiceTurns.Command) {
         switch command {
         case .draft(let text): tell(.draft(text))
-        case .say(let text): tell(.said(text))
-        case .drop: tell(.dropped)
+        case .say(let text):
+            if let part = share.end(), cut != nil { tell(.mac(part)) }
+            tell(.said(text))
+        case .drop:
+            _ = share.end()
+            tell(.dropped)
         case .begin, .finalize: break
         }
     }

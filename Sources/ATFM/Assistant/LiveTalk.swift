@@ -50,6 +50,8 @@ final class LiveTalk {
     private(set) var hearingOver = false
     /// The Mac itself is playing something out loud, and only what calls the bar by name gets through.
     private(set) var loudNow = false
+    /// The Mac's own sound is being taken out of what the microphone hears right now.
+    private(set) var separatesNow = false
     private(set) var focusRequests = 0
     /// What speaking needs that is not there (asked without any prompt, for the settings).
     private(set) var missing: VoiceState.Need?
@@ -73,7 +75,12 @@ final class LiveTalk {
     /// Work with a cursor of its own in one window, leaving the pointer and the keyboard to the user.
     var ownCursor: Bool { didSet { keep(ownCursor, "liveOwnCursor") } }
     /// What is done with words heard while the Mac itself is playing something out loud.
-    var loudMode: LoudMode { didSet { keep(loudMode.rawValue, "liveLoudMode") } }
+    var loudMode: LoudMode {
+        didSet {
+            keep(loudMode.rawValue, "liveLoudMode")
+            syncSound()
+        }
+    }
 
     var isAwake: Bool { phase != .asleep }
     /// Too much of what was heard was not meant for the bar: until it is called by its name (or written to), spoken words are let pass.
@@ -109,11 +116,31 @@ final class LiveTalk {
     /// The way to the model; the checks put a scripted one here.
     @ObservationIgnored var ask: (AssistantAPI.Call, @escaping (AssistantStream.Event) -> Void, @escaping (AssistantMessage.ToolCall) -> Void) async throws -> AssistantMessage
         = { call, onEvent, onCall in try await AssistantAPI.send(call, onEvent: onEvent, onCall: onCall) }
-    /// Whether the Mac itself is playing something (what the microphone hears may be that).
+    /// Whether the Mac itself is playing something (what the microphone hears may be that) — as far as can be
+    /// told without listening to it: some app has a way out for sound open. A browser keeps one open long after
+    /// its video is over, so this says yes too often; `soundsNow` asks the sound itself where it can.
     @ObservationIgnored var isPlaying: () -> Bool = {
         let me = ProcessInfo.processInfo.processIdentifier
         return AudioProcesses.list().contains { $0.isRunningOutput && $0.pid != me } && VoiceRoute.playsAloud()
     }
+    /// The Mac's own sound, read from the system's output. Nil on made-up data: nothing is tapped then.
+    @ObservationIgnored var macSound: MacSoundSource? = AssistantCenter.scratch ? nil : MacSound.shared
+    /// The way out the Mac's sound takes, where it reaches the microphone (see `VoiceRoute.room`).
+    @ObservationIgnored var soundRoom: () -> String? = { VoiceRoute.room() }
+    /// Listens to what the Mac played: seconds back, seconds ahead, the language. Nil: the Mac's own ears.
+    @ObservationIgnored var hearMac: ((Double, Double, EarLanguage) async -> String)?
+    @ObservationIgnored private var soundWanted = false
+    @ObservationIgnored private var room: String?
+    @ObservationIgnored private var cutRoom: String?
+    /// How much of the utterance that is about to arrive was the Mac's own sound.
+    @ObservationIgnored private var macPart: Float?
+
+    /// From this much of an utterance on, the Mac said it itself: it is no request and no answer.
+    static let macsOwn: Float = 0.78
+    /// …from this much on it is hard to say whose words they were: a "yes" is not taken.
+    static let macsLikely: Float = 0.6
+    /// …and from this much on the Mac's sound was at least part of it: a quick judge looks at the words.
+    static let macsPart: Float = 0.3
 
     static let mostRounds = 16
     /// Spoken words in a row that were not meant for the bar before it only answers to its name: a room full of
@@ -177,7 +204,7 @@ final class LiveTalk {
         patience = VoicePatience(rawValue: scratch ? "" : defaults.string(forKey: "livePatience") ?? "") ?? .normal
         asksFirst = scratch ? false : defaults.bool(forKey: "liveAsksFirst")
         ownCursor = scratch ? false : defaults.object(forKey: "liveOwnCursor") as? Bool ?? true
-        loudMode = LoudMode(rawValue: scratch ? "" : defaults.string(forKey: "liveLoudMode") ?? "") ?? .call
+        loudMode = LoudMode(rawValue: scratch ? "" : defaults.string(forKey: "liveLoudMode") ?? "") ?? .separate
     }
 
     private func keep(_ value: Any, _ key: String) { if !AssistantCenter.scratch { UserDefaults.standard.set(value, forKey: key) } }
@@ -272,9 +299,46 @@ final class LiveTalk {
             strangers = 0
             trace?("live: listening to everything again")
         }
-        let loud = loudMode == .call && mic == .on && isPlaying()
-        if loud != loudNow { loudNow = loud }
         checkMicrophone()
+        syncSound()
+        let loud = (loudMode == .call || (loudMode == .separate && !separatesNow)) && mic == .on && soundsNow
+        if loud != loudNow { loudNow = loud }
+    }
+
+    /// Something a microphone could take for a voice is coming out of the Mac right now. Where the Mac's sound
+    /// is being read, and has proved that it can be, it is asked itself: silence is silence, whoever holds a
+    /// way out open.
+    private var soundsNow: Bool {
+        // Only where the bar itself reads that sound: for a moment it may run for somebody else (the model asked
+        // to hear what is playing), and then where the sound goes has not been looked at.
+        if soundWanted, let macSound, macSound.isRunning, macSound.isTrusted { return macSound.isSounding && room != nil }
+        return isPlaying()
+    }
+
+    /// The Mac's own sound is read while that is of use — the bar awake, listening, and set to tell that sound
+    /// from the user's voice — and the microphone side is told whether to take it out: only where it can reach
+    /// the microphone at all (not into headphones, not muted), and only while it is really arriving.
+    ///
+    /// Looked at again every second while awake, and when the setting or the microphone changes. (Not private:
+    /// the checks on made-up data do not wait for the clock.)
+    func syncSound() {
+        let wants = isAwake && loudMode == .separate && mic == .on
+        if wants != soundWanted {
+            soundWanted = wants
+            macSound?.setWanted(wants, for: "live")
+            // It takes a moment to start; the next look does not wait for the clock.
+            if wants { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.syncSound() } }
+        }
+        room = wants ? soundRoom() : nil
+        // A tap that has never delivered a sound is not believed: without the permission it hands over silence
+        // and nobody says so, and the Mac's sound would then pass for a voice with nothing to hold it back.
+        let reads = (macSound?.isRunning ?? false) && (macSound?.isTrusted ?? false)
+        let next = wants && reads ? room : nil
+        guard next != cutRoom else { return }
+        cutRoom = next
+        separatesNow = next != nil
+        trace?("live: the Mac's own sound is \(next != nil ? "taken out" : "left in")")
+        if #available(macOS 26.0, *), let voice = voice as? MicVoice { voice.setSeparation(room: next) }
     }
 
     /// The pointer is over the bar: what it says stays.
@@ -373,7 +437,7 @@ final class LiveTalk {
         takenOverBy = nil
         phase = .thinking
         replyDone = .distantFuture
-        let loud = spoken && isPlaying()
+        let loud = spoken && soundsNow
         turn = Task { [weak self] in
             // The turn before has let go of everything before this one looks at the screen.
             await old?.value
@@ -810,9 +874,21 @@ final class LiveTalk {
             add(text("text"), call.input["someday"] as? Bool ?? false)
             say("체크리스트에 넣음")
         case "listen":
-            let seconds = (call.input["seconds"] as? NSNumber)?.doubleValue ?? 60
-            guard center.isWatching, center.listens else { return say("들은 것이 없음: 상시 감시의 \"나오는 소리도 듣기\"가 꺼져 있음. 켜 두면 그때부터 들을 수 있다고 알려 줄 것") }
-            say(center.heardReport(seconds: seconds) ?? "지난 \(Int(min(max(seconds, 10), 300)))초 동안 들린 소리가 없음")
+            let back = (call.input["seconds"] as? NSNumber)?.doubleValue ?? 20
+            let ahead = min(max(0, (call.input["wait"] as? NSNumber)?.doubleValue ?? 0), MacEar.longestAhead)
+            let language = EarLanguage(word: text("language")) ?? center.earLanguage
+            // The watching side has been writing it down as it went, and reaches further back.
+            if ahead <= 0, center.isWatching, center.listens, let report = center.heardReport(seconds: back) { return say(report) }
+            activity = ahead > 0 ? "맥에서 나오는 소리 듣는 중" : "방금 나온 소리 받아 적는 중"
+            let hidden = center.hiddenIDs
+            let words: String
+            if let hearMac {
+                words = await hearMac(min(max(0, back), MacEar.furthestBack), ahead, language)
+            } else {
+                words = await MacEar.listen(back: back, ahead: ahead, language: language, hidden: hidden)
+            }
+            guard !Task.isCancelled else { return }
+            say(words)
         case "hand_over":
             guard let next = AssistantModel(word: text("to")), round.above.contains(next) else { return refuse("넘길 수 없는 모델") }
             round.next = next
@@ -884,6 +960,7 @@ final class LiveTalk {
             self.mic = state
             if state != .on { self.voice = nil }
             self.trace?("live: microphone \(state)")
+            self.syncSound()
         }
     }
 
@@ -895,6 +972,11 @@ final class LiveTalk {
         level = 0
         heard = ""
         if phase == .hearing { phase = .idle }
+        // The next microphone starts with the sound as it is.
+        cutRoom = nil
+        separatesNow = false
+        macPart = nil
+        syncSound()
     }
 
     private var voiceSettings: VoiceTurns.Settings {
@@ -951,7 +1033,7 @@ final class LiveTalk {
     private func checkMicrophone() {
         guard #available(macOS 26.0, *), let voice = voice as? MicVoice else { return }
         var reason = AssistantEar.reasonNotToListen(hidden: [])
-        if reason == nil, loudMode == .none, isPlaying() { reason = "맥에서 소리가 나는 동안에는 듣지 않아요" }
+        if reason == nil, loudMode == .none, soundsNow { reason = "맥에서 소리가 나는 동안에는 듣지 않아요" }
         switch (mic, reason) {
         case (.on, let reason?):
             voice.setGate(true)
@@ -973,6 +1055,7 @@ final class LiveTalk {
             level = value
         case .began:
             heard = ""
+            macPart = nil
             if phase == .idle { phase = .hearing } else if isBusy { hearingOver = true }
         case .draft(let text):
             heard = text
@@ -982,10 +1065,15 @@ final class LiveTalk {
             heard = ""
             if phase == .hearing { phase = .idle }
             hearingOver = false
-            trace?("live: heard \(text.count) characters")
-            receive(text)
+            let part = macPart
+            macPart = nil
+            trace?("live: heard \(text.count) characters" + (part.map { ", \(Int($0 * 100))% of the sound the Mac's own" } ?? ""))
+            receive(text, mac: part)
+        case .mac(let part):
+            macPart = part
         case .dropped:
             heard = ""
+            macPart = nil
             hearingOver = false
             if phase == .hearing { phase = .idle }
         case .failed(let words):
@@ -998,30 +1086,46 @@ final class LiveTalk {
     /// or no while it asks); what is plainly nothing (a hum, one syllable) is dropped. Anything else is taken as
     /// it is in a quiet room with nothing under way — and weighed first wherever taking it would cost something:
     /// a task that would be cut off, a Mac that is itself talking, a room that has been talking to itself.
-    private func receive(_ text: String) {
+    ///
+    /// `part` is how much of the utterance's sound was the Mac's own, where that is being told apart: what the
+    /// Mac said itself (a video, a song) is nobody's request and nobody's answer; where its sound was only part
+    /// of it, the words are looked at before anything is done with them.
+    private func receive(_ text: String, mac part: Float? = nil) {
         let asking = pending != nil
-        if (isBusy && VoiceWords.isStop(text)) || (asking && VoiceWords.verdict(text) != .other) { return take(text, spoken: true) }
+        // "Stop" stops, whoever said it: the worst that comes of it is a task to ask for again.
+        if isBusy, VoiceWords.isStop(text) { return take(text, spoken: true) }
+        if let part, part >= Self.macsOwn { return trace?("live: the Mac's own sound, not a voice") ?? () }
+        let verdict = VoiceWords.verdict(text)
+        if asking, verdict != .other {
+            // Whose "yes" it was cannot be said: the question stays. A "no" is safe to take from anybody.
+            if let part, part >= Self.macsLikely, verdict == .yes { return trace?("live: a yes that may have been the Mac's") ?? () }
+            return take(text, spoken: true)
+        }
         if VoiceWords.isNoise(text) { return trace?("live: a sound, not words") ?? () }
         if VoiceWords.calls(text) {
             strangers = 0
             nameOnly = false
             return take(text, spoken: true)
         }
-        let guarded = nameOnly || (loudMode != .all && isPlaying())
-        guard guarded || isBusy else { return take(text, spoken: true) }
+        let mixed = (part ?? 0) >= Self.macsPart
+        let guarded = nameOnly || (loudMode != .all && !separatesNow && soundsNow)
+        guard guarded || isBusy || mixed else { return take(text, spoken: true) }
+        // The Mac's sound was in it: the words may be the video's. A quick judge reads them, conversation or not;
+        // when it cannot be asked, the louder side wins.
+        if mixed, !guarded { return weigh(text, otherwise: (part ?? 0) < Self.macsLikely && !isBusy, mixed: true) }
         // Not called by name: that only counts while a conversation is going on, and then a quick judge decides.
         guard isBusy || Date().timeIntervalSince(lastWords) < Self.followsFor else { return trace?("live: not called by name") ?? () }
         weigh(text, otherwise: !guarded)
     }
 
     /// `otherwise` is what happens to the words when nobody can be asked: what used to happen to them anyway.
-    private func weigh(_ text: String, otherwise: Bool) {
+    private func weigh(_ text: String, otherwise: Bool, mixed: Bool = false) {
         weighing?.cancel()
         let task = said, busy = isBusy
         trace?("live: weighing words that were not plainly for the bar")
         weighing = Task { [weak self] in
             guard let self else { return }
-            let mine = await self.ruled(text, task: task, busy: busy, otherwise: otherwise)
+            let mine = await self.ruled(text, task: task, busy: busy, otherwise: otherwise, mixed: mixed)
             guard !Task.isCancelled, self.isAwake else { return }
             self.trace?("live: weighed — \(mine ? "for the bar" : "not for the bar")")
             if mine { self.take(text, spoken: true) }
@@ -1031,7 +1135,7 @@ final class LiveTalk {
     /// Were these words meant for the bar? The fastest model says yes or no from the words and the task alone
     /// (no picture). When it cannot be asked, the answer is what used to happen anyway: in a quiet room the words
     /// are taken (and cut a task under way), a Mac that is talking is not listened to.
-    private func ruled(_ words: String, task: String, busy: Bool, otherwise: Bool) async -> Bool {
+    private func ruled(_ words: String, task: String, busy: Bool, otherwise: Bool, mixed: Bool = false) async -> Bool {
         if let judge { return await judge(words, task, busy) }
         let key = center.key()
         guard !AssistantCenter.scratch, !key.isEmpty else { return otherwise }
@@ -1044,7 +1148,8 @@ final class LiveTalk {
         let about = task.isEmpty ? "" : (busy ? "도우미가 지금 하고 있는 일: " : "도우미가 조금 전에 한 일: ") + String(task.prefix(200)) + "\n"
         let fast = LiveSpeed.fastest
         let call = AssistantAPI.Call(apiKey: key, model: fast.model, effort: fast.effort, system: system,
-                                     messages: [["role": "user", "content": about + "방금 들린 말: " + String(words.prefix(300))]],
+                                     messages: [["role": "user", "content": about + (mixed ? "맥에서 영상이나 음악 소리가 함께 나고 있었습니다. 그 소리 속의 말이 섞였을 수 있습니다.\n" : "")
+                                                 + "방금 들린 말: " + String(words.prefix(300))]],
                                      maxTokens: 16, caches: false, thinking: fast.thinking, fallback: fast.fallback)
         let work = Task { try await AssistantAPI.send(call) }
         let limit = Task {

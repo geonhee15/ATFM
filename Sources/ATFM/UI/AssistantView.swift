@@ -220,6 +220,7 @@ struct AssistantView: View {
                     Picker("", selection: $talk.loudMode) { ForEach(LoudMode.allCases) { Text($0.title).tag($0) } }
                         .labelsHidden().fixedSize().controlSize(.small)
                 }
+                Text(talk.loudMode.about).font(.system(size: 10.5)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
                 liveVoiceNotice(talk)
             }
             Text("깨어 있는 동안: 마이크 소리는 맥 안에서 글로 옮기고 그 글만 Claude(Anthropic)에게 가요. 말할 때마다 그 순간의 화면 사진 한 장이 함께 가고, 대신 조작하는 동안에는 동작 묶음마다 한 장씩 더 가요. 보내기 · 지우기 · 결제 같은 일은 하기 전에 물어봐요. 10분 동안 말이 없으면 저절로 자요.")
