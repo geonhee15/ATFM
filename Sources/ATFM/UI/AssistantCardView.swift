@@ -1,33 +1,5 @@
 import SwiftUI
 
-/// A popover-like sheet of glass with round corners that follows its frame while it animates.
-struct CardGlass: NSViewRepresentable {
-    var radius: CGFloat
-
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
-        view.material = .popover
-        view.blendingMode = .behindWindow
-        view.state = .active
-        view.maskImage = Self.mask(radius)
-        return view
-    }
-
-    func updateNSView(_ view: NSVisualEffectView, context: Context) {}
-
-    private static func mask(_ radius: CGFloat) -> NSImage {
-        let side = radius * 2 + 2
-        let image = NSImage(size: NSSize(width: side, height: side), flipped: false) { rect in
-            NSColor.black.setFill()
-            NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
-            return true
-        }
-        image.capInsets = NSEdgeInsets(top: radius, left: radius, bottom: radius, right: radius)
-        image.resizingMode = .stretch
-        return image
-    }
-}
-
 /// Moves the window it is in when dragged.
 struct WindowGrip: NSViewRepresentable {
     final class Grip: NSView {
@@ -89,8 +61,7 @@ struct AssistantCardView: View {
             .frame(width: width, alignment: .topLeading)
             .fixedSize(horizontal: false, vertical: true)
             .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
-            .background(Color(nsColor: .windowBackgroundColor).opacity(scheme == .dark ? 0.35 : 0.45), in: RoundedRectangle(cornerRadius: radius, style: .continuous))
-            .background(CardGlass(radius: radius))
+            .background(CardGlass(radius: radius, wash: scheme == .dark ? 0.35 : 0.45))
             .background {
                 // The shadow only, cut out under the card: it must not darken the glass.
                 RoundedRectangle(cornerRadius: radius, style: .continuous)

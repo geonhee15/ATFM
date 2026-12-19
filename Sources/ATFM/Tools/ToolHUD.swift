@@ -18,6 +18,7 @@ final class ToolHUD {
 
     private var panel: NSPanel?
     private var effect: NSVisualEffectView?
+    private var glass: GlassLayerView?
     private var hosting: NSHostingView<HUDRoot>?
     private var hideWork: DispatchWorkItem?
     private var generation = 0
@@ -47,7 +48,15 @@ final class ToolHUD {
                            y: (visible.maxY - size.height - 10).rounded(),
                            width: size.width, height: size.height)
         panel.setFrame(frame.offsetBy(dx: 0, dy: 10), display: false)
-        hosting.frame = effect.bounds          // after the resize: autoresizing from the old size would be wrong
+        // After the resize: autoresizing from the old size would be wrong.
+        let whole = NSRect(origin: .zero, size: size)
+        effect.frame = whole
+        glass?.frame = whole
+        hosting.frame = whole
+        // Clear glass on macOS 26, the material before that (and with the glass off).
+        let glassy = GlassSettings.shared.isGlass
+        effect.isHidden = glassy
+        glass?.isHidden = !glassy
         panel.alphaValue = 0
         panel.orderFrontRegardless()
         NSAnimationContext.runAnimationGroup { ctx in
@@ -105,8 +114,15 @@ final class ToolHUD {
         effect.state = .active
         let hosting = NSHostingView(rootView: HUDRoot(content: .message("", symbol: "circle"), size: nil))
         hosting.sizingOptions = []
-        effect.addSubview(hosting)
-        panel.contentView = effect
+        let container = NSView()
+        container.addSubview(effect)
+        if GlassSettings.isAvailable {
+            let glass = GlassLayerView(outline: .rounded(14))
+            container.addSubview(glass)
+            self.glass = glass
+        }
+        container.addSubview(hosting)
+        panel.contentView = container
         self.effect = effect
         self.hosting = hosting
         self.panel = panel

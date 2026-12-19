@@ -143,6 +143,7 @@ struct FileTagCardView: View {
             .padding(.vertical, 8)
         }
         .fixedSize()
+        .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))       // before the backing: glass must not be drawn through a mask
         .background {
             if plain {
                 RoundedRectangle(cornerRadius: radius, style: .continuous).fill(Color(nsColor: .windowBackgroundColor))
@@ -150,7 +151,6 @@ struct FileTagCardView: View {
                 CardGlass(radius: radius)
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: radius, style: .continuous)
                 .strokeBorder(Color.primary.opacity(scheme == .dark ? 0.18 : 0.10), lineWidth: 1)

@@ -66,6 +66,8 @@ struct SettingsView: View {
         VStack(spacing: 0) {
             themeRow
             rowDivider
+            glassRow
+            rowDivider
             launchAtLoginRow
             rowDivider
             bubbleSizeRow
@@ -85,6 +87,27 @@ struct SettingsView: View {
             .labelsHidden()
             .controlSize(.small)
             .frame(width: 118)
+        }
+    }
+
+    private var glassRow: some View {
+        let glass = GlassSettings.shared
+        let subtitle: String
+        if !GlassSettings.isAvailable {
+            subtitle = "macOS 26부터 쓸 수 있어요. 지금은 기존 재질로 보여요"
+        } else if glass.reducesTransparency {
+            subtitle = "손쉬운 사용의 \u{201C}투명도 줄이기\u{201D}가 켜져 있어 기존 재질로 보여요"
+        } else {
+            subtitle = "말풍선 · 미니 플레이어 · 카드에 Liquid Glass. 뒤가 비쳐 글자가 안 보이면 진하게"
+        }
+        return SettingsRow(title: "유리 재질", subtitle: subtitle) {
+            Picker("", selection: Binding(get: { glass.level }, set: { glass.level = $0 })) {
+                ForEach(GlassLevel.allCases) { Text($0.title).tag($0) }
+            }
+            .labelsHidden()
+            .controlSize(.small)
+            .frame(width: 118)
+            .disabled(!GlassSettings.isAvailable)
         }
     }
 

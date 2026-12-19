@@ -97,6 +97,11 @@ Finder의 파일과 폴더에 태그 · 설명을 붙이는 파일 태그 · 안
   - 암호 관리자에서 복사한 비밀 값(`org.nspasteboard.ConcealedType`)은 기록하지 않음
 - 설정: 최대 보관 개수, 중복 항목 위로 올리기, 이미지/파일 저장 여부, 로그인 시 자동 실행,
   **테마**(ATFM 기본 · JARVIS · 미드나이트 · 세이지 — 말풍선/미니 플레이어의 강조색·틴트·외관).
+  **유리 재질**(맑게 · 보통 · 진하게 · 끄기): macOS 26에서는 말풍선 · 미니 플레이어 · 빠른 툴 HUD · 폰 알림 카드 · Assistant 카드와 조작 배너 ·
+  명령 팔레트 · 파일 태그 카드와 편집 창의 배경이 시스템의 Liquid Glass(clear, `glassEffect(.clear, in:)`)로 그려져 뒤가 굴절되어 비침.
+  맑은 유리는 뒤 화면이 거의 그대로 비치므로, 유리와 내용 사이에 창의 톤(다크는 검정, 라이트는 흰색)으로 얇은 막을 깔아 글자가 읽히게 함 —
+  단계는 그 막의 두께. 유리 위의 카드는 자기 바탕을 따로 가짐. 손쉬운 사용의 "투명도 줄이기"가 켜져 있으면 유리 대신 기존 재질로,
+  "대비 증가"가 켜져 있으면 막을 더 두껍게. macOS 14 · 15에서는 예전 그대로 기존 재질(`NSVisualEffectView` · `.regularMaterial`)
   맨 아래 **정보** 카드에 버전 · 개발자(geonhee15) · 소스 링크 · 함께 개발한 Claude 모델 · 쓰는 도구와 서비스 · GitHub / 피드백 남기기 / 개발자 프로필 버튼.
   버전은 `VERSION` 파일에서 오고 커밋마다 올림(오류 수정 · 작은 수정 +0.0.1 / 새 기능 +0.1.0 / 대규모 +1.0.0), 모델 목록은 같은 파일의 `models:` 줄과 커밋의 Co-Authored-By에서 빌드 때 읽음
 - **체크리스트** 탭: 적고 Enter로 추가, 체크로 완료, 더블클릭 수정, 호버 ✕ 삭제, 완료 항목 접기/한 번에 지우기.
@@ -642,6 +647,8 @@ Xcode가 있다면 `Package.swift` 를 열어서 빌드해도 됩니다.
 | `ATFM_PROBE_CLASSMUTE=1\|device ATFM --probe` | "수업 중 자동 음소거"의 규칙을 **메모리 안의 가짜 출력**으로 검사합니다 — 가짜 학교 하루를 통째로, 수업 중에 직접 소리를 켠 경우, 원래 음소거였던 경우, 헤드폰, 수업 중 장치 전환, 재생 중이라 되돌리지 못하는 경우, 재시작, 쉬는 날 · 직접 넣은 일정, 붙어 있는 수업, 잠들었다 깸, 헤드폰 구별표. `device`는 이 Mac의 출력이 알려 주는 값(전송 방식 · 음소거 가능 여부, 이름은 빼고)을 찍고 음소거 스위치에 **지금 값 그대로**를 다시 써 봅니다(소리는 바뀌지 않음) |
 | `ATFM_DEBUG_CLASSMUTE=on\|off\|headphones\|nospare\|muted\|nomute\|held\|playing` | 자동 음소거 카드를 그 상태로 띄웁니다(쉼표로 여럿). 설치본이 아닌 실행(빌드 폴더의 사본, 스냅샷 · 샘플 실행)은 언제나 메모리 안의 가짜 출력만 끄고 켜며, 이 값이 없으면 스위치도 꺼진 채로 시작합니다. `ATFM_DEBUG_SCHOOL_SAMPLE=1` · `ATFM_DEBUG_SCHOOL_NOW`와 함께 쓰면 결정마다 로그를 남깁니다(수업 이름 없이) |
 | `ATFM_DEBUG_TICKER_DEMO="12분 후 수학"` | 메뉴 막대의 ✦ → 글자 애니메이션을 한 번 돌리고 단계별 시간 · 프레임 수 · 글자 위치를 로그로 남깁니다. `ATFM_DEBUG_TICKER_ICON=clock\|book\|bell\|cup\|meal\|school`로 앞에 붙을 아이콘을 고르고, `ATFM_DEBUG_TICKER_DIR=<폴더>`를 주면 단계별 그림(`frames.png`, 다른 아이콘은 `frames-<이름>.png`)과 실제 버튼 그림(`live-*.png`)도 저장 (화면 캡처 없이 뷰를 직접 그림). `ATFM_PROBE_ICONS=<파일.png> ATFM --probe`는 아이콘 여섯 개를 애니메이션 아홉 순간으로 크게 그려 저장 |
+| `ATFM_DEBUG_GLASS=1\|0\|clear\|normal\|strong` | 유리 재질을 강제로 켜거나(단계 지정 가능) 끕니다(저장하지 않음). 가짜 데이터 실행(`ATFM_DEBUG_DATA_DIR`)과 `ATFM_SNAPSHOT_OFFSCREEN=1`은 유리를 그릴 수 없어 기본이 기존 재질 |
+| `ATFM_SNAPSHOT_GLASS=<파일.png>` · `ATFM_SNAPSHOT_GLASS_ALL=<폴더>` (+`ATFM_DEBUG_GLASS=1`) | 유리가 실제로 어떻게 보이는지 찍습니다: 창 바로 뒤에(창보다 70pt씩 넓게) 지어낸 줄무늬 배경을 1초쯤 깔고, 그 배경과 ATFM 창 **둘만** 그려 저장 — 실제 화면은 한 픽셀도 들어가지 않음. 앞의 것은 말풍선, 뒤의 것은 그때 화면에 떠 있는 모든 ATFM 창(미니 플레이어 · HUD …). `ATFM_DEBUG_GLASS_TEST=<파일.png>`는 유리 견본 6개(regular · clear · 막을 깐 clear 다크/라이트 · 말풍선 모양 · AppKit)만 찍고 종료 |
 | `ATFM_SNAPSHOT_OFFSCREEN=1` (+`ATFM_SNAPSHOT=<경로>` · `ATFM_SNAPSHOT_MINI=<경로>`) | 창 캡처 대신 뷰를 직접 그려 저장합니다 — 화면이 잠겨 있어도 찍힘 (배경 재질은 평평하게 나오고 배치·글자는 그대로) |
 | `ATFM_DEBUG_MIRROR_SAMPLE=1` | "구글 캘린더에도 추가"를 가짜 계정 캘린더와 메모리 백엔드로 돌립니다 — EventKit·캘린더 권한·설정 저장 없이 (스냅샷용); `ATFM_PROBE_MIRROR=1 ATFM --probe`는 추가·수정·복제·캘린더 이동·끄기·실패 후 재시도·삭제 · 모두 올리기/되돌리기 시나리오와 일정 → 이벤트 변환 결과(시간 범위 포함)를 출력 |
 | `ATFM_DEBUG_DICT="english\|korean\|periodic|검색어"` | 사전 탭을 해당 섹션·검색어로 열어 둡니다 (스냅샷용); `ATFM_PROBE_DICT=단어 ATFM --probe`는 사전 조회를 출력 |
@@ -707,7 +714,7 @@ Sources/ATFM
 ├── AutoScroll/  자동 스크롤 (쇼츠·릴스 탭 폴링 osascript + 페이지 에이전트 JS ShortsAgent/ReelsAgent)
 ├── Privacy/     채팅 프라이버시 (앞창 추적 + Vision 텍스트 사각형 클러스터링 ChatLayoutAnalyzer, 유리 오버레이 PrivacyOverlay, 샘플 창)
 ├── UI/          SwiftUI 화면 (탭별 화면 전부)
-└── Support/     설정 키, 앱 아이콘 캐시
+└── Support/     설정 키, 앱 아이콘 캐시, Backdrop(유리 재질: 단계 · 손쉬운 사용 · Liquid Glass와 기존 재질 고르기)
 Sources/MediaRemoteBridge/Bridge.swift   perl이 로드하는 MediaRemote 브리지 (dylib로 따로 빌드)
 ```
 

@@ -632,6 +632,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 MainActor.assumeIsolated { self.bubble?.show() }
             }
         }
+        // ATFM_DEBUG_GLASS_TEST=<png>: samples of the glass over a made-up backdrop, pictured without the rest of the screen.
+        if let path = env["ATFM_DEBUG_GLASS_TEST"] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                MainActor.assumeIsolated { GlassTest.run(to: path) { NSApp.terminate(nil) } }
+            }
+        }
         // Debug helper: ATFM_DEBUG_TOOLS=ocr-bubble|hud-text|hud-color|overlay exercises 빠른 툴 without a mouse;
         // ATFM_SNAPSHOT_HUD=/path/out.png captures the HUD / overlay window.
         if let mode = env["ATFM_DEBUG_TOOLS"] {
@@ -663,6 +669,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let delay = Double(env["ATFM_SNAPSHOT_DELAY"] ?? "") ?? 2.0
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
                 MainActor.assumeIsolated { self.bubble?.writeSnapshot(to: snapshotPath) }
+            }
+        }
+        // ATFM_SNAPSHOT_GLASS (the bubble) / ATFM_SNAPSHOT_GLASS_ALL (every window on a display), with ATFM_DEBUG_GLASS=1:
+        // the real glass, over a made-up backdrop.
+        if let path = env["ATFM_SNAPSHOT_GLASS"] {
+            let delay = Double(env["ATFM_SNAPSHOT_DELAY"] ?? "") ?? 2.0
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                MainActor.assumeIsolated { self.bubble?.writeGlassPicture(to: path) }
+            }
+        }
+        if let folder = env["ATFM_SNAPSHOT_GLASS_ALL"] {
+            let delay = Double(env["ATFM_SNAPSHOT_DELAY"] ?? "") ?? 2.0
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay + 1.0) {         // after a HUD from ATFM_DEBUG_TOOLS has faded in
+                MainActor.assumeIsolated { GlassTest.pictureAll(to: folder) { NSLog("ATFM glass test: all done") } }
             }
         }
     }

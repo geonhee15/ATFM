@@ -374,7 +374,7 @@ final class MiniPlayerController {
         panel.appearance = appearance
 
         let container = MiniPlayerContainerView(frame: NSRect(origin: .zero, size: currentSize))
-        let hosting = NSHostingView(rootView: AnyView(MiniPlayerView(monitor: monitor, controller: self)))
+        let hosting = NSHostingView(rootView: AnyView(MiniPlayerView(monitor: monitor, controller: self).onGlassSurface()))
         hosting.sizingOptions = []
         container.install(hosting: hosting)
         container.tintColor = tint
@@ -418,9 +418,10 @@ final class MiniPlayerController {
     }
 }
 
-/// Rounded translucent backdrop for the mini player (same technique as the bubble).
+/// Rounded backdrop for the mini player (same technique as the bubble: clear glass on macOS 26, the material before).
 final class MiniPlayerContainerView: NSView {
     private let effect = NSVisualEffectView()
+    private var glass: GlassLayerView?
     private let tintView = PassthroughView()
     private let tintMask = CAShapeLayer()
     private let radius: CGFloat = 16
@@ -443,9 +444,24 @@ final class MiniPlayerContainerView: NSView {
         tintView.layer?.mask = tintMask
         tintView.isHidden = true
         addSubview(tintView)
+        GlassSettings.shared.onChange { [weak self] in self?.syncGlass() }
+        syncGlass()
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    private func syncGlass() {
+        let wanted = GlassSettings.shared.isGlass
+        if wanted, glass == nil {
+            let view = GlassLayerView(outline: .rounded(radius))
+            addSubview(view, positioned: .below, relativeTo: tintView)
+            glass = view
+        }
+        glass?.isHidden = !wanted
+        effect.isHidden = wanted
+        needsLayout = true
+        window?.invalidateShadow()
+    }
 
     func install(hosting: NSView) {
         hosting.wantsLayer = true
@@ -460,6 +476,7 @@ final class MiniPlayerContainerView: NSView {
     override func layout() {
         super.layout()
         effect.frame = bounds
+        glass?.frame = bounds
         tintView.frame = bounds
         tintMask.frame = bounds
         tintMask.path = CGPath(roundedRect: bounds, cornerWidth: radius, cornerHeight: radius, transform: nil)

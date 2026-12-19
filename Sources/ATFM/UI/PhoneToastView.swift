@@ -50,6 +50,19 @@ struct PhoneAppIcon: View {
     }
 }
 
+/// What a card stands on: clear Liquid Glass on macOS 26, the material it always had before that.
+struct PhoneToastBacking: View {
+    @State private var settings = GlassSettings.shared
+
+    var body: some View {
+        if settings.isGlass {
+            GlassFill(shape: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        } else {
+            RoundedRectangle(cornerRadius: 16, style: .continuous).fill(.regularMaterial)
+        }
+    }
+}
+
 struct PhoneToastCard: View {
     let toast: PhoneToast
     let center: PhoneCenter
@@ -63,9 +76,9 @@ struct PhoneToastCard: View {
         content
             .padding(12)
             .frame(width: PhoneToastController.width, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(.regularMaterial))
+            .background(PhoneToastBacking())
             .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.cardStroke(scheme), lineWidth: 1).allowsHitTesting(false))
-            .shadow(color: .black.opacity(scheme == .dark ? 0.45 : 0.18), radius: 14, y: 6)
+            .modifier(CardShadow(radius: 16, color: .black.opacity(scheme == .dark ? 0.45 : 0.18), blur: 14, y: 6))
             .overlay(alignment: .topTrailing) {
                 if hovered, canClose {
                     Button { center.dropToast(toast.id) } label: {

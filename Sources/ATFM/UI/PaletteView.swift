@@ -14,8 +14,7 @@ struct PaletteView: View {
             .frame(width: PalettePanelController.width)
             .fixedSize(horizontal: false, vertical: true)
             .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
-            .background(Color(nsColor: .windowBackgroundColor).opacity(scheme == .dark ? 0.4 : 0.5), in: RoundedRectangle(cornerRadius: radius, style: .continuous))
-            .background(CardGlass(radius: radius))
+            .background(CardGlass(radius: radius, wash: scheme == .dark ? 0.4 : 0.5))
             .background {
                 // The shadow only, cut out under the card: it must not darken the glass.
                 RoundedRectangle(cornerRadius: radius, style: .continuous)

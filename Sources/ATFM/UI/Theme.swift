@@ -11,6 +11,11 @@ enum Theme {
         scheme == .dark ? Color.white.opacity(0.07) : Color.white.opacity(0.58)
     }
 
+    /// A card that stands on clear glass: it needs a backing of its own, or its text reads against whatever is behind the bubble.
+    static func glassCardFill(_ scheme: ColorScheme) -> Color {
+        scheme == .dark ? Color.black.opacity(0.22) : Color.white.opacity(0.50)
+    }
+
     static func cardStroke(_ scheme: ColorScheme) -> Color {
         scheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.06)
     }
@@ -26,6 +31,7 @@ enum Theme {
 
 struct CardBackground: ViewModifier {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.onGlass) private var onGlass
     var radius: CGFloat
 
     func body(content: Content) -> some View {
@@ -33,7 +39,7 @@ struct CardBackground: ViewModifier {
             .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
             .background(
                 RoundedRectangle(cornerRadius: radius, style: .continuous)
-                    .fill(Theme.cardFill(scheme))
+                    .fill(onGlass ? Theme.glassCardFill(scheme) : Theme.cardFill(scheme))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: radius, style: .continuous)

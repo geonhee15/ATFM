@@ -56,7 +56,8 @@ final class PassthroughView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
-/// Translucent "popover" material masked to the bubble outline, plus an optional theme tint.
+/// The bubble's backdrop in its outline, plus an optional theme tint: clear Liquid Glass on macOS 26,
+/// the translucent "popover" material before that (and whenever the glass is off, see `GlassSettings`).
 final class BubbleBackgroundView: NSView {
     var arrowX: CGFloat = 0 { didSet { needsLayout = true } }
     var tintColor: NSColor? {
@@ -66,6 +67,7 @@ final class BubbleBackgroundView: NSView {
         }
     }
     private let effect = NSVisualEffectView()
+    private var glass: GlassLayerView?
     private let tintView = PassthroughView()
     private let tintMask = CAShapeLayer()
 
@@ -79,13 +81,31 @@ final class BubbleBackgroundView: NSView {
         tintView.layer?.mask = tintMask
         tintView.isHidden = true
         addSubview(tintView)
+        GlassSettings.shared.onChange { [weak self] in self?.syncGlass() }
+        syncGlass()
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    /// Glass or the old material, whichever the system and the settings call for right now.
+    private func syncGlass() {
+        let wanted = GlassSettings.shared.isGlass
+        if wanted, glass == nil {
+            let view = GlassLayerView(outline: .bubble(arrowX: arrowX))
+            addSubview(view, positioned: .below, relativeTo: tintView)
+            glass = view
+        }
+        glass?.isHidden = !wanted
+        effect.isHidden = wanted
+        needsLayout = true
+        window?.invalidateShadow()
+    }
+
     override func layout() {
         super.layout()
         effect.frame = bounds
+        glass?.frame = bounds
+        glass?.outline = .bubble(arrowX: arrowX)
         tintView.frame = bounds
         let ax = arrowX
         effect.maskImage = NSImage(size: bounds.size, flipped: false) { rect in
@@ -209,7 +229,7 @@ final class BubblePanelController {
         }
         self.anchorProvider = anchorProvider
 
-        let hosting = NSHostingView(rootView: AnyView(content))
+        let hosting = NSHostingView(rootView: AnyView(content.onGlassSurface()))
         hosting.sizingOptions = []
         container = BubbleContainerView(hosting: hosting, frame: NSRect(origin: .zero, size: size))
 
@@ -380,6 +400,12 @@ final class BubblePanelController {
             try? data.write(to: URL(fileURLWithPath: path))
             NSLog("ATFM: snapshot written to \(path)")
         }
+    }
+
+    /// ATFM_SNAPSHOT_GLASS: the bubble as it really looks on glass, over a made-up backdrop (see `GlassTest`).
+    func writeGlassPicture(to path: String, done: (() -> Void)? = nil) {
+        guard isVisible else { return }
+        GlassTest.picture(of: panel, to: path, done: done)
     }
 
     private func targetFrame(anchor: CGRect) -> CGRect {

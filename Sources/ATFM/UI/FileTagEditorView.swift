@@ -96,9 +96,8 @@ struct FileTagEditorView: View {
         .padding(16)
         .frame(width: FileTagEditorController.width, alignment: .topLeading)
         .fixedSize(horizontal: false, vertical: true)
-        .background(Color(nsColor: .windowBackgroundColor).opacity(scheme == .dark ? 0.4 : 0.5))
-        .background(CardGlass(radius: radius))
-        .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))       // before the backing: glass must not be drawn through a mask
+        .background(CardGlass(radius: radius, wash: scheme == .dark ? 0.4 : 0.5))
         .overlay {
             RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(Color.primary.opacity(scheme == .dark ? 0.16 : 0.09), lineWidth: 1)
         }
