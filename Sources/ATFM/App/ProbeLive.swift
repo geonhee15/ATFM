@@ -701,7 +701,7 @@ extension Probe {
                 let (talk, log) = bar(world, [turn(tool("o", "open", ["app": "Zen", "url": "https://docs.new"])), done("젠에서 새 문서를 열었어.")], name: "open")
                 talk.opener = { app, url, background in
                     asked.list.append("\(app ?? "-")|\(url ?? "-")|\(background)")
-                    return (true, "Zen에서 https://docs.new 열었음")
+                    return (true, "Zen에서 https://docs.new 열었음", nil)
                 }
                 talk.take("젠 브라우저에서 구글 독스 새로 열어 줘", spoken: true)
                 await settled(talk)
@@ -716,7 +716,7 @@ extension Probe {
                 check("연 것도 한 일로 남음", opening(log.calls.last!).contains("앱 · 주소 열기 1번"), opening(log.calls.last!))
 
                 let (missing, missingLog) = bar(FakeWorld(), [turn(tool("o", "open", ["app": "포토샵"])), done("그 앱은 없어.")], name: "open-missing")
-                missing.opener = { _, _, _ in (false, "\"포토샵\"이라는 앱을 이 맥에서 찾지 못함") }
+                missing.opener = { _, _, _ in (false, "\"포토샵\"이라는 앱을 이 맥에서 찾지 못함", nil) }
                 missing.take("포토샵 열어 줘", spoken: true)
                 await settled(missing)
                 let failed = missingLog.calls.count > 1 ? results(missingLog.calls[1]) : []
@@ -727,7 +727,7 @@ extension Probe {
                 let opens = Notes()
                 fourth.opener = { _, _, _ in
                     opens.list.append("opened")
-                    return (true, "Safari 열었음")
+                    return (true, "Safari 열었음", nil)
                 }
                 fourth.asksFirst = true
                 fourth.take("사파리 열어 줘", spoken: true)
@@ -741,13 +741,315 @@ extension Probe {
                 let (fifth, fifthLog) = bar(settings, [turn(tool("o", "open", ["app": "System Settings"])), done("시스템 설정을 열었어. 여기서부터는 직접 해 줘.")], name: "open-guarded")
                 fifth.opener = { _, _, _ in
                     settings.frontApp = "com.apple.systempreferences"
-                    return (true, "System Settings 열었음")
+                    return (true, "System Settings 열었음", nil)
                 }
                 fifth.take("시스템 설정 열어 줘", spoken: true)
                 await settled(fifth)
                 let guarded = fifthLog.calls.count > 1 ? results(fifthLog.calls[1]) : []
                 check("연 것이 손대지 않는 화면이면 사진을 붙이지 않고 그렇게 알림", guarded.count == 1 && !hasImage(inner(guarded[0])) && said(guarded[0]).contains("직접 해야 함") && fifth.reply.hasPrefix("시스템 설정을 열었어"),
                       "\(said(guarded.first ?? [:])) · \(fifth.reply) · \(String(describing: fifth.note))")
+            }
+
+            print("live probe: 전용 커서")
+            do {
+                check("가려진 만큼을 잼", AXTarget.visibleShare(of: CGRect(x: 0, y: 0, width: 800, height: 600), under: []) == 1
+                      && AXTarget.visibleShare(of: CGRect(x: 0, y: 0, width: 800, height: 600), under: [CGRect(x: 0, y: 0, width: 400, height: 600)]) == 0.5
+                      && AXTarget.visibleShare(of: CGRect(x: 0, y: 0, width: 800, height: 600), under: [CGRect(x: -10, y: -10, width: 900, height: 700)]) == 0
+                      && AXTarget.visibleShare(of: CGRect(x: 0, y: 0, width: 800, height: 600), under: [CGRect(x: 2000, y: 0, width: 400, height: 600)]) == 1)
+                check("메뉴 이름은 대소문자 · 띄어쓰기 · 말줄임표를 봐주고, 앞부분만 말해도 찾음",
+                      AXTarget.match("새로운 탭", in: ["새로운 윈도우", "새로운 탭", "닫기"]) == 1 && AXTarget.match("save as", in: ["Save", "Save As…"]) == 1
+                      && AXTarget.match("Find", in: ["Undo", "Find…"]) == 1 && AXTarget.match("새로운", in: ["닫기", "새로운 탭"]) == 1 && AXTarget.match("없는 것", in: ["닫기"]) == nil && AXTarget.match(" ", in: [""]) == nil)
+                check("가려진 것 · 접힌 것은 기다려 보고, 닫힌 것 · 꺼진 것은 기다리지 않음", !GhostObstacle.covered.isFinal && !GhostObstacle.minimized.isFinal && !GhostObstacle.elsewhere.isFinal
+                      && GhostObstacle.closed.isFinal && GhostObstacle.quit.isFinal)
+
+                /// A window of a made-up app, and what reached it.
+                @MainActor final class FakeTarget: GhostTarget {
+                    var pid: pid_t = 77
+                    var windowID: CGWindowID = 7
+                    var bundleID = "com.example.browser"
+                    var name = "Zen"
+                    var box: CGRect? = CGRect(x: 100, y: 100, width: 900, height: 600)
+                    var blocked: GhostObstacle?
+                    var secret = false
+                    var focus = false
+                    /// A drawing: nothing there that can be pressed from outside.
+                    var canvas: CGRect?
+                    var log: [String] = []
+                    var frame: CGRect? { box }
+                    func obstacle() -> GhostObstacle? { blocked }
+                    var isTypingSecret: Bool { secret }
+                    var hasUserFocus: Bool { focus }
+                    func comeForward() { log.append("forward") }
+                    func menu(_ path: [String]) -> String? {
+                        guard path == ["파일", "새로운 탭"] else { return "메뉴에 \"\(path.last ?? "")\"이(가) 없음. 거기 있는 것: 새로운 탭, 새로운 윈도우" }
+                        log.append("menu " + path.joined(separator: ">"))
+                        return nil
+                    }
+                    func press(at point: CGPoint, clicks: Int, right: Bool) -> String? {
+                        if canvas?.contains(point) == true { return "그 자리에는 뒤에서 누를 수 있는 것이 없음" }
+                        log.append("press \(Int(point.x)),\(Int(point.y)) x\(clicks)\(right ? " right" : "")")
+                        return nil
+                    }
+                    func scroll(at point: CGPoint, down: Double, right: Double) -> String? {
+                        log.append("scroll \(Int(down))")
+                        return nil
+                    }
+                    func key(code: CGKeyCode, down: Bool, flags: CGEventFlags) -> String? {
+                        if down { log.append("key \(code)\(flags.contains(.maskCommand) ? " cmd" : "")") }
+                        return nil
+                    }
+                    func text(_ units: [UniChar], down: Bool) -> String? {
+                        if down { log.append("text " + String(utf16CodeUnits: units, count: units.count)) }
+                        return nil
+                    }
+                    func image(pixelsPerPoint: CGFloat) async -> CGImage? {
+                        guard let box, let context = CGContext(data: nil, width: max(1, Int(box.width * pixelsPerPoint)), height: max(1, Int(box.height * pixelsPerPoint)), bitsPerComponent: 8,
+                                                               bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+                        context.setFillColor(red: 0.9, green: 0.2, blue: 0.2, alpha: 1)
+                        context.fill(CGRect(x: 0, y: 0, width: context.width, height: context.height))
+                        return context.makeImage()
+                    }
+                }
+                @MainActor final class FakeFinder: GhostFinder {
+                    var atPoint: FakeTarget?
+                    var byPid: [pid_t: FakeTarget] = [:]
+                    var inFront: FakeTarget?
+                    var asked: [String] = []
+                    func target(at point: CGPoint, in windows: [HandsWindow]) -> GhostTarget? {
+                        asked.append("point")
+                        guard let atPoint, atPoint.frame?.contains(point) == true else { return nil }
+                        return atPoint
+                    }
+                    func target(pid: pid_t) -> GhostTarget? {
+                        asked.append("pid")
+                        return byPid[pid]
+                    }
+                    func front() -> GhostTarget? {
+                        asked.append("front")
+                        return inFront
+                    }
+                }
+                /// A bar with a cursor of its own over a made-up window.
+                @MainActor func ghostly(_ script: [AssistantMessage], name: String, think: Double = 0, during: @escaping (Int, LiveTalk) async -> Void = { _, _ in })
+                    -> (talk: LiveTalk, log: Log, world: FakeWorld, target: FakeTarget, finder: FakeFinder, cursor: Notes) {
+                    let world = FakeWorld()
+                    world.tells = true
+                    let target = FakeTarget(), finder = FakeFinder(), cursor = Notes()
+                    finder.atPoint = target
+                    finder.byPid[77] = target
+                    finder.inFront = target
+                    let (talk, log) = bar(world, script, think: think, name: "ghost-" + name, during: during)
+                    talk.ownCursor = true
+                    talk.ghostFinder = finder
+                    talk.cursor = { point, pressed in cursor.list.append(point.map { "\(Int($0.x)),\(Int($0.y))\(pressed ? " 눌림" : "")" } ?? "없음") }
+                    return (talk, log, world, target, finder, cursor)
+                }
+                let click = use("a", "left_click", ["coordinate": [400, 300]])
+
+                do {
+                    let g = ghostly([turn(click, use("b", "type", ["text": "hello"]), use("c", "key", ["text": "Return"])), done("적었어.")], name: "work")
+                    g.talk.take("거기에 hello 적어 줘", spoken: true)
+                    await settled(g.talk)
+                    check("누르기 · 글자 · 키가 그 창으로만 가고, 진짜 마우스와 키보드로는 아무것도 안 나감", g.target.log == ["press 400,300 x1", "text hello", "key 36"] && g.world.posted.isEmpty,
+                          "\(g.target.log) · \(g.world.words)")
+                    check("끝까지 함", g.talk.reply == "적었어." && g.talk.note == nil && g.talk.phase == .idle, "\(g.talk.reply) \(String(describing: g.talk.note))")
+                    check("커서가 누른 자리에 그려지고, 끝나면 사라짐", g.cursor.list.contains("400,300 눌림") && g.cursor.list.last == "없음", "\(g.cursor.list)")
+                    let back = g.log.calls.count > 1 ? results(g.log.calls[1]) : []
+                    check("그 뒤의 사진은 그 창만 보여 준다고 알림", hasImage(inner(back.last ?? [:])) && said(back.last ?? [:]).contains("only the window"), said(back.last ?? [:]))
+                    check("전용 커서의 규칙과 도구가 요청에 들어감", g.log.calls[0].system.contains("전용 커서") && !g.log.calls[0].system.contains("건드리면 그 자리에서 멈추게")
+                          && g.log.calls[0].tools.contains { $0["name"] as? String == "menu" } && g.log.calls[0].tools.contains { $0["name"] as? String == "use_real_mouse" })
+                    check("처음에는 진짜 화면을 보고, 일할 창은 첫 동작의 자리에서 정함", g.world.looks >= 1 && g.finder.asked.first == "point", "\(g.world.looks) \(g.finder.asked)")
+                }
+                do {
+                    let (plain, plainLog) = bar(FakeWorld(), [done("응.")], name: "ghost-off")
+                    plain.take("안녕", spoken: true)
+                    await settled(plain)
+                    check("꺼 두면 예전 규칙과 도구 그대로", plainLog.calls[0].system.contains("건드리면 그 자리에서 멈추게") && !plainLog.calls[0].system.contains("전용 커서")
+                          && !plainLog.calls[0].tools.contains { $0["name"] as? String == "menu" })
+                }
+                do {
+                    // The user goes on with their own things — keys, clicks, the pointer — in another window.
+                    let box = Notes()
+                    let g = ghostly([turn(click), turn(use("b", "type", ["text": "ab"])), done("다 했어.")], name: "elsewhere", think: 0.15) { number, talk in
+                        guard number == 2 else { return }
+                        for kind in [TouchKind.key, .click, .move, .scroll] {
+                            box.list.append(kind.rawValue)
+                            try? await Task.sleep(nanoseconds: 20_000_000)
+                        }
+                    }
+                    let poke = Task { @MainActor in
+                        while !Task.isCancelled {
+                            if let kind = box.list.last.flatMap({ TouchKind(rawValue: $0) }) {
+                                g.world.kind = kind
+                                g.world.mouse = CGPoint(x: 1300, y: 800)            // off the window
+                                g.world.lastTouch = Date()
+                            }
+                            try? await Task.sleep(nanoseconds: 5_000_000)
+                        }
+                    }
+                    g.talk.take("적어 줘", spoken: true)
+                    await settled(g.talk)
+                    poke.cancel()
+                    check("사용자가 다른 창에서 치고 누르고 움직여도 하던 일을 끝냄", g.talk.reply == "다 했어." && g.talk.note == nil && g.target.log == ["press 400,300 x1", "text ab"] && box.list.count == 4,
+                          "\(g.talk.reply) · \(String(describing: g.talk.note)) · \(g.target.log) · \(box.list)")
+                }
+                do {
+                    let g = ghostly([turn(click), turn(use("b", "type", ["text": "ab"])), done()], name: "typed-in", think: 0.2) { number, talk in
+                        guard number == 2 else { return }
+                        try? await Task.sleep(nanoseconds: 40_000_000)
+                    }
+                    g.talk.take("적어 줘", spoken: true)
+                    await wait { g.log.calls.count == 2 }
+                    g.target.focus = true                                   // the user is in that very window…
+                    g.world.kind = .key
+                    g.world.lastTouch = Date()                              // …and types
+                    await settled(g.talk)
+                    check("일하는 바로 그 창에 사용자가 직접 치면 멈추고 그렇게 말함", g.talk.note == "내가 일하던 창에 네가 직접 입력해서 멈췄어" && !g.target.log.contains("text ab"),
+                          "\(String(describing: g.talk.note)) · \(g.target.log)")
+                }
+                do {
+                    let g = ghostly([turn(click), turn(use("b", "type", ["text": "ab"])), done()], name: "clicked-in", think: 0.2)
+                    g.talk.take("적어 줘", spoken: true)
+                    await wait { g.log.calls.count == 2 }
+                    g.world.kind = .click
+                    g.world.mouse = CGPoint(x: 500, y: 400)                 // on the window
+                    g.world.lastTouch = Date()
+                    await settled(g.talk)
+                    check("그 창을 사용자가 직접 누르면 멈춤", g.talk.note == "내가 일하던 창을 네가 직접 눌러서 멈췄어", "\(String(describing: g.talk.note))")
+                }
+                do {
+                    let g = ghostly([turn(click), turn(use("b", "type", ["text": "ab"])), done()], name: "covered", think: 0.2)
+                    g.talk.take("적어 줘", spoken: true)
+                    await wait { g.log.calls.count == 2 }
+                    g.target.blocked = .covered
+                    await wait(1) { g.talk.activity.contains("기다리는 중") }
+                    let waited = g.talk.activity
+                    await settled(g.talk)
+                    check("창이 덮이면 기다린다고 보여 주고, 계속 덮여 있으면 멈추고 그렇게 말함", waited.contains("다시 보이기를 기다리는 중") && g.talk.note == "네가 그 창을 다른 창으로 덮어서 더 못 했어"
+                          && !g.target.log.contains("text ab"), "\(waited) · \(String(describing: g.talk.note)) · \(g.target.log)")
+                    check("덮인 창의 사진은 찍지 않음 (옛 화면일 수 있음)", g.log.calls.count == 2, "\(g.log.calls.count)")
+                }
+                do {
+                    let g = ghostly([turn(click), turn(use("b", "type", ["text": "ab"])), done("다 했어.")], name: "covered-briefly", think: 0.1)
+                    g.talk.take("적어 줘", spoken: true)
+                    await wait { g.log.calls.count == 2 }
+                    g.target.blocked = .covered
+                    try? await Task.sleep(nanoseconds: 160_000_000)
+                    g.target.blocked = nil
+                    await settled(g.talk)
+                    check("잠깐 덮였다 다시 보이면 이어서 함", g.talk.reply == "다 했어." && g.talk.note == nil && g.target.log.contains("text ab"), "\(g.talk.reply) · \(String(describing: g.talk.note)) · \(g.target.log)")
+                }
+                do {
+                    let g = ghostly([turn(click), turn(use("b", "type", ["text": "ab"])), done()], name: "closed", think: 0.1)
+                    g.talk.take("적어 줘", spoken: true)
+                    await wait { g.log.calls.count == 2 }
+                    g.target.blocked = .closed
+                    g.target.box = nil
+                    let began = Date()
+                    await settled(g.talk)
+                    check("창을 닫으면 기다리지 않고 멈추고 그렇게 말함", g.talk.note == "네가 그 창을 닫아서 더 못 했어" && Date().timeIntervalSince(began) < 0.6, "\(String(describing: g.talk.note))")
+                }
+                do {
+                    let g = ghostly([turn(click), turn(use("d", "left_click_drag", ["start_coordinate": [300, 300], "coordinate": [500, 300]])), done("끌기는 못 했어.")], name: "drag")
+                    g.talk.take("이거 옆으로 끌어 줘", spoken: true)
+                    await settled(g.talk)
+                    let back = g.log.calls.count > 2 ? results(g.log.calls[2]) : []
+                    check("끌기는 못 한다고 모델에게 알리고, 진짜 마우스로 몰래 하지 않음", back.first?["is_error"] as? Bool == true && said(back.first ?? [:]).contains("전용 커서로는 못 함")
+                          && g.world.posted.isEmpty && g.target.log == ["press 400,300 x1"] && g.talk.reply == "끌기는 못 했어.", "\(said(back.first ?? [:])) · \(g.target.log) · \(g.world.words)")
+                }
+                do {
+                    let g = ghostly([turn(click), turn(use("e", "left_click", ["coordinate": [600, 500]])), turn(use("f", "left_click", ["coordinate": [50, 50]])),
+                                     turn(use("g", "left_click", ["coordinate": [420, 320], "text": "super"])), done("못 눌렀어.")], name: "cannot")
+                    g.target.canvas = CGRect(x: 550, y: 450, width: 200, height: 200)
+                    g.talk.take("눌러 줘", spoken: true)
+                    await settled(g.talk)
+                    let canvas = g.log.calls.count > 2 ? said(results(g.log.calls[2]).first ?? [:]) : "", outside = g.log.calls.count > 3 ? said(results(g.log.calls[3]).first ?? [:]) : ""
+                    let held = g.log.calls.count > 4 ? said(results(g.log.calls[4]).first ?? [:]) : ""
+                    check("누를 것이 없는 자리 · 창 밖 · ⌘ 누른 채 누르기는 못 한다고 알림", canvas.contains("누를 수 있는 것이 없음") && outside.contains("창") && outside.contains("밖") && held.contains("누른 채")
+                          && g.target.log == ["press 400,300 x1"] && g.world.posted.isEmpty, "\(canvas) | \(outside) | \(held) | \(g.target.log)")
+                }
+                do {
+                    let g = ghostly([turn(tool("o", "open", ["app": "Zen", "url": "https://docs.new"])), turn(tool("m", "menu", ["path": ["파일", "새로운 탭"]])),
+                                     turn(tool("n", "menu", ["path": ["파일", "없는 것"]])), turn(use("s", "scroll", ["coordinate": [400, 300], "scroll_direction": "down", "scroll_amount": 5])), done("열었어.")], name: "open")
+                    g.finder.atPoint = nil
+                    g.talk.opener = { _, _, _ in (true, "Zen에서 https://docs.new 열었음", 77) }
+                    g.talk.take("젠에서 구글 독스 새로 열어 줘", spoken: true)
+                    await settled(g.talk)
+                    let opened = g.log.calls.count > 1 ? results(g.log.calls[1]) : [], good = g.log.calls.count > 2 ? results(g.log.calls[2]) : [], bad = g.log.calls.count > 3 ? results(g.log.calls[3]) : []
+                    check("open으로 연 앱의 창이 일하는 창이 됨", g.finder.asked == ["pid"] && hasImage(inner(opened.first ?? [:])) && said(opened.first ?? [:]).contains("only the window"), "\(g.finder.asked) · \(said(opened.first ?? [:]))")
+                    check("메뉴를 이름으로 고르고, 그 뒤 사진이 함께 감", g.target.log.contains("menu 파일>새로운 탭") && hasImage(inner(good.first ?? [:])) && said(good.first ?? [:]).contains("고름"), "\(g.target.log)")
+                    check("없는 메뉴는 거기 있는 이름과 함께 알림", bad.first?["is_error"] as? Bool == true && said(bad.first ?? [:]).contains("새로운 윈도우"), said(bad.first ?? [:]))
+                    check("스크롤도 그 창으로만", g.target.log.contains("scroll 300") && g.world.posted.isEmpty && g.talk.reply == "열었어.", "\(g.target.log) · \(g.world.words)")
+                    g.talk.take("하나 더", spoken: true)
+                    await settled(g.talk)
+                    check("메뉴와 열기도 한 일로 남음", opening(g.log.calls.last!).contains("앱 · 주소 열기 1번") && opening(g.log.calls.last!).contains("메뉴 고르기 1번"), opening(g.log.calls.last!))
+                }
+                do {
+                    let g = ghostly([turn(click), turn(tool("r", "use_real_mouse", ["reason": "끌어야 함"])),
+                                     turn(use("d", "left_click_drag", ["start_coordinate": [300, 300], "coordinate": [500, 300]])), turn(use("h", "left_click", ["coordinate": [400, 300]])), done()], name: "real", think: 0.15)
+                    g.talk.take("이거 옆으로 끌어 줘", spoken: true)
+                    await wait { g.log.calls.count == 4 }
+                    let switched = g.log.calls.count > 2 ? results(g.log.calls[2]) : []
+                    let drags = g.world.posted.filter { if case .mouse(.drag, _, _, _, _) = $0 { return true } else { return false } }.count
+                    check("use_real_mouse 뒤에는 진짜 마우스로 끌고, 일하던 창을 앞으로 가져옴", drags == 12 && g.target.log == ["press 400,300 x1", "forward"] && hasImage(inner(switched.first ?? [:]))
+                          && !said(switched.first ?? [:]).contains("only the window"), "\(drags) · \(g.target.log) · \(said(switched.first ?? [:]))")
+                    g.world.kind = .move
+                    g.world.lastTouch = Date()
+                    await settled(g.talk)
+                    check("진짜 마우스를 쓰는 동안에는 예전처럼 손대면 멈춤", g.talk.note == "네가 마우스를 움직여서 멈췄어", "\(String(describing: g.talk.note))")
+                }
+                do {
+                    let g = ghostly([turn(click), turn(tool("r", "use_real_mouse", ["reason": "끌어야 함"])), done("네 마우스가 필요한데 쓰는 중이라 못 했어.")], name: "real-busy", think: 0.1)
+                    let busy = Task { @MainActor in
+                        while !Task.isCancelled {
+                            g.world.kind = .move
+                            g.world.mouse = CGPoint(x: 1300, y: 800)
+                            g.world.lastTouch = Date()
+                            try? await Task.sleep(nanoseconds: 5_000_000)
+                        }
+                    }
+                    g.talk.take("이거 옆으로 끌어 줘", spoken: true)
+                    await settled(g.talk)
+                    busy.cancel()
+                    let refused = g.log.calls.count > 2 ? results(g.log.calls[2]) : []
+                    check("사용자가 마우스를 쓰는 중이면 빼앗지 않고, 그렇다고 알림 (멈추지 않음)", refused.first?["is_error"] as? Bool == true && said(refused.first ?? [:]).contains("가져오지 못함")
+                          && g.talk.reply == "네 마우스가 필요한데 쓰는 중이라 못 했어." && g.talk.note == nil && !g.target.log.contains("forward"),
+                          "\(said(refused.first ?? [:])) · \(g.talk.reply) · \(String(describing: g.talk.note))")
+                }
+                do {
+                    let g = ghostly([turn(click), done("거기는 직접 해 줘.")], name: "guarded")
+                    g.target.bundleID = "com.apple.systempreferences"
+                    g.talk.take("눌러 줘", spoken: true)
+                    await settled(g.talk)
+                    let back = g.log.calls.count > 1 ? results(g.log.calls[1]) : []
+                    check("손대지 않는 앱의 창은 일하는 창으로 삼지 않음", back.first?["is_error"] as? Bool == true && said(back.first ?? [:]).contains("직접 해야 함") && g.target.log.isEmpty && g.world.posted.isEmpty,
+                          "\(said(back.first ?? [:])) · \(g.target.log)")
+                }
+                do {
+                    let g = ghostly([turn(click), turn(use("b", "type", ["text": "ab"])), done()], name: "secret", think: 0.1)
+                    g.talk.take("적어 줘", spoken: true)
+                    await wait { g.log.calls.count == 2 }
+                    g.target.secret = true
+                    await settled(g.talk)
+                    check("일하는 창에 비밀번호 칸이 열리면 멈춤", g.talk.note?.contains("비밀번호") == true && !g.target.log.contains("text ab"), "\(String(describing: g.talk.note)) · \(g.target.log)")
+                }
+                do {
+                    // The window alone, in its place on a blank screen.
+                    let target = FakeTarget()
+                    let image = await target.image(pixelsPerPoint: 0.1)
+                    let composed = image.flatMap { GhostWorld.compose($0, at: target.box!, on: CGRect(x: 0, y: 0, width: 1440, height: 900), size: (144, 90)) }
+                    var pixels = [UInt8](repeating: 0, count: 144 * 90 * 4)
+                    pixels.withUnsafeMutableBytes { buffer in
+                        guard let composed, let context = CGContext(data: buffer.baseAddress, width: 144, height: 90, bitsPerComponent: 8, bytesPerRow: 144 * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                                                    bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return }
+                        context.draw(composed, in: CGRect(x: 0, y: 0, width: 144, height: 90))
+                    }
+                    func red(_ x: Int, _ y: Int) -> Int { Int(pixels[(y * 144 + x) * 4]) }             // rows from the top
+                    // The window is at 100,100 and 900 × 600 on a 1440 × 900 screen: a tenth of that here, rows from the top.
+                    check("사진에서 창은 제자리에, 나머지는 비어 있음", composed?.width == 144 && red(50, 40) > 200 && red(12, 12) > 200 && red(97, 67) > 200
+                          && red(5, 40) < 80 && red(50, 5) < 80 && red(50, 76) < 80 && red(106, 40) < 80,
+                          "\(red(50, 40)) \(red(12, 12)) \(red(97, 67)) · \(red(5, 40)) \(red(50, 5)) \(red(50, 76)) \(red(106, 40))")
+                }
             }
 
             print("live probe: 소리와 말 가리기")

@@ -67,7 +67,7 @@ enum LiveSpeed: String, CaseIterable, Identifiable {
 
 extension AssistantPrompt {
     /// The live bar's instructions. The same text for every request of a speed, so the API reads it from its cache.
-    static func liveSystem(memory: String, speed: LiveSpeed) -> String {
+    static func liveSystem(memory: String, speed: LiveSpeed, ownCursor: Bool = false) -> String {
         var tools = """
         - remember: 다음에도 쓸모 있을 사실(취향, 쓰는 도구, 진행 중인 일)을 알게 되면 한 줄로 남깁니다. 비밀번호나 개인 번호, 남의 이야기는 남기지 않습니다. 남겼다고 말하지 않습니다.
         - search_notes: 사용자가 예전 일을 말하거나 전에 한 것을 물을 때 씁니다.
@@ -77,6 +77,10 @@ extension AssistantPrompt {
         """
         if speed.model != .haiku {
             tools += "\n- web_search, web_fetch: 바뀌었을 수 있는 사실, 처음 보는 오류 메시지, 최신 정보는 짐작하지 말고 찾아봅니다."
+        }
+        if ownCursor {
+            tools += "\n- menu: 일하는 창의 앱 메뉴 막대에서 항목을 이름으로 고릅니다(예: [\"파일\", \"새로운 탭\"]). 메뉴 막대는 사진에 보이지 않으니 누르지 말고 이 도구를 씁니다. 이름이 틀리면 거기 있는 이름들이 돌아옵니다."
+            tools += "\n- use_real_mouse: 전용 커서로는 안 되는 일(끌기, 그림판 같은 화면 위 클릭)에만 부릅니다. 그때부터 사용자의 진짜 포인터와 키보드를 쓰고, 사용자가 손을 대면 멈춥니다."
         }
         if !speed.above.isEmpty {
             tools += "\n- hand_over: 여러 단계로 깊이 따져야 하는 일" + (speed.model == .haiku ? "이나 웹에서 찾아봐야 답할 수 있는 일" : "")
@@ -100,11 +104,12 @@ extension AssistantPrompt {
         - 무엇을 해 달라는지 둘 이상으로 읽히고 틀리게 하면 곤란한 일이면, 짐작으로 하지 말고 한 문장으로 되묻습니다.
 
         대신 조작할 때 (computer 도구)
-        - 사용자가 방금 시킨 일만 합니다. 필요 없는 창을 닫거나 설정을 바꾸지 않습니다. 사용자가 마우스나 키보드를 건드리면 그 자리에서 멈추게 되어 있습니다.
+        - 사용자가 방금 시킨 일만 합니다. 필요 없는 창을 닫거나 설정을 바꾸지 않습니다.
         - 빠르게 합니다: 앞 동작의 결과를 보지 않아도 되는 동작들(칸을 누르기 → 글자 넣기 → Return)은 한 답에 이어서 부릅니다. 각 동작은 도착하는 대로 바로 실행됩니다. 메뉴가 열리거나 화면이 바뀌어야 다음 자리를 알 수 있으면 거기서 답을 끊습니다. 동작이 끝나면 멈춘 화면의 사진이 결과에 함께 오므로 screenshot을 따로 부르지 않습니다.
         - 단축키가 있으면 마우스보다 단축키를 씁니다. super가 ⌘, alt가 ⌥입니다. 앱을 열거나 앞으로 가져올 때와 웹 주소를 열 때는 Spotlight에 치지 않고 open 도구를 씁니다.
         - 사진에서 확실히 보이는 것만 누릅니다. 글자가 작거나 비슷한 것이 붙어 있으면 zoom으로 먼저 확인합니다. "화면이 달라져서 실행하지 않았다"는 결과가 오면 함께 온 새 사진을 보고 다시 정하고, 같은 동작을 그대로 되풀이하지 않습니다.
         - 끝낼 때는 마지막 사진에서 확인한 것만 했다고 말합니다. 안 된 것과 확인하지 못한 것은 그렇다고 말합니다.
+        \(ownCursor ? cursorRules : touchRule)
 
         먼저 물어야 하는 것
         - 되돌릴 수 없거나 밖으로 나가는 일은 그 마지막 동작 직전에 confirm을 부르고, 사용자가 "응"이라고 해야 이어서 합니다: 메시지 · 메일 · 글을 보내거나 올리기, 파일이나 데이터 지우기와 휴지통 비우기, 결제 · 주문 · 구독, 계정이나 권한 설정 바꾸기, 덮어쓰면 사라지는 저장. 사용자가 방금 바로 그 일을 시켰더라도 한 번 묻습니다. 내용을 채워 두는 것까지는 묻지 않고 합니다.
@@ -124,9 +129,20 @@ extension AssistantPrompt {
         """
     }
 
+    /// Without a cursor of its own the hands are the user's pointer and keyboard.
+    private static let touchRule = "- 사용자가 마우스나 키보드를 건드리면 그 자리에서 멈추게 되어 있습니다."
+
+    /// With a cursor of its own: one window, and the user's pointer and keyboard left alone.
+    private static let cursorRules = """
+    - 전용 커서: 당신은 사용자의 마우스 포인터와 키보드를 쓰지 않고, 당신만의 커서로 창 하나 안에서 일합니다. 사용자는 그동안 다른 창에서 자기 일을 합니다. 처음 누르거나 입력한 창, 또는 open으로 연 앱의 창이 일하는 창이 되고, 그 뒤로 받는 사진에는 그 창만 보입니다(나머지는 일부러 비워 둔 것). 다른 앱에서 일하려면 open으로 그 앱을 엽니다.
+    - 전용 커서가 하는 것: 버튼 · 링크 · 글 칸 · 목록의 줄 누르기, 글자 입력, 단축키, 스크롤, 그리고 menu 도구로 메뉴 고르기. 못 하는 것: 끌기, ⌘ · ⇧를 누른 채 누르기, 그림이나 지도 같은 화면 위의 한 점 누르기, 창 밖(메뉴 막대, Dock, 다른 창) 누르기.
+    - "전용 커서로는 못 함"이라는 결과가 오면 같은 동작을 되풀이하지 말고 다른 길을 찾습니다: 단축키, menu, 주소로 바로 열기, 다른 버튼. 눌렀는데 사진이 그대로면 한 번만 더 해 봅니다. 그래도 안 되고 진짜 마우스가 있어야만 되는 일이면 use_real_mouse를 부릅니다.
+    - 사용자가 그 창을 닫거나 다른 창으로 덮으면 일이 멈추게 되어 있습니다. 사용자가 그 창을 직접 누르거나 거기에 직접 입력해도 멈춥니다.
+    """
+
     /// The live bar's tools: the computer, and the few others it needs. The same list for a speed (and a number of
     /// displays), so it stays in the API's cache.
-    static func liveTools(speed: LiveSpeed, zoom: Bool, displays: Int) -> [[String: Any]] {
+    static func liveTools(speed: LiveSpeed, zoom: Bool, displays: Int, ownCursor: Bool = false) -> [[String: Any]] {
         func tool(_ name: String, _ description: String, _ properties: [String: Any], required: [String]) -> [String: Any] {
             ["name": name, "description": description,
              "input_schema": ["type": "object", "properties": properties, "required": required, "additionalProperties": false] as [String: Any]]
@@ -152,6 +168,12 @@ extension AssistantPrompt {
                            "in_background": ["type": "boolean", "description": "true면 앞으로 가져오지 않고 뒤에서 엽니다. 보통은 생략"]], required: []))
         tools.append(tool("listen", "맥에서 재생되는 소리(영상, 강의, 음악)를 맥이 글로 옮긴 것을 돌려줍니다. 상시 감시와 소리 듣기가 켜져 있는 동안 들은 최근 5분까지만 있습니다.",
                           ["seconds": ["type": "integer", "description": "몇 초 전까지 돌아볼지, 10에서 300 사이"]], required: ["seconds"]))
+        if ownCursor {
+            tools.append(tool("menu", "지금 일하는 창의 앱 메뉴 막대에서 항목 하나를 이름으로 고릅니다. 앱을 앞으로 가져오지 않고, 사용자의 마우스도 쓰지 않습니다. 이름은 그 앱에 보이는 그대로(한국어 앱이면 한국어) 쓰고, 틀리면 그 자리에 있는 이름들이 돌아옵니다.",
+                              ["path": ["type": "array", "minItems": 1, "maxItems": 5, "items": ["type": "string"], "description": "맨 위 메뉴부터 고를 항목까지, 예: [\"파일\", \"새로운 탭\"]"]], required: ["path"]))
+            tools.append(tool("use_real_mouse", "전용 커서 대신 사용자의 진짜 마우스 포인터와 키보드를 쓰기 시작합니다. 끌기처럼 전용 커서로는 안 되는 일에만 부릅니다. 사용자의 손이 멈출 때까지 잠깐 기다리고, 일하던 창을 앞으로 가져오며, 그 뒤로는 사용자가 손을 대면 일이 멈춥니다.",
+                              ["reason": ["type": "string", "description": "왜 진짜 마우스가 필요한지 한 문장"]], required: ["reason"]))
+        }
         if !speed.above.isEmpty {
             tools.append(tool("hand_over", "이 일을 더 깊게 생각하는 모델에게 넘깁니다. 여러 단계로 따져야 하거나 지금 모델로는 틀리기 쉬운 일일 때만 부르세요.",
                               ["to": ["type": "string", "enum": speed.above.map(\.word)], "reason": ["type": "string", "description": "왜 넘기는지 한 문장"]], required: ["to", "reason"]))

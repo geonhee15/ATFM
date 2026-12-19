@@ -19,6 +19,7 @@ final class AssistantHands {
         case secret                     // a password field, a password manager or a system prompt is in front
         case tooLong
         case unsteady                   // the screen changed under every attempt
+        case obstructed                 // the window the own cursor works in was covered, closed or put away
 
         var words: String {
             switch self {
@@ -28,6 +29,7 @@ final class AssistantHands {
             case .secret: return "비밀번호 입력칸, 시스템 확인 창, 시스템 설정처럼 대신 만지지 않는 화면이 나와서 멈춤. 사용자가 직접 해야 함"
             case .tooLong: return "정해진 걸음 수를 다 써서 멈춤"
             case .unsteady: return "화면이 계속 바뀌어서 어디를 눌러야 할지 확인하지 못하고 멈춤"
+            case .obstructed: return "일하던 창을 사용자가 가리거나 닫아서 더 하지 못하고 멈춤"
             }
         }
     }
@@ -137,6 +139,10 @@ final class AssistantHands {
     /// What the user did that ended the work, where the world could tell; and whether it was the screen locking.
     private(set) var touchedBy: TouchKind?
     private(set) var lockedOut = false
+    /// What became of the window the work was in, in words for the user, when that ended it.
+    private(set) var obstruction: String?
+    /// How long a window that was covered or put away is waited for before the work is given up.
+    static let obstaclePatience = 12.0
     private var watching = false
     private var beats = 0
     /// Answers in a row that met a changed screen: the third ends the task.
@@ -213,6 +219,7 @@ final class AssistantHands {
         tripped = nil
         touchedBy = nil
         lockedOut = false
+        obstruction = nil
         Self.active = self
     }
 
@@ -278,6 +285,63 @@ final class AssistantHands {
         }
     }
 
+    /// The world was changed under the hands to one where the user's touches count (the real mouse): waits for
+    /// their hands to be still, as at the start, and counts touches from then on. False when they stay busy.
+    /// `change` makes the switch, `undo` takes it back: both happen while no touch counts, so that what the user
+    /// was doing a moment ago is neither a "stop" nor forgotten.
+    func retake(_ change: () -> Void, undo: () -> Void) async -> Bool {
+        guard guardTask != nil else {                           // not at work yet: `hold` does the waiting
+            change()
+            return true
+        }
+        // Until their hands are off, a touch is them finishing what they were at — not yet a "stop".
+        let before = armedAt
+        armedAt = .distantFuture
+        change()
+        let patience = Date().addingTimeInterval(quick ? 0.2 : 3)
+        while Date().timeIntervalSince(world.lastTouch) < (quick ? 0.08 : 0.35) {
+            guard !Task.isCancelled, Date() < patience else {
+                undo()
+                armedAt = before
+                return false
+            }
+            try? await Task.sleep(nanoseconds: quick ? 10_000_000 : 50_000_000)
+        }
+        armedAt = Date()
+        pointer = world.mouse
+        expected = nil
+        return true
+    }
+
+    /// The window the work is in cannot be seen or reached (covered, put away, on another desktop): waits a
+    /// while for it to come back — a moment in another app does not end the work — and gives up after that.
+    /// One that was closed, or whose app quit, is not waited for.
+    private func clearWay() async throws {
+        guard var obstacle = world.obstacle else { return }
+        if !obstacle.isFinal {
+            trace?("way blocked: \(obstacle); waiting")
+            onStep?("그 창이 다시 보이기를 기다리는 중")
+            let until = Date().addingTimeInterval(quick ? 0.25 : Self.obstaclePatience)
+            while !obstacle.isFinal, Date() < until {
+                try check()
+                try await Task.sleep(nanoseconds: quick ? 20_000_000 : 150_000_000)
+                guard let still = world.obstacle else {
+                    trace?("way clear again")
+                    return
+                }
+                obstacle = still
+            }
+        }
+        obstruction = obstacle.words
+        trip(.obstructed)
+        throw Stop.obstructed
+    }
+
+    /// What was just posted could not be done by a world that says so: the model is told, and may try another way.
+    private func troubled() throws {
+        if let why = world.takeTrouble() { throw Refused(reason: why) }
+    }
+
     /// Gives the Mac back. Safe at any time, any number of times.
     func release() {
         guardTask?.cancel()
@@ -333,7 +397,7 @@ final class AssistantHands {
     /// What the screen looks like once an answer's actions are done, as blocks for the last action's result.
     func aftermath(of count: Int) async throws -> [[String: Any]] {
         let seen = try await observe()
-        return [["type": "text", "text": "The screen after \(count == 1 ? "this action" : "these actions") (\(seen.width) × \(seen.height))\(steady ? "" : ", still changing (an animation or a video)"):"],
+        return [["type": "text", "text": "The screen after \(count == 1 ? "this action" : "these actions") (\(seen.width) × \(seen.height))\(steady ? "" : ", still changing (an animation or a video)")\(world.pictureNote.map { ". \($0)" } ?? ""):"],
                 seen.block]
     }
 
@@ -459,6 +523,8 @@ final class AssistantHands {
     // MARK: Seeing
 
     private func look() async throws -> ScreenPicture {
+        // A window that is covered may not be drawing: its picture could be an old one.
+        try await clearWay()
         let taken: ScreenPicture
         do { taken = try await world.look(display: display, width: Self.pictureWidth, hiding: hidden) } catch is ScreenEyeError { throw Stop.blind }
         try check()
@@ -521,14 +587,19 @@ final class AssistantHands {
 
     private func perform(_ name: String, _ input: [String: Any], first: Bool) async throws -> [[String: Any]] {
         try check()
+        try await clearWay()
+        _ = world.takeTrouble()
         let ok: [[String: Any]] = [["type": "text", "text": "OK"]]
         let flags = try modifiers(input["text"] as? String, unless: ["type", "key", "hold_key"].contains(name))
         switch name {
         case "screenshot":
             onStep?("화면 확인 중")
-            if options.observes { return [try await observe().block] }
-            try await pause(0.45)
-            return [try await look().block]
+            let seen: ScreenPicture
+            if options.observes { seen = try await observe() } else {
+                try await pause(0.45)
+                seen = try await look()
+            }
+            return world.pictureNote.map { [seen.block, ["type": "text", "text": $0]] } ?? [seen.block]
         case "zoom":
             guard options.zooms else { throw Refused(reason: "zoom is not available here.") }
             guard let numbers = input["region"] as? [NSNumber], numbers.count == 4, let picture else { throw Refused(reason: "region must be [x0, y0, x1, y1] in the last screenshot.") }
@@ -622,6 +693,7 @@ final class AssistantHands {
                 try check()
                 key(code, down: true, flags: flags)
                 key(code, down: false, flags: flags)
+                try troubled()
                 try await pause(0.03)
             }
             did["key", default: 0] += 1
@@ -642,6 +714,7 @@ final class AssistantHands {
         default:
             throw Refused(reason: "\(name) is not available here.")
         }
+        try troubled()
         stats.actions += 1
         doubts = 0
         try await pause(0.12)
@@ -731,6 +804,7 @@ final class AssistantHands {
                     typed += 1
                 }
                 if post(.text(units: units, down: true)) { post(.text(units: units, down: false), letGo: true) }
+                try troubled()
                 try await pause(0.02)
             }
         }

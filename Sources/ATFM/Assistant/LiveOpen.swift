@@ -98,24 +98,24 @@ enum LiveOpen {
     }
 
     /// Opens the app, the address in the app, or the address in the default browser. Says in words what happened.
-    static func open(app asked: String?, url address: String?, background: Bool) async -> (ok: Bool, words: String) {
+    static func open(app asked: String?, url address: String?, background: Bool) async -> (ok: Bool, words: String, pid: pid_t?) {
         var target: URL?
         if let address, !address.isEmpty {
-            guard let parsed = web(address) else { return (false, "url은 http나 https로 시작하는 웹 주소여야 함") }
+            guard let parsed = web(address) else { return (false, "url은 http나 https로 시작하는 웹 주소여야 함", nil) }
             target = parsed
         }
         var app: App?
         if let asked, !asked.isEmpty {
             guard let found = find(asked) else {
-                return (false, "\"\(asked)\"라는 앱을 이 맥에서 찾지 못함. 앱의 정확한 이름(영어 이름)으로 한 번만 다시 불러 보고, 그래도 없으면 없다고 말할 것")
+                return (false, "\"\(asked)\"라는 앱을 이 맥에서 찾지 못함. 앱의 정확한 이름(영어 이름)으로 한 번만 다시 불러 보고, 그래도 없으면 없다고 말할 것", nil)
             }
             app = found
         }
-        guard app != nil || target != nil else { return (false, "app이나 url 가운데 하나는 있어야 함") }
+        guard app != nil || target != nil else { return (false, "app이나 url 가운데 하나는 있어야 함", nil) }
         let name = app?.names.last ?? "기본 브라우저"
         let what = target.map { "\(name)에서 \($0.absoluteString)" } ?? name
         // A run on made-up data opens nothing.
-        guard !AssistantCenter.scratch else { return (true, "\(what) 열었음 (연습)") }
+        guard !AssistantCenter.scratch else { return (true, "\(what) 열었음 (연습)", nil) }
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = !background
         do {
@@ -127,15 +127,15 @@ enum LiveOpen {
             } else if let target {
                 running = try await NSWorkspace.shared.open(target, configuration: configuration)
             } else {
-                return (false, "열 것이 없음")
+                return (false, "열 것이 없음", nil)
             }
             // A cold start takes a moment before there is a window to look at.
             let limit = Date().addingTimeInterval(5)
             while !running.isFinishedLaunching, Date() < limit { try? await Task.sleep(nanoseconds: 100_000_000) }
             try? await Task.sleep(nanoseconds: 400_000_000)
-            return (true, "\(what) 열었음" + (background ? " (뒤에서, 앞으로 가져오지 않음)" : ""))
+            return (true, "\(what) 열었음" + (background ? " (뒤에서, 앞으로 가져오지 않음)" : ""), running.processIdentifier)
         } catch {
-            return (false, "열지 못함: \(error.localizedDescription)")
+            return (false, "열지 못함: \(error.localizedDescription)", nil)
         }
     }
 }

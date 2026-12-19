@@ -70,6 +70,8 @@ final class LiveTalk {
     var patience: VoicePatience { didSet { keep(patience.rawValue, "livePatience"); pushVoiceSettings() } }
     /// Ask before the first action of every turn, not only before the ones that cannot be undone.
     var asksFirst: Bool { didSet { keep(asksFirst, "liveAsksFirst") } }
+    /// Work with a cursor of its own in one window, leaving the pointer and the keyboard to the user.
+    var ownCursor: Bool { didSet { keep(ownCursor, "liveOwnCursor") } }
     /// What is done with words heard while the Mac itself is playing something out loud.
     var loudMode: LoudMode { didSet { keep(loudMode.rawValue, "liveLoudMode") } }
 
@@ -85,7 +87,18 @@ final class LiveTalk {
     /// Decides whether words heard meanwhile were meant for the bar (words, the task, busy). Nil: the fast model is asked.
     @ObservationIgnored var judge: ((String, String, Bool) async -> Bool)?
     /// Opens an app or an address (app, url, in the background); the checks put a made-up one here.
-    @ObservationIgnored var opener: (String?, String?, Bool) async -> (ok: Bool, words: String) = { await LiveOpen.open(app: $0, url: $1, background: $2) }
+    @ObservationIgnored var opener: (String?, String?, Bool) async -> (ok: Bool, words: String, pid: pid_t?) = { await LiveOpen.open(app: $0, url: $1, background: $2) }
+    /// Finds the window the own cursor works in. Nil (a run on made-up data): no own cursor.
+    @ObservationIgnored var ghostFinder: GhostFinder? = AssistantCenter.scratch ? nil : RealGhostFinder()
+    /// Draws the own cursor.
+    @ObservationIgnored var cursor: (@MainActor (CGPoint?, Bool) -> Void)? = { point, pressed in
+        if !AssistantCenter.scratch { GhostCursor.shared.show(at: point, pressed: pressed) }
+    }
+    /// This turn's own cursor, while there is one.
+    @ObservationIgnored private var ghost: GhostWorld?
+    @ObservationIgnored private var picked = (turn: 0, count: 0)
+    /// What this turn deals with: the window the own cursor works in, or the Mac itself.
+    private var stage: HandsWorld { ghost ?? world }
     var isBusy: Bool { phase == .thinking || phase == .working || phase == .asking }
     var isOnScreen: Bool { isAwake || stays }
     var hasCard: Bool { !reply.isEmpty || question != nil || note != nil }
@@ -163,6 +176,7 @@ final class LiveTalk {
         listens = scratch ? true : defaults.object(forKey: "liveListens") as? Bool ?? true
         patience = VoicePatience(rawValue: scratch ? "" : defaults.string(forKey: "livePatience") ?? "") ?? .normal
         asksFirst = scratch ? false : defaults.bool(forKey: "liveAsksFirst")
+        ownCursor = scratch ? false : defaults.object(forKey: "liveOwnCursor") as? Bool ?? true
         loudMode = LoudMode(rawValue: scratch ? "" : defaults.string(forKey: "liveLoudMode") ?? "") ?? .call
     }
 
@@ -377,15 +391,26 @@ final class LiveTalk {
         // From the first word on: by the time the hands start, it is known whether the user's own are still busy.
         world.watchTouches(true)
         defer { world.watchTouches(false) }
-        let hands = AssistantHands(world: world, options: handsOptions ?? .current, quick: quick)
+        // Its own cursor: the work goes into one window, and the pointer and keyboard stay the user's.
+        let ghost = ownCursor ? ghostFinder.map { GhostWorld(base: world, finder: $0) } : nil
+        if let ghost {
+            let offLimits = AssistantHands.guarded.union(center.hiddenIDs)
+            ghost.refusal = { offLimits.contains($0) ? "그 창은 대신 조작하지 않는 앱의 것임 (시스템 설정, 시스템 확인 창, 비밀번호 앱, 사용자가 빼 둔 앱). 사용자가 직접 해야 함" : nil }
+            ghost.onCursor = cursor
+            ghost.trace = trace
+        }
+        self.ghost = ghost
+        let hands = AssistantHands(world: ghost ?? world, options: handsOptions ?? .current, quick: quick)
         hands.pace = pace
         hands.hidden = center.hiddenIDs
         hands.trace = trace
         hands.onStep = { [weak self] step in if self?.turnID == id { self?.activity = step } }
-        hands.onTrip = { [weak self, weak hands] stop in
+        hands.onTrip = { [weak self, weak hands, weak ghost] stop in
             guard let self, self.turnID == id else { return }
             self.trace?("live: the watch ended the turn (\(stop))")
-            if self.stopNote == nil { self.stopNote = Self.words(for: stop, by: hands?.touchedBy, locked: hands?.lockedOut ?? false) }
+            if self.stopNote == nil {
+                self.stopNote = Self.words(for: stop, by: hands?.touchedBy, locked: hands?.lockedOut ?? false, inWindow: ghost?.isBound ?? false, obstruction: hands?.obstruction)
+            }
             self.turn?.cancel()
         }
         self.hands = hands
@@ -398,15 +423,18 @@ final class LiveTalk {
             if let stopNote { problem = stopNote }
             else if Task.isCancelled || error is CancellationError { problem = "" }
             else if let stop = error as? AssistantHands.Stop {
-                problem = Self.words(for: stop, by: hands.touchedBy, locked: hands.lockedOut)
+                problem = Self.words(for: stop, by: hands.touchedBy, locked: hands.lockedOut, inWindow: ghost?.isBound ?? false, obstruction: hands.obstruction)
                 if stop == .notAllowed { center.needsAccessibility() }
             }
             else if let trouble = error as? Problem { problem = trouble == .noKey ? center.keyWords(casual: true) : "화면이 잠겨 있어서 아무것도 하지 않았어" }
             else { problem = AssistantAPI.words(for: error) }
         }
         hands.release()
-        let opens = opened.turn == id ? opened.count : 0
-        let acted = hands.stats.actions > 0 || opens > 0
+        // The own cursor goes with the turn: the next one starts from the screen as it is.
+        ghost?.reset()
+        if self.ghost === ghost { self.ghost = nil }
+        let opens = opened.turn == id ? opened.count : 0, menus = picked.turn == id ? picked.count : 0
+        let acted = hands.stats.actions > 0 || opens > 0 || menus > 0
         if hands.stats.actions > 0 {
             stats.actions += hands.stats.actions
             stats.firstAction = firstPost.map { $0.timeIntervalSince(began) }
@@ -415,7 +443,7 @@ final class LiveTalk {
         }
         // A turn that new words cut off leaves the bar to the turn that follows.
         guard turnID == id else {
-            if isAwake, acted || !answer.isEmpty { remember(words, answer, hands, opens: opens, cut: "끼어들어서 끊김", at: began) }
+            if isAwake, acted || !answer.isEmpty { remember(words, answer, hands, opens: opens, menus: menus, cut: "끼어들어서 끊김", at: began) }
             return
         }
         self.hands = nil
@@ -444,21 +472,27 @@ final class LiveTalk {
             lastWords = Date()
             reply = answer.hasPrefix("∅") ? "" : answer
             if let problem, !problem.isEmpty { note = problem }
-            remember(words, reply, hands, opens: opens, cut: problem.map { $0.isEmpty ? "중간에 멈춤" : $0 } ?? "", at: began)
+            remember(words, reply, hands, opens: opens, menus: menus, cut: problem.map { $0.isEmpty ? "중간에 멈춤" : $0 } ?? "", at: began)
         }
         phase = .idle
         replyDone = Date()
     }
 
-    private func remember(_ words: String, _ answer: String, _ hands: AssistantHands, opens: Int = 0, cut: String, at: Date) {
-        let did = [hands.stats.actions > 0 ? hands.summary : "", opens > 0 ? "앱 · 주소 열기 \(opens)번" : ""].filter { !$0.isEmpty }.joined(separator: ", ")
+    private func remember(_ words: String, _ answer: String, _ hands: AssistantHands, opens: Int = 0, menus: Int = 0, cut: String, at: Date) {
+        let did = [hands.stats.actions > 0 ? hands.summary : "", opens > 0 ? "앱 · 주소 열기 \(opens)번" : "", menus > 0 ? "메뉴 고르기 \(menus)번" : ""]
+            .filter { !$0.isEmpty }.joined(separator: ", ")
         history.append(AssistantPrompt.LiveExchange(words: words, reply: answer, did: did, cut: cut, at: at))
         if history.count > 12 { history.removeFirst(history.count - 12) }
     }
 
-    static func words(for stop: AssistantHands.Stop, by kind: TouchKind? = nil, locked: Bool = false) -> String {
+    static func words(for stop: AssistantHands.Stop, by kind: TouchKind? = nil, locked: Bool = false, inWindow: Bool = false, obstruction: String? = nil) -> String {
         switch stop {
-        case .touched: return locked ? "화면이 잠겨서 멈췄어" : kind?.words ?? "네가 직접 하길래 멈췄어"
+        case .touched:
+            if locked { return "화면이 잠겨서 멈췄어" }
+            // With its own cursor only a touch of the very window it works in ends the work.
+            if inWindow { return kind == .key ? "내가 일하던 창에 네가 직접 입력해서 멈췄어" : "내가 일하던 창을 네가 직접 눌러서 멈췄어" }
+            return kind?.words ?? "네가 직접 하길래 멈췄어"
+        case .obstructed: return obstruction ?? "일하던 창을 쓸 수 없게 돼서 멈췄어"
         case .secret: return "비밀번호 칸이나 시스템 창이 나와서 멈췄어. 여기는 직접 해 줘"
         case .notAllowed: return "손쉬운 사용 권한이 없어서 대신 누를 수 없어"
         case .blind: return "화면 기록 권한이 없어서 화면을 볼 수 없어"
@@ -486,6 +520,7 @@ final class LiveTalk {
     private func converse(_ words: String, spoken: Bool, loud: Bool, cut: String?, hands: AssistantHands) async throws -> String {
         let key = center.key()
         guard !key.isEmpty else { throw Problem.noKey }
+        let world = stage
         guard !world.isLocked else { throw Problem.locked }
         let hidden = center.hiddenIDs
 
@@ -540,8 +575,8 @@ final class LiveTalk {
             if phase != .working { phase = .thinking }
             // "결과 확인 중" is over once the picture is taken: from here the model is deciding.
             if rounds > 1, takenOverBy == nil { activity = "다음 할 일 정하는 중" }
-            let call = AssistantAPI.Call(apiKey: key, model: setup.model, effort: setup.effort, system: AssistantPrompt.liveSystem(memory: memory, speed: setup),
-                                         messages: messages, tools: AssistantPrompt.liveTools(speed: setup, zoom: options.zooms, displays: all.count),
+            let call = AssistantAPI.Call(apiKey: key, model: setup.model, effort: setup.effort, system: AssistantPrompt.liveSystem(memory: memory, speed: setup, ownCursor: ghost != nil),
+                                         messages: messages, tools: AssistantPrompt.liveTools(speed: setup, zoom: options.zooms, displays: all.count, ownCursor: ghost != nil),
                                          maxTokens: 6000, thinking: setup.thinking, fallback: setup.fallback)
             trace?("live asks \(setup.model.word) · \(messages.count) messages")
             let round = Round()
@@ -673,6 +708,7 @@ final class LiveTalk {
         }
         guard !call.broken else { return refuse("인자가 올바른 JSON이 아님. 다시 부를 것") }
         trace?("live tool \(call.name)")
+        let world = stage
         switch call.name {
         case "point_at_screen":
             activity = "화면에 표시하는 중"
@@ -696,6 +732,15 @@ final class LiveTalk {
             guard !Task.isCancelled else { return refuse("Stopped.") }
             guard done.ok else { return refuse(done.words) }
             opened = opened.turn == turnID ? (turnID, opened.count + 1) : (turnID, 1)
+            // With its own cursor: the window that was opened is where the work goes on. A cold start may take a
+            // moment before there is a window at all.
+            if let ghost, !ghost.usesScreen, let pid = done.pid {
+                var tries = 0
+                while !ghost.bind(pid: pid), tries < (quick ? 1 : 8), !Task.isCancelled {
+                    tries += 1
+                    try? await Task.sleep(nanoseconds: quick ? 10_000_000 : 250_000_000)
+                }
+            }
             // What the screen looks like now goes back with it, as after any action of the hands — unless what came
             // to the front is something the hands keep away from (System Settings, a password field).
             let offLimits = AssistantHands.guarded.contains(world.frontApp) || world.isTypingSecret
@@ -704,6 +749,44 @@ final class LiveTalk {
                 round.seen += 1
                 round.lastAction = call
             }
+        case "menu":
+            guard let ghost else { return refuse("여기서는 쓸 수 없음") }
+            if let handsOff { return refuse(handsOff) }
+            let path = (call.input["path"] as? [String] ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            guard !path.isEmpty else { return refuse("path가 비어 있음. 예: [\"파일\", \"새로운 탭\"]") }
+            guard !ghost.usesScreen else { return refuse("지금은 진짜 마우스를 쓰는 중이라 메뉴는 화면에서 직접 누를 것") }
+            if asksFirst, !round.allowed {
+                guard await confirm("대신 조작해도 돼?") else {
+                    round.failed = true
+                    return refuse("사용자가 지금은 대신 조작하지 말라고 함. 조작하지 말고, 직접 하는 방법을 짧게 말할 것")
+                }
+                round.allowed = true
+            }
+            if isTyping { endTyping() }
+            phase = .working
+            activity = "메뉴에서 고르는 중"
+            if let why = ghost.menu(path) { return refuse(why) }
+            picked = picked.turn == turnID ? (turnID, picked.count + 1) : (turnID, 1)
+            result["content"] = [["type": "text", "text": "메뉴 \(path.joined(separator: " → ")) 고름"]] as [[String: Any]]
+            round.seen += 1
+            round.lastAction = call
+        case "use_real_mouse":
+            guard let ghost else { return refuse("여기서는 쓸 수 없음") }
+            if let handsOff { return refuse(handsOff) }
+            guard !ghost.usesScreen else { return say("이미 사용자의 진짜 마우스와 키보드를 쓰는 중") }
+            if isTyping { endTyping() }
+            phase = .working
+            activity = "네 마우스를 쓰려고 기다리는 중"
+            // The pointer is the user's: it is taken only once their hands are off it.
+            guard await hands.retake({ ghost.useScreen() }, undo: { ghost.useWindow() }) else {
+                return refuse("사용자가 지금 마우스나 키보드를 쓰고 있어서 진짜 마우스를 가져오지 못함. 전용 커서로 할 수 있는 다른 길이 없으면, 이 일에는 사용자의 마우스가 필요하니 손을 잠깐 떼고 다시 말해 달라고 한 문장으로 말할 것")
+            }
+            ghost.bringForward()
+            try? await Task.sleep(nanoseconds: quick ? 10_000_000 : 450_000_000)
+            guard !Task.isCancelled else { return refuse("Stopped.") }
+            result["content"] = [["type": "text", "text": "이제부터 사용자의 진짜 마우스와 키보드를 씀. 사용자가 손을 대면 그 자리에서 멈춤. 일하던 창을 앞으로 가져왔고, 아래 사진은 전체 화면임"]] as [[String: Any]]
+            round.seen += 1
+            round.lastAction = call
         case "confirm":
             let action = text("action")
             guard !action.isEmpty else { return refuse("action이 비어 있음") }

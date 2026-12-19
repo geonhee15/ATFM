@@ -80,12 +80,21 @@ protocol HandsWorld: AnyObject {
     /// The tiny grey version of what a display shows right now, to tell whether it has come to rest.
     func glance(display: CGDirectDisplayID?, hiding: Set<String>) async -> [UInt8]?
     func post(_ input: HandsInput)
+    /// Why the window the work is in cannot be seen or reached right now — for a world that works in one window.
+    var obstacle: GhostObstacle? { get }
+    /// Why what was just posted could not be done. Asked once: the next call says nil.
+    func takeTrouble() -> String?
+    /// What the pictures show, where that is not simply the screen.
+    var pictureNote: String? { get }
 }
 
 extension HandsWorld {
     var touchKind: TouchKind? { nil }
     var tellsOwnInput: Bool { false }
     func watchTouches(_ on: Bool) {}
+    var obstacle: GhostObstacle? { nil }
+    func takeTrouble() -> String? { nil }
+    var pictureNote: String? { nil }
 }
 
 /// The real Mac — or, in a run on made-up data, the made-up screen `ScreenEye` draws: such a run goes

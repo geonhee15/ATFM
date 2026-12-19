@@ -196,6 +196,10 @@ struct AssistantView: View {
                     .pickerStyle(.segmented).labelsHidden().fixedSize().controlSize(.small)
             }
             Toggle("처음 누르기 전에 한 번 물어보기", isOn: $talk.asksFirst).font(.system(size: 12)).toggleStyle(.checkbox)
+            Toggle("전용 커서로 일하기", isOn: $talk.ownCursor).font(.system(size: 12)).toggleStyle(.checkbox)
+            Text(talk.ownCursor ? "내 마우스와 키보드는 그대로 두고, Claude가 자기 커서로 창 하나 안에서 일해요. 그 창을 덮거나 닫으면 멈춰요. 끌기는 못 해서, 그럴 때만 내 마우스를 빌려요."
+                                : "Claude가 내 마우스와 키보드를 직접 움직여요. 손을 대면 멈춰요.")
+                .font(.system(size: 10.5)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
             Divider().opacity(0.5)
             HStack(spacing: 8) {
                 Image(systemName: talk.listens ? "mic.fill" : "mic.slash").font(.system(size: 13)).foregroundStyle(talk.listens ? Theme.accent : Color.secondary).frame(width: 18)
