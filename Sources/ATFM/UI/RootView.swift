@@ -152,7 +152,7 @@ struct RootView: View {
                 .padding(.top, 22)
                 .padding(.bottom, 16)
 
-            TabBar(selection: tab)
+            TabBar(selection: tab, openPalette: appState.openPalette)
                 .padding(.horizontal, 20)
 
             ZStack {
@@ -345,40 +345,6 @@ struct ResizeGrip: View {
         )
         .onTapGesture(count: 2) { appState.resetBubbleSize?() }
         .help("드래그해서 크기 조절 · 더블클릭으로 기본 크기")
-    }
-}
-
-struct TabBar: View {
-    @Binding var selection: AppTab
-
-    private var columns: Int {
-        let count = AppTab.allCases.count
-        return count > 10 ? Int((Double(count) / 2).rounded(.up)) : count
-    }
-
-    var body: some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 1), count: columns), spacing: 1) {
-            ForEach(AppTab.allCases) { tab in
-                Button {
-                    withAnimation(.snappy(duration: 0.2)) { selection = tab }
-                } label: {
-                    Image(systemName: tab.icon)
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(selection == tab ? Theme.accent : Color.secondary)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 36)
-                        .background(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(selection == tab ? Theme.accent.opacity(0.16) : Color.clear)
-                        )
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help(tab.title)
-            }
-        }
-        .padding(4)
-        .card(radius: 14)
     }
 }
 

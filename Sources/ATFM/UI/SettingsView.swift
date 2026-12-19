@@ -9,6 +9,7 @@ struct SettingsView: View {
     @AppStorage(SettingsKey.moveDuplicatesToTop) private var moveDuplicatesToTop = true
     @AppStorage(SettingsKey.captureImages) private var captureImages = true
     @AppStorage(SettingsKey.captureFiles) private var captureFiles = true
+    @AppStorage("tabHoverOpens") private var tabHoverOpens = true
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
     @State private var launchError: String?
 
@@ -68,6 +69,8 @@ struct SettingsView: View {
             launchAtLoginRow
             rowDivider
             bubbleSizeRow
+            rowDivider
+            toggleRow("묶음에 올리면 바로 펼치기", "탭 줄의 묶음 이름에 마우스를 올리면 그 묶음의 탭을 보여 줍니다. 끄면 눌러야 펼쳐집니다", $tabHoverOpens)
             rowDivider
             dataFolderRow
         }

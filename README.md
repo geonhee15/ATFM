@@ -80,6 +80,13 @@ Finder의 파일과 폴더에 태그 · 설명을 붙이는 파일 태그 · 안
   - 다른 앱으로 전환하거나 바깥을 클릭해도 닫히지 않고, 아이콘을 다시 누를 때까지 계속 떠 있습니다 (Esc로도 닫힘)
   - 왼쪽·오른쪽·아래 가장자리와 오른쪽 아래 모서리 그립을 드래그해 크기 조절 (최소 300×420, 최대 가로 640 · 세로 화면 끝까지).
     화살표는 항상 메뉴 막대 아이콘을 가리키고, 크기는 기억됩니다. 그립 더블클릭 또는 설정 → "기본값으로"
+  - **탭 줄**: 탭 26개를 묶음 여섯으로 — **기록**(클립보드 · 체크리스트 · 메모 · 날짜 · 파일 태그) · **도구**(사전 · 계산기 · 번역 · 타이머) ·
+    **맥**(시스템 · 네트워크 · 절전 방지 · 빠른 동작) · **화면**(빠른 툴 · 채팅 프라이버시 · 오토클릭 · 자동 스크롤) ·
+    **미디어**(미니 플레이어 · 사운드 · 오디오 편집기 · 파일 변환 · 퀵 CCTV) · **AI·폰**(간편 AI · 아이디어 공장 · Assistant · 폰 연결).
+    윗줄은 묶음 이름, 아랫줄은 그 묶음의 탭이 **아이콘과 이름**으로. 묶음 이름에 마우스를 올리면 바로 그 묶음이 펼쳐져서 어느 탭이든 한 번 클릭
+    (설정에서 "눌러야 펼치기"로 바꿀 수 있음). 탭을 우클릭하면 **즐겨찾기**(★, 6개까지)에 넣고 뺌. 돋보기는 명령 팔레트. 설정은 맨 아래 버튼
+
+    <img src="docs/screenshots/tabs.png" width="690">
 - 클립보드 기록
   - ⌘C 로 복사한 텍스트 · 이미지 · 파일(Finder)을 모두 저장
   - **어떤 앱에서** 복사했는지 앱 아이콘과 이름으로 표시
@@ -626,6 +633,7 @@ Xcode가 있다면 `Package.swift` 를 열어서 빌드해도 됩니다.
 | `ATFM_PROBE_PHONE=1 ATFM --probe` | 폰 연결을 **가짜 패킷으로** 검사합니다 — 패킷 읽고 쓰기, 이 맥의 인증서(직접 만든 DER을 시스템이 읽고 서명이 맞는지), 페어링 코드(openssl · 손 계산과 같은지), 어떤 알림이 카드로 뜨는지, 전화의 상태. 이어서 이 프로세스 안의 가짜 기기 둘이 **맥 자신의 주소(127.0.0.1)에서만** 서로 찾아 양방향으로 TLS 연결하고, 기억한 인증서와 다르면 거절하는지, 파일(아이콘)을 넘겨받는지 봅니다. 블루투스 쪽은 여러 흐름을 싣는 규칙(바이트 단위로 폰 앱과 같은지, 받겠다고 한 만큼만 보내는지, 규칙을 어긴 연결을 끊는지), ASCII로만 쓰는 첫 인사, 인증서의 글자 형태를 보고, 메모리로만 이어진 가짜 기기 둘로 인사 순서 · 다른 주소 · 다른 인증서 거절을 봅니다. 맥 밖으로 나가는 것이 없고, 폰을 찾지 않고, **블루투스를 건드리지 않습니다** |
 | `ATFM_DEBUG_PHONE=fill,call,cards,pairing\|setup,asked\|away\|hide\|quiet\|blue,bluelinked` (+`ATFM_DEBUG_DATA_DIR`, `ATFM_DEBUG_PHONE_CARD=<png>`) | 폰 연결 탭과 카드를 가짜 폰 · 가짜 알림으로 채웁니다(네트워크 없음). 카드는 화면 밖에서 그려 저장합니다 |
 | `ATFM_DEBUG_PHONE_PLAY="on;wait:4;accept;reply:글;dismiss;mute;ring;state"` (+`ATFM_DEBUG_PHONE_NET=<맥 UDP>,<맥 TCP>,<상대 UDP>`, `ATFM_DEBUG_DATA_DIR`) | 127.0.0.1의 정해진 포트에서만 듣고 말하면서, 거기 띄운 가짜 폰(KDE Connect 프로토콜을 말하는 스크립트)을 상대로 페어링부터 알림 · 답장 · 전화까지 차례로 돌리고 일어난 일을 로그에 적습니다. 실제 네트워크로는 아무것도 보내지 않습니다 |
+| `ATFM_DEBUG_TABS="fav=clipboard,phone;browse=media"` | 탭 줄을 가짜 즐겨찾기로 채우고(저장하지 않음), 마우스를 올린 것처럼 한 묶음을 펼친 채 그립니다 (스냅샷용) |
 | `ATFM_DEBUG_PHONE_BLUE=<들을 포트>,<걸 포트>[,<상대의 블루투스 주소라고 할 값>]` (+`ATFM_DEBUG_PHONE_PLAY`, `ATFM_DEBUG_DATA_DIR`) | 블루투스 **대신** 127.0.0.1의 TCP 연결을 써서, 폰 앱의 블루투스 규칙을 그대로 옮긴 가짜 폰과 양방향 인사 · 페어링 · 알림과 큰 그림 · 답장 · 끊겼다 다시 붙기 · 다른 주소와 다른 인증서 거절 · Wi-Fi가 끊기면 블루투스로 넘어가기를 돌립니다. 가짜 데이터로 도는 동안에는 블루투스 코드에 닿지 않습니다 |
 | `ATFM_DEBUG_ASSISTANT=fill\|card:<단계>` (+`ATFM_DEBUG_DATA_DIR`, `ATFM_DEBUG_ASSISTANT_CARD=<png>`) | 탭을 가짜 기록으로 채우거나, 카드를 그 단계(looking · offer · guess · words · blind · talk · thinking · permission · problem)로 화면 밖에 그려 저장합니다. `card:offer,frames`는 커지는 장면 12장, `card:offer,hittest`는 투명한 부분의 클릭이 통과하는지 |
 | `ATFM_DEBUG_ASSISTANT_PLAY="watch;look:stall;yes;right:;say:글;no;tell:글;tidy"` (+`ATFM_DEBUG_CLAUDE_URL`, `ATFM_DEBUG_DATA_DIR`) | 감시부터 대화 · 첨부 · 컴퓨터 조작(연습 모드, 실제 입력 없음) · 정리까지를 대역 서버로 차례로 실행하고 단계마다 상태를 로그로 남깁니다. 화면은 가짜 그림을 씁니다. 실시간 피드는 `frame:code:3`(가짜 화면 한 프레임) · `kinds:speech=0.9` · `heard:글`(들은 것) 단계로 넣고, `ATFM_DEBUG_ASSISTANT_GAP=<초>`(보여 주는 간격) · `ATFM_DEBUG_ASSISTANT_STYLE=photo` · `ATFM_DEBUG_ASSISTANT_WATCHER=claude-sonnet-5-5`로 바꿔 봅니다. 이런 실행에서는 실제 스트림 · 받아쓰기를 시작하지 않고 실제 화면이 꺼져도 따르지 않습니다 |
