@@ -76,6 +76,13 @@ final class AssistantCenter {
 
     // Lent by the rest of ATFM
     @ObservationIgnored var key: () -> String = { "" }
+    /// Whether the key is to be believed yet: it is read from the keychain in the background, and that can take
+    /// as long as the user takes to answer macOS.
+    @ObservationIgnored var keyStatus: () -> KeyStatus = { .known }
+    /// "다시 읽기": asks the keychain once more.
+    @ObservationIgnored var rereadKey: (() -> Void)?
+    /// Watching was asked for while the key was still being read (at launch, mostly): it goes on once the key is in.
+    private(set) var watchesOnceKeyed = false
     @ObservationIgnored var notify: ((_ text: String, _ symbol: String) -> Void)?
     @ObservationIgnored var addToChecklist: ((String, Bool) -> Void)?
     /// The card follows: a session appeared, moved on, or went.
@@ -161,6 +168,18 @@ final class AssistantCenter {
     // MARK: Looking things up
 
     var hasKey: Bool { !key().isEmpty }
+    /// What someone who needs the key is told while there is none: it is still being read, the keychain kept
+    /// it, or it was never put in. `casual`: the way the live bar talks.
+    func keyWords(casual: Bool = false) -> String {
+        switch keyStatus() {
+        case .reading:
+            return casual ? "키체인에서 Claude API 키를 읽는 중이야. macOS가 묻고 있으면 답해 줘" : "키체인에서 Claude API 키를 읽는 중이에요 · macOS가 묻고 있다면 답해 주세요"
+        case .refused:
+            return casual ? "키체인이 Claude API 키를 내주지 않았어. 아이디어 공장 탭에서 다시 읽어 줘" : "키체인이 Claude API 키를 내주지 않았어요 · 아이디어 공장 탭에서 다시 읽어 주세요"
+        case .known:
+            return casual ? "먼저 아이디어 공장 탭에서 Claude API 키를 넣어 줘" : "먼저 아이디어 공장 탭에서 Claude API 키를 넣어 주세요"
+        }
+    }
     var hiddenIDs: Set<String> { Set(hiddenApps.map(\.id)) }
     var spentToday: Spent { spent[AssistantMemory.key(Date())] ?? Spent() }
     var spentThisMonth: Double {
@@ -214,6 +233,15 @@ final class AssistantCenter {
         if !Self.scratch, UserDefaults.standard.bool(forKey: "assistantWatching") { setWatching(true, told: false) }
     }
 
+    /// The key is in, was changed, or the keychain said no.
+    func keyChanged() {
+        talk.keyChanged()
+        // A "no" from the keychain is not the end of it ("다시 읽기"): what waits for the key keeps waiting.
+        guard watchesOnceKeyed, keyStatus() == .known else { return }
+        watchesOnceKeyed = false
+        if hasKey { setWatching(true, told: false) }
+    }
+
     func shutdown() {
         timer?.invalidate()
         offerTimer?.invalidate()
@@ -232,9 +260,13 @@ final class AssistantCenter {
     func toggleWatching() { setWatching(!isWatching, told: true) }
 
     func setWatching(_ on: Bool, told: Bool) {
+        if !on, watchesOnceKeyed { watchesOnceKeyed = false }
         guard on != isWatching else { return }
         if on, !hasKey {
-            notify?("먼저 아이디어 공장 탭에서 Claude API 키를 넣어 주세요", "key")
+            // Still being read from the keychain (at launch, mostly): not "no key" — watching goes on when it is in.
+            let reading = keyStatus() == .reading
+            if reading { watchesOnceKeyed = true }
+            if told || !reading { notify?(reading ? "키체인에서 Claude API 키를 읽는 중이에요 · 읽히는 대로 상시 감시를 켤게요" : keyWords(), "key") }
             return
         }
         isWatching = on
@@ -699,7 +731,7 @@ final class AssistantCenter {
         }
         guard Self.live else { return }
         guard hasKey else {
-            notify?("먼저 아이디어 공장 탭에서 Claude API 키를 넣어 주세요", "key")
+            notify?(keyWords(), "key")
             return
         }
         let session = AssistantSession(askedIn: self)

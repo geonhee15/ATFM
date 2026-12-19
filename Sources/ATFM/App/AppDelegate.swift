@@ -167,6 +167,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // "ATFM Assistant": watches the screen, learns when help is welcome, and speaks from its own card. Same key.
         let assistant = AssistantCenter(directory: store.directory)
         assistant.key = { [weak ideas] in ideas?.apiKey ?? "" }
+        // The key is read from the keychain in the background (macOS may ask the user first): until it is in,
+        // the assistant is told "not yet" rather than "none", and hears when that changes.
+        assistant.keyStatus = { [weak ideas] in ideas?.keyStatus ?? .known }
+        assistant.rereadKey = { [weak ideas] in ideas?.readKey() }
+        ideas.keyChanged = { [weak assistant] in assistant?.keyChanged() }
         self.assistant = assistant
         let assistantCard = AssistantCardController(center: assistant)
         assistantCard.copyToPasteboard = gemini.copyToPasteboard

@@ -15,9 +15,19 @@ enum IdeaFailure: Error {
 final class IdeaFactoryCenter {
     private(set) var factories: [IdeaFactory] = []
     private(set) var apiKey = ""
+    /// Whether `apiKey` is to be believed yet. The keychain is asked in the background (see `KeyVault`), so for a
+    /// moment after launch — or for as long as macOS waits for the user's answer — there is neither a key nor none.
+    private(set) var keyStatus = KeyStatus.known
     var showKeyEditor = false
     /// Said under the key field when the keychain would not take the key.
     private(set) var keyNote: String?
+    /// The key changed, or the keychain has answered.
+    @ObservationIgnored var keyChanged: (() -> Void)?
+    /// Where the saved key comes from. Nil: nowhere — runs on scratch data never go near the keychain.
+    @ObservationIgnored private let keychain: (() async -> KeyVault.Lookup)?
+    @ObservationIgnored private var keyJob: Task<Void, Never>?
+    /// Counts the keys typed in: the keychain's answer to an older question does not undo a newer key.
+    @ObservationIgnored private var keyStamp = 0
     /// The factory the tab opens on (set when the words of an idea in the menu bar were clicked).
     var focus: UUID?
 
@@ -89,21 +99,38 @@ final class IdeaFactoryCenter {
 
     private struct Saved: Codable { var factories: [IdeaFactory] }
 
-    init(directory: URL) {
+    /// `keychain`: a stand-in for the keychain (probes). Without one the real key is read — in the background, and
+    /// never by a run on scratch data.
+    init(directory: URL, keychain standIn: (() async -> KeyVault.Lookup)? = nil) {
         fileURL = directory.appendingPathComponent("idea-factories.json")
         let defaults = UserDefaults.standard
         let environment = ProcessInfo.processInfo.environment
+        var source = standIn
         if Self.scratch {
-            apiKey = environment["ATFM_DEBUG_CLAUDE_KEY"] ?? ""
+            let key = environment["ATFM_DEBUG_CLAUDE_KEY"] ?? ""
+            // ATFM_DEBUG_KEY_WAIT="<seconds>[:refuse|:none]": a made-up keychain that takes its time, as when macOS
+            // asks the user first — then hands the made-up key over, has none, or refuses once ("다시 읽기" gets the key).
+            if source == nil, let words = environment["ATFM_DEBUG_KEY_WAIT"]?.split(separator: ":"), let seconds = words.first.flatMap({ Double($0) }) {
+                let has: KeyVault.Lookup = key.isEmpty ? .missing : .found(key)
+                let how = words.count > 1 ? String(words[1]) : ""
+                var asked = 0
+                source = {
+                    asked += 1
+                    return await KeyVault.pretend(how == "none" ? .missing : (how == "refuse" && asked == 1 ? .refused(errSecAuthFailed) : has), after: seconds)
+                }
+            }
+            if source == nil { apiKey = key }
             chimeOn = true
             holdSeconds = environment["ATFM_DEBUG_IDEAS_HOLD"].flatMap(Double.init) ?? 60
             restsWhenAway = false
         } else {
-            apiKey = KeyVault.read(KeyVault.claudeService) ?? ""
+            // Not here and now: the keychain may stop to ask the user, and launching must not wait for the answer.
+            if source == nil { source = { await KeyVault.lookUpInBackground(KeyVault.claudeService) } }
             chimeOn = defaults.object(forKey: "ideaChimeOn") as? Bool ?? true
             holdSeconds = defaults.object(forKey: "ideaHoldSeconds") as? Double ?? 60
             restsWhenAway = defaults.object(forKey: "ideaRestWhenAway") as? Bool ?? true
         }
+        keychain = source
         load()
         if factories.isEmpty, environment["ATFM_DEBUG_IDEAS_SAMPLE"] == "1" { factories = Self.sample() }
         if environment["ATFM_DEBUG_IDEAS_OPEN"] == "1" { focus = factories.first?.id }       // screenshots: the first archive open
@@ -117,11 +144,14 @@ final class IdeaFactoryCenter {
                 if parts[0] == "error" { planErrors[idea.id] = "Claude가 지금 붐벼요. 잠시 뒤 다시 눌러 주세요." }
             }
         }
+        readKey()
     }
 
     // MARK: Looking things up
 
     var hasKey: Bool { !apiKey.isEmpty }
+    /// No key yet, but there may well be one: the keychain has not said.
+    var keyIsLoading: Bool { keyStatus == .reading }
     var anyRunning: Bool { factories.contains { $0.isRunning } }
 
     func factory(_ id: UUID) -> IdeaFactory? { factories.first { $0.id == id } }
@@ -135,15 +165,55 @@ final class IdeaFactoryCenter {
 
     // MARK: What the user does
 
+    /// Asks the keychain for the key, in the background: at launch, and again on "다시 읽기". Everything else
+    /// goes on meanwhile; when the answer is in, whatever waited for a key is told.
+    func readKey() {
+        guard let keychain, keyJob == nil else { return }
+        if keyStatus != .reading { keyStatus = .reading }
+        let stamp = keyStamp
+        trace?("key: asking the keychain")
+        keyJob = Task { [weak self] in
+            let answer = await keychain()
+            guard let self else { return }
+            self.keyJob = nil
+            // A key typed in while the keychain was silent is the one that counts.
+            guard stamp == self.keyStamp else { return }
+            switch answer {
+            case .found(let key):
+                self.apiKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+                self.keyStatus = .known
+                self.trace?("key: there")
+            case .missing:
+                self.apiKey = ""
+                self.keyStatus = .known
+                self.trace?("key: none")
+            case .refused(let status):
+                self.keyStatus = .refused
+                self.trace?("key: refused (\(status))")
+            }
+            self.keyChanged?()
+            self.schedule()
+        }
+    }
+
     func saveAPIKey(_ key: String) {
         apiKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        keyStamp += 1
+        keyStatus = .known
         keyNote = nil
+        showKeyEditor = false
         if !Self.scratch {
-            let status = KeyVault.write(apiKey, to: KeyVault.claudeService)
-            if status != errSecSuccess { keyNote = "키체인에 저장하지 못했어요(\(status)). ATFM을 끌 때까지만 이 키를 써요." }
+            // In the background as well: a build the keychain does not know yet is asked before it may write.
+            let value = apiKey, stamp = keyStamp
+            Task { [weak self] in
+                let status = await KeyVault.writeInBackground(value, to: KeyVault.claudeService)
+                guard let self, status != errSecSuccess, stamp == self.keyStamp else { return }
+                self.keyNote = "키체인에 저장하지 못했어요(\(status)). ATFM을 끌 때까지만 이 키를 써요."
+                self.showKeyEditor = true
+            }
         }
-        showKeyEditor = keyNote != nil
         if halt == .badKey { halt = nil }
+        keyChanged?()
         schedule()
     }
 

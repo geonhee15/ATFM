@@ -180,7 +180,7 @@ enum Probe {
     @MainActor
     static func run() {
         if ProcessInfo.processInfo.environment["ATFM_PROBE_IDEAS"] != nil {   // the idea factory's parts on made-up input (no request, no sound)
-            MainActor.assumeIsolated { probeIdeas(); probeIdeaGrowth() }
+            MainActor.assumeIsolated { probeIdeas(); probeIdeaGrowth(); probeKeyWait() }
             return
         }
         if ProcessInfo.processInfo.environment["ATFM_PROBE_PHONE"] != nil {   // the phone link on made-up packets, and two made-up devices that find each other on this Mac's own address (nothing leaves the Mac, no phone is looked for)

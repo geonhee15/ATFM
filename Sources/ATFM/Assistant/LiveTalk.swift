@@ -110,6 +110,8 @@ final class LiveTalk {
     @ObservationIgnored private var raw = ""
     @ObservationIgnored private var freshText = true
     @ObservationIgnored private var stopNote: String?
+    /// The line about a key that is missing or still being read, while it may still be the one on the bar.
+    @ObservationIgnored private var keyWords: String?
     @ObservationIgnored private var lastWords = Date()
     @ObservationIgnored private var replyDone = Date.distantFuture
     @ObservationIgnored private var hovered = false
@@ -154,10 +156,21 @@ final class LiveTalk {
     /// ⌘F1, or a click on the sleeping pill.
     func toggle() { isAwake ? sleep() : wake() }
 
+    /// The key is in, was changed, or the keychain said no: a line about the key that is still up follows.
+    func keyChanged() {
+        guard let said = keyWords else { return }
+        keyWords = nil
+        guard isAwake, note == said else { return }
+        note = center.hasKey ? nil : center.keyWords(casual: true)
+        keyWords = note
+        changed?()
+    }
+
     func wake() {
         guard !isAwake else { return }
         phase = .idle
-        note = center.hasKey ? nil : "먼저 아이디어 공장 탭에서 Claude API 키를 넣어 줘"
+        note = center.hasKey ? nil : center.keyWords(casual: true)
+        keyWords = note
         lastWords = Date()
         strangers = 0
         nameOnly = false
@@ -271,7 +284,8 @@ final class LiveTalk {
             return
         }
         guard center.hasKey else {
-            note = "먼저 아이디어 공장 탭에서 Claude API 키를 넣어 줘"
+            note = center.keyWords(casual: true)
+            keyWords = note
             replyDone = Date()
             return
         }
@@ -356,7 +370,7 @@ final class LiveTalk {
                 problem = Self.words(for: stop)
                 if stop == .notAllowed { center.needsAccessibility() }
             }
-            else if let trouble = error as? Problem { problem = trouble == .noKey ? "먼저 아이디어 공장 탭에서 Claude API 키를 넣어 줘" : "화면이 잠겨 있어서 아무것도 하지 않았어" }
+            else if let trouble = error as? Problem { problem = trouble == .noKey ? center.keyWords(casual: true) : "화면이 잠겨 있어서 아무것도 하지 않았어" }
             else { problem = AssistantAPI.words(for: error) }
         }
         hands.release()

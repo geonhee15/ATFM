@@ -47,7 +47,9 @@ struct IdeaFactoryView: View {
     var body: some View {
         VStack(spacing: 10) {
             header
-            if !center.hasKey || center.showKeyEditor { keyCard }
+            // "No key" only once the keychain has said so: while it is still being read (macOS may be asking the
+            // user), or was not handed over, the card says that instead of asking for a key.
+            if center.showKeyEditor || (!center.hasKey && center.keyStatus == .known) { keyCard } else if !center.hasKey { keyWaitCard }
             if let halt = center.halt { haltBar(halt) }
             ScrollView {
                 VStack(spacing: 10) {
@@ -147,7 +149,7 @@ struct IdeaFactoryView: View {
                 Image(systemName: "key.fill").foregroundStyle(Theme.accent)
                 Text("Claude API 키").font(.system(size: 13, weight: .semibold))
                 Spacer()
-                if center.hasKey {
+                if center.hasKey || center.keyStatus != .known {
                     Button("닫기") { center.showKeyEditor = false }
                         .buttonStyle(.plain)
                         .font(.system(size: 11, weight: .medium))
@@ -183,6 +185,47 @@ struct IdeaFactoryView: View {
         }
         .padding(12)
         .card()
+    }
+
+    /// The key is in the keychain (or may be), but not here: still being read, or not handed over.
+    private var keyWaitCard: some View {
+        let reading = center.keyStatus == .reading
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Image(systemName: "key.fill").foregroundStyle(Theme.accent)
+                Text(reading ? "키체인에서 Claude API 키를 읽는 중이에요" : "키체인이 Claude API 키를 내주지 않았어요").font(.system(size: 13, weight: .semibold))
+                Spacer()
+                if reading { ProgressView().controlSize(.small) }
+            }
+            Text(reading
+                 ? "macOS가 키체인 창으로 묻고 있다면 거기에 답해 주세요. \"항상 허용\"을 고르면 지금 설치된 ATFM은 다시 묻지 않아요. 그동안 다른 기능은 그대로 쓸 수 있어요."
+                 : "키체인 창에서 거부했거나 창을 닫으면 이렇게 돼요. 다시 읽으면 macOS가 한 번 더 물어요.")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 10) {
+                if !reading {
+                    Button("다시 읽기") { center.readKey() }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                }
+                Button("새 키 넣기") { center.showKeyEditor = true }
+                    .buttonStyle(.link)
+                    .font(.system(size: 11))
+                Spacer()
+            }
+        }
+        .padding(12)
+        .card()
+    }
+
+    /// Why nothing that needs the key happens, in a few words.
+    private var keyWait: String {
+        switch center.keyStatus {
+        case .reading: return "키체인에서 키를 읽는 중"
+        case .refused: return "키체인이 키를 내주지 않음"
+        case .known: return "API 키를 기다리는 중"
+        }
     }
 
     private func saveKey() {
@@ -262,7 +305,7 @@ struct IdeaFactoryView: View {
                     depthMenu(Binding(get: { draft?.depth ?? .medium }, set: { draft?.depth = $0 }))
                 }
                 if !center.hasKey {
-                    Text("API 키를 넣으면 그때부터 가동돼요.")
+                    Text(center.keyStatus == .reading ? "키체인에서 키를 읽는 대로 가동돼요." : (center.keyStatus == .refused ? "키체인에서 키를 다시 읽거나 새 키를 넣으면 가동돼요." : "API 키를 넣으면 그때부터 가동돼요."))
                         .font(.system(size: 10))
                         .foregroundStyle(.orange)
                 }
@@ -462,7 +505,7 @@ struct IdeaFactoryView: View {
         if let left = run.remaining { parts.append("\(left)개 남음") }
         if run.until == nil, run.remaining == nil { parts.append("끌 때까지") }
         if !center.hasKey {
-            parts.append("API 키를 기다리는 중")
+            parts.append(keyWait)
         } else if center.halt != nil {
             parts.append("기다리는 중")
         } else if let rest = center.rest {
@@ -580,6 +623,7 @@ struct IdeaFactoryView: View {
                                 isPlanning: center.planning.contains(idea.id),
                                 planError: center.planErrors[idea.id],
                                 hasKey: center.hasKey,
+                                keyStatus: center.keyStatus,
                                 canPlan: center.canPlan,
                                 planOpen: openPlans.contains(idea.id),
                                 judge: { center.judge(idea.id, in: factory.id, $0) },
@@ -686,6 +730,7 @@ private struct IdeaRow: View {
     let isPlanning: Bool
     let planError: String?
     let hasKey: Bool
+    let keyStatus: KeyStatus
     let canPlan: Bool
     let planOpen: Bool
     let judge: (IdeaVerdict) -> Void
@@ -794,7 +839,8 @@ private struct IdeaRow: View {
             } else {
                 if let planError { warning(planError) }
                 if !hasKey {
-                    note("API 키를 넣으면 Claude에게 세 줄 계획을 받을 수 있어요.")
+                    note(keyStatus == .reading ? "키체인에서 API 키를 읽는 중이에요. 읽히면 Claude에게 세 줄 계획을 받을 수 있어요."
+                         : (keyStatus == .refused ? "키체인이 API 키를 내주지 않았어요. 위에서 다시 읽으면 세 줄 계획을 받을 수 있어요." : "API 키를 넣으면 Claude에게 세 줄 계획을 받을 수 있어요."))
                 } else if !canPlan {
                     note("테스트 실행에서는 요청을 보내지 않아요.")
                 } else {

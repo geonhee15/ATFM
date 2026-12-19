@@ -91,11 +91,32 @@ struct AssistantView: View {
         .padding(.horizontal, 2)
     }
 
-    private var keyCard: some View {
+    /// No key here: it was never put in — or it is still being read from the keychain, or was not handed over.
+    @ViewBuilder private var keyCard: some View {
+        let status = center.keyStatus()
         VStack(alignment: .leading, spacing: 8) {
-            Label("Claude API 키가 필요해요", systemImage: "key.fill").font(.system(size: 13, weight: .semibold))
-            Text("아이디어 공장과 같은 키를 써요. 거기에 넣으면 여기서도 바로 돼요.").font(.system(size: 11)).foregroundStyle(.secondary)
-            Button("아이디어 공장에서 키 넣기", action: openKey).controlSize(.small)
+            switch status {
+            case .reading:
+                HStack {
+                    Label("키체인에서 Claude API 키를 읽는 중이에요", systemImage: "key.fill").font(.system(size: 13, weight: .semibold))
+                    Spacer()
+                    ProgressView().controlSize(.small)
+                }
+                Text("macOS가 키체인 창으로 묻고 있다면 거기에 답해 주세요. 키가 읽히면 여기도 바로 켜져요.").font(.system(size: 11)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            case .refused:
+                Label("키체인이 Claude API 키를 내주지 않았어요", systemImage: "key.fill").font(.system(size: 13, weight: .semibold))
+                Text("키체인 창에서 거부했거나 창을 닫으면 이렇게 돼요. 다시 읽으면 macOS가 한 번 더 물어요.").font(.system(size: 11)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    Button("다시 읽기") { center.rereadKey?() }.controlSize(.small)
+                    Button("아이디어 공장에서 새 키 넣기", action: openKey).controlSize(.small)
+                }
+            case .known:
+                Label("Claude API 키가 필요해요", systemImage: "key.fill").font(.system(size: 13, weight: .semibold))
+                Text("아이디어 공장과 같은 키를 써요. 거기에 넣으면 여기서도 바로 돼요.").font(.system(size: 11)).foregroundStyle(.secondary)
+                Button("아이디어 공장에서 키 넣기", action: openKey).controlSize(.small)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
@@ -124,7 +145,13 @@ struct AssistantView: View {
 
     private var liveStatus: String {
         let talk = center.talk!
-        if !center.hasKey { return "Claude API 키를 넣으면 쓸 수 있어요" }
+        if !center.hasKey {
+            switch center.keyStatus() {
+            case .reading: return "키체인에서 Claude API 키를 읽는 중이에요"
+            case .refused: return "키체인이 Claude API 키를 내주지 않았어요"
+            case .known: return "Claude API 키를 넣으면 쓸 수 있어요"
+            }
+        }
         switch talk.phase {
         case .asleep: return talk.stays ? "화면 맨 위의 작은 알약을 누르거나 ⌘F1로 깨워요" : "⌘F1로 깨워요"
         case .idle: return talk.mic == .on ? "깨어 있어요 — 말하면 들어요" : "깨어 있어요 — 바를 눌러 글로 써요"
@@ -382,6 +409,7 @@ struct AssistantView: View {
 
     private var statusLine: String {
         guard center.isWatching else {
+            if center.watchesOnceKeyed { return "Claude API 키가 읽히는 대로 켜져요" }
             return center.wentQuietAt.map { "\(AssistantMemory.clock($0))에 1시간 동안 조용해서 저절로 꺼졌어요" } ?? "꺼져 있어요. 켜면 조용히 지켜보다가 필요해 보일 때만 말을 걸어요"
         }
         switch center.rest {
