@@ -157,6 +157,17 @@ enum ClaudeAPI {
         return URLSession(configuration: configuration)
     }()
 
+    /// Opens the connection to the API ahead of a request that is about to be made: an empty request with no key
+    /// and nothing of the user's in it. The handshake (a few tenths of a second) is then not part of the wait
+    /// for the first answer. Never on scratch data.
+    static func warm() {
+        guard ProcessInfo.processInfo.environment["ATFM_DEBUG_DATA_DIR"] == nil else { return }
+        var request = URLRequest(url: URL(string: "https://api.anthropic.com/")!)
+        request.httpMethod = "HEAD"
+        request.timeoutInterval = 6
+        session.dataTask(with: request) { _, _, _ in }.resume()
+    }
+
     static func send(_ request: Request) async throws -> ClaudeReply {
         let (bytes, response) = try await session.bytes(for: try urlRequest(request))
         guard let http = response as? HTTPURLResponse else { throw ClaudeError.badResponse }

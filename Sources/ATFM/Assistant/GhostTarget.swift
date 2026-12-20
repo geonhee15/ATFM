@@ -22,6 +22,18 @@ enum GhostObstacle: Equatable {
     var isFinal: Bool { self == .quit || self == .closed }
 }
 
+/// What came of pressing something through the accessibility interface.
+enum GhostPress: Equatable {
+    case done
+    /// Not to be done at all (a password field, a window that is the user's), and why.
+    case refused(String)
+    /// Done as far as that interface goes (the field has the keyboard, the pane is the one in use); a mouse
+    /// signal at the very spot adds what it cannot: where the caret goes, what a drawing does with a click.
+    case partly
+    /// Nothing there that it can press — a drawing, a map, a control of the app's own making. Mouse signals may.
+    case nothing(String)
+}
+
 /// One window of another app, worked in from outside: without the pointer, without the user's keyboard, and
 /// without bringing the app forward.
 @MainActor
@@ -42,8 +54,22 @@ protocol GhostTarget: AnyObject {
     func comeForward()
     /// Picks an item of the app's menu bar by its titles, e.g. ["File", "New Tab"].
     func menu(_ path: [String]) -> String?
+    func press(at point: CGPoint, clicks: Int, right: Bool) -> GhostPress
+    /// The work may go to this spot: it is in the window, or in something the app opened over it since (a
+    /// menu, a sheet, a dialog) — not in a window of the app that the user already had.
+    func reaches(_ point: CGPoint) -> Bool
+    /// That window of the app is part of the work (the one itself, or something it opened since).
+    func holds(_ id: Int) -> Bool
+    /// A mouse signal sent to the app alone: the pointer on screen stays where the user has it. For what
+    /// `press` cannot do — dragging, a click with ⌘ or ⇧ held, the middle button, a spot on a drawing.
+    func mouse(_ motion: HandsInput.Motion, at point: CGPoint, button: Int, clicks: Int, flags: CGEventFlags) -> String?
+    /// What the app opened over the window since the work came to it, back to front, each in its place.
+    func extras(pixelsPerPoint: CGFloat) async -> [(image: CGImage, frame: CGRect)]
+    /// How the last thing was done, where the model should know (asked once).
+    func takeNote() -> String?
+    /// The turn is over: nothing stays held, and the app is no longer told that it is the one in front.
+    func leave()
     /// These say why not, when they could not do it.
-    func press(at point: CGPoint, clicks: Int, right: Bool) -> String?
     func scroll(at point: CGPoint, down: Double, right: Double) -> String?
     func key(code: CGKeyCode, down: Bool, flags: CGEventFlags) -> String?
     func text(_ units: [UniChar], down: Bool) -> String?
@@ -51,11 +77,29 @@ protocol GhostTarget: AnyObject {
     func image(pixelsPerPoint: CGFloat) async -> CGImage?
 }
 
-/// A real window, reached through the accessibility interface (pressing, focusing, scrolling), through keys sent
-/// to its app alone, and through a picture of that window alone. Public interfaces only.
+extension GhostTarget {
+    func reaches(_ point: CGPoint) -> Bool { frame?.contains(point) ?? false }
+    func holds(_ id: Int) -> Bool { id == Int(windowID) }
+    func mouse(_ motion: HandsInput.Motion, at point: CGPoint, button: Int, clicks: Int, flags: CGEventFlags) -> String? { "이 앱에는 마우스 신호를 보낼 수 없음" }
+    func extras(pixelsPerPoint: CGFloat) async -> [(image: CGImage, frame: CGRect)] { [] }
+    func takeNote() -> String? { nil }
+    func leave() {}
+}
+
+/// A real window, worked in three ways, none of which moves the pointer or uses the user's keyboard:
+/// - the accessibility interface, for what an app describes to assistive software (buttons, links, fields,
+///   rows, scroll bars, menus) — it works whether or not the app takes input while it is in the background;
+/// - mouse signals sent to the app's process alone, for everything else (dragging, a click with a modifier
+///   held, the middle button, a spot on a drawing or a map, hovering, the wheel);
+/// - keys sent to the app's process alone.
+/// What it sees is the window alone, with what the app opened over it since (menus, sheets, dialogs).
 ///
-/// What this cannot do: drag, hover, and press what an app does not describe to assistive software (a canvas,
-/// a game, some custom controls). It says so instead of pretending.
+/// The mouse signals are made with public calls, and addressed with two things Apple does not document: the
+/// event field that names the window (51), and `CGEventSetWindowLocation`, which says where in that window the
+/// event is. Without them the app drops the event; if a later macOS takes them away, the signals stop arriving
+/// and what is left is the accessibility interface — nothing crashes. Whether an app acts on signals that
+/// arrive while it is in the background is up to the app: AppKit apps do; others may not, and the picture
+/// taken afterwards is what tells.
 @MainActor
 final class AXTarget: GhostTarget {
     let pid: pid_t
@@ -68,9 +112,21 @@ final class AXTarget: GhostTarget {
     private let app: AXUIElement
     private let window: AXUIElement
     private let source = CGEventSource(stateID: .privateState)
+    private let mouseSource = CGEventSource(stateID: .hidSystemState)
     private var shareable: SCWindow?
     private var blocked: GhostObstacle?
     private var known: (at: Date, frame: CGRect?)?
+    /// The app's other windows when the work came to this one: the user's own, left out of everything.
+    private let others: Set<CGWindowID>
+    private var listing: (at: Date, own: [Listed])?
+    /// The window a button went down in: where the drag and the release go too, wherever they end.
+    private var held: (window: Listed, button: Int, at: CGPoint)?
+    /// The app was told that it is the active one (see `engage`), and when its window was last made the key one.
+    private var toldActive = false
+    private var pressedAt = Date.distantPast
+    private var engaged: (window: CGWindowID, at: Date)?
+    private var clickNumber = Int64(Date().timeIntervalSince1970.truncatingRemainder(dividingBy: 100_000)) * 10
+    private var said: String?
 
     private static let textRoles: Set<String> = [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole, "AXSearchField"]
     private static let rowRoles: Set<String> = [kAXRowRole, kAXCellRole, "AXOutlineRow"]
@@ -92,6 +148,7 @@ final class AXTarget: GhostTarget {
         self.windowID = windowID
         self.app = app
         self.window = window
+        others = Set(Self.listed(all: true).filter { $0.pid == pid && $0.id != windowID }.map(\.id))
         bundleID = running.bundleIdentifier ?? ""
         name = running.localizedName ?? ""
     }
@@ -208,11 +265,11 @@ final class AXTarget: GhostTarget {
 
     // MARK: Pressing
 
-    func press(at point: CGPoint, clicks: Int, right: Bool) -> String? {
-        var found: AXUIElement?
-        let error = AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &found)
-        guard error == .success, var element = found else { return "그 자리에서 누를 것을 찾지 못함" }
-        if let owner = Self.element(element, kAXWindowAttribute), !CFEqual(owner, window) { return "그 자리에는 그 앱의 다른 창이 있음" }
+    func press(at point: CGPoint, clicks: Int, right: Bool) -> GhostPress {
+        guard var element = element(at: point) else { return .nothing("그 자리에서 누를 것을 찾지 못함") }
+        // Something of the app's lies there that is not the window and not what it opened since: a window the user had.
+        if let owner = Self.element(element, kAXWindowAttribute), !CFEqual(owner, window), spot(point)?.id == windowID { return .refused("그 자리에는 그 앱의 다른 창이 있음") }
+        func outcome(_ why: String?) -> GhostPress { why.map { .refused($0) } ?? .done }
         var seen: [String] = []
         for _ in 0..<8 {
             let role: String = Self.value(element, kAXRoleAttribute) ?? ""
@@ -220,28 +277,34 @@ final class AXTarget: GhostTarget {
             seen.append(role)
             let can = Self.actions(element)
             if right {
-                if can.contains(kAXShowMenuAction as String) { return perform(element, kAXShowMenuAction) }
+                if can.contains(kAXShowMenuAction as String) { return outcome(perform(element, kAXShowMenuAction)) }
             } else if Self.textRoles.contains(role) || subrole == "AXSearchField" {
-                if subrole == (kAXSecureTextFieldSubrole as String) { return "비밀번호 칸이라 누르지 않음" }
-                guard Self.set(element, kAXFocusedAttribute, kCFBooleanTrue) else { return "그 글 칸에 들어가지 못함" }
+                if subrole == (kAXSecureTextFieldSubrole as String) { return .refused("비밀번호 칸이라 누르지 않음") }
+                guard Self.set(element, kAXFocusedAttribute, kCFBooleanTrue) else { return .nothing("그 글 칸에 들어가지 못함") }
+                // In a long text the spot matters (where the caret goes, which word a double click takes): a
+                // mouse signal says that. A one-line field is simply entered, and a double click takes all of it.
+                if role == (kAXTextAreaRole as String) { return .partly }
                 if clicks >= 2 { selectAll(element) }
-                return nil
+                return .done
             } else if clicks >= 2, can.contains("AXOpen") {
-                return perform(element, "AXOpen")
+                return outcome(perform(element, "AXOpen"))
             } else if can.contains(kAXPressAction as String) {
                 // The second and third click of a double or triple click: the first one already pressed it.
-                return clicks >= 2 ? nil : perform(element, kAXPressAction)
+                return clicks >= 2 ? .done : outcome(perform(element, kAXPressAction))
             } else if Self.rowRoles.contains(role) {
-                if Self.set(element, kAXSelectedAttribute, kCFBooleanTrue) { return nil }
+                // A double click on a row that cannot be opened by name is left to the mouse signals.
+                if clicks >= 2 { break }
+                if Self.set(element, kAXSelectedAttribute, kCFBooleanTrue) { return .done }
             } else if Self.areaRoles.contains(role) {
-                // An empty spot of a page or a pane: being in it is all that a click there does.
-                if role != (kAXWindowRole as String), Self.set(element, kAXFocusedAttribute, kCFBooleanTrue) { return nil }
+                // An empty spot of a page or a pane — or a drawing in it that says nothing about itself: the
+                // pane is entered, and the click itself is left to a mouse signal.
+                if role != (kAXWindowRole as String), Self.set(element, kAXFocusedAttribute, kCFBooleanTrue) { return .partly }
                 break
             }
             guard let parent = Self.element(element, kAXParentAttribute) else { break }
             element = parent
         }
-        return "그 자리에는 뒤에서 누를 수 있는 것이 없음 (그 자리의 것: \(seen.prefix(3).joined(separator: " < ")))"
+        return .nothing("그 자리에는 뒤에서 누를 수 있는 것이 없음 (그 자리의 것: \(seen.prefix(3).joined(separator: " < ")))")
     }
 
     private func perform(_ element: AXUIElement, _ action: String) -> String? {
@@ -260,8 +323,7 @@ final class AXTarget: GhostTarget {
     // MARK: Scrolling
 
     func scroll(at point: CGPoint, down: Double, right: Double) -> String? {
-        var found: AXUIElement?
-        guard AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &found) == .success, var element = found else { return "그 자리에서 스크롤할 것을 찾지 못함" }
+        guard var element = element(at: point) else { return "그 자리에서 스크롤할 것을 찾지 못함" }
         var area: AXUIElement?
         for _ in 0..<12 {
             if Self.element(element, kAXVerticalScrollBarAttribute) != nil || Self.element(element, kAXHorizontalScrollBarAttribute) != nil {
@@ -300,7 +362,12 @@ final class AXTarget: GhostTarget {
             slide(kAXHorizontalScrollBarAttribute, by: right, seen: box.width, whole: sizes.map(\.width).max())
         }
         if moved { return nil }
-        // No scroll bar to move (a web page): Page Down, Page Up or the arrow keys, into whatever is at that spot.
+        // No scroll bar to move (a web page, a drawing): the wheel, as a signal to the app alone.
+        if wheel(at: point, down: down, right: right) {
+            said = "스크롤 막대가 없어서 바퀴 신호로 보냄. 사진이 그대로면 key로 Page_Down · Page_Up을 쓸 것"
+            return nil
+        }
+        // Not even that: Page Down, Page Up or the arrow keys, into whatever is at that spot.
         guard down != 0 else { return "가로로는 뒤에서 스크롤하지 못함" }
         if let why = aim() { return why }
         let page = Double(frame?.height ?? 600) * 0.8
@@ -314,10 +381,32 @@ final class AXTarget: GhostTarget {
 
     func key(code: CGKeyCode, down: Bool, flags: CGEventFlags) -> String? {
         if down, let why = aim() { return why }
-        send(code, down: down, flags: flags, units: nil)
+        let bare = flags.intersection([.maskCommand, .maskControl, .maskAlternate]).isEmpty
+        // A key that writes something carries what it writes: otherwise the keyboard layout in use decides, and
+        // with a Korean one a "b" arrives as "ㅠ". A shortcut is found by its key, and carries nothing.
+        send(code, down: down, flags: flags, units: bare ? Self.written(code, shift: flags.contains(.maskShift)) : nil)
         return nil
     }
 
+    /// What a key writes on a US keyboard.
+    nonisolated static func written(_ code: CGKeyCode, shift: Bool) -> [UniChar]? {
+        guard let pair = keys[code] else { return nil }
+        return Array((shift ? pair.1 : pair.0).utf16)
+    }
+
+    nonisolated private static let keys: [CGKeyCode: (String, String)] = [
+        0: ("a", "A"), 1: ("s", "S"), 2: ("d", "D"), 3: ("f", "F"), 4: ("h", "H"), 5: ("g", "G"), 6: ("z", "Z"), 7: ("x", "X"), 8: ("c", "C"), 9: ("v", "V"),
+        11: ("b", "B"), 12: ("q", "Q"), 13: ("w", "W"), 14: ("e", "E"), 15: ("r", "R"), 16: ("y", "Y"), 17: ("t", "T"), 18: ("1", "!"), 19: ("2", "@"),
+        20: ("3", "#"), 21: ("4", "$"), 22: ("6", "^"), 23: ("5", "%"), 24: ("=", "+"), 25: ("9", "("), 26: ("7", "&"), 27: ("-", "_"), 28: ("8", "*"),
+        29: ("0", ")"), 30: ("]", "}"), 31: ("o", "O"), 32: ("u", "U"), 33: ("[", "{"), 34: ("i", "I"), 35: ("p", "P"), 37: ("l", "L"), 38: ("j", "J"),
+        39: ("'", "\""), 40: ("k", "K"), 41: (";", ":"), 42: ("\\", "|"), 43: (",", "<"), 44: ("/", "?"), 45: ("n", "N"), 46: ("m", "M"), 47: (".", ">"),
+        49: (" ", " "), 50: ("`", "~"),
+    ]
+
+    /// Characters, as keys that carry them, to the app alone. (Putting the text in through the accessibility
+    /// interface where the keys seemed not to arrive was tried and taken out: an app in the background tells of
+    /// its new text late — a browser's page by a tenth of a second and more — and the text then went in twice.
+    /// Whether it arrived is for the next picture to show, as with the mouse signals.)
     func text(_ units: [UniChar], down: Bool) -> String? {
         if down, let why = aim() { return why }
         send(0, down: down, flags: [], units: units)
@@ -350,7 +439,211 @@ final class AXTarget: GhostTarget {
         return nil
     }
 
+    // MARK: Mouse signals
+
+    private typealias SetWindowLocation = @convention(c) (CGEvent, CGPoint) -> Void
+    /// Says where in its window an event is. Not in the headers; looked up by name, and done without if it is gone.
+    private static let setWindowLocation: SetWindowLocation? = {
+        guard let symbol = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGEventSetWindowLocation") else { return nil }
+        return unsafeBitCast(symbol, to: SetWindowLocation.self)
+    }()
+    /// The field that names the window an event is for. Not in the headers either.
+    private static let windowField = CGEventField(rawValue: 51)
+
+    /// The window and what the app opened over it since, front to back.
+    private func own() -> [Listed] {
+        if let listing, Date().timeIntervalSince(listing.at) < 0.05 { return listing.own }
+        let found = Self.listed().filter { $0.pid == pid && ($0.id == windowID || !others.contains($0.id)) && $0.layer >= 0 && $0.alpha > 0.05 && $0.frame.width >= 8 && $0.frame.height >= 8 }
+        listing = (Date(), found)
+        return found
+    }
+
+    /// Which of them shows at a spot.
+    private func spot(_ point: CGPoint) -> Listed? { own().first { $0.frame.contains(point) } }
+
+    /// What the app has at a point. The app is asked first. Where it has no answer — it has none for a window
+    /// that is on no display, and may have none for a spot it does not take for its own — the answer is found by
+    /// going down from the window that holds the point, through whatever of its contents holds it.
+    private func element(at point: CGPoint) -> AXUIElement? {
+        var found: AXUIElement?
+        let error = AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &found)
+        if error == .success, let found { return found }
+        // An app that does not answer at all is not asked a hundred more things.
+        guard error != .cannotComplete, let hit = spot(point) else { return nil }
+        var top: AXUIElement? = hit.id == windowID ? window : nil
+        if top == nil {
+            let windows: [AXUIElement] = Self.value(app, kAXWindowsAttribute) ?? []
+            top = windows.first { candidate in
+                guard let frame = Self.frame(of: candidate) else { return false }
+                return abs(frame.minX - hit.frame.minX) < 3 && abs(frame.minY - hit.frame.minY) < 3 && abs(frame.width - hit.frame.width) < 3 && abs(frame.height - hit.frame.height) < 3
+            }
+        }
+        guard var element = top else { return nil }
+        for _ in 0..<40 {
+            let children: [AXUIElement] = Self.value(element, kAXChildrenAttribute) ?? []
+            // What comes last is drawn last, and lies on top.
+            let next = children.suffix(600).last { child in
+                guard let frame = Self.frame(of: child) else { return false }
+                return frame.width > 0 && frame.height > 0 && frame.contains(point)
+            }
+            guard let next else { break }
+            element = next
+        }
+        return element
+    }
+
+    func reaches(_ point: CGPoint) -> Bool { spot(point) != nil }
+
+    func holds(_ id: Int) -> Bool { own().contains { Int($0.id) == id } }
+
+    func takeNote() -> String? {
+        defer { said = nil }
+        return said
+    }
+
+    @discardableResult
+    private func signal(_ type: CGEventType, at point: CGPoint, in hit: Listed, button: Int, clicks: Int, flags: CGEventFlags) -> Bool {
+        guard let place = Self.setWindowLocation, let field = Self.windowField,
+              let event = CGEvent(mouseEventSource: mouseSource, mouseType: type, mouseCursorPosition: point, mouseButton: CGMouseButton(rawValue: UInt32(button)) ?? .left) else { return false }
+        event.flags = flags
+        event.setIntegerValueField(.mouseEventNumber, value: clickNumber)
+        event.setIntegerValueField(.mouseEventClickState, value: Int64(clicks))
+        event.setIntegerValueField(.mouseEventButtonNumber, value: Int64(button))
+        if type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown || type == .leftMouseDragged || type == .rightMouseDragged || type == .otherMouseDragged {
+            event.setDoubleValueField(.mouseEventPressure, value: 1)
+        }
+        event.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(pid))
+        event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(hit.id))
+        event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(hit.id))
+        event.setIntegerValueField(field, value: Int64(hit.id))
+        // From the top left corner of the window's frame, downwards.
+        place(event, CGPoint(x: point.x - hit.frame.minX, y: point.y - hit.frame.minY))
+        event.setIntegerValueField(.eventSourceUserData, value: stamp)
+        event.postToPid(pid)
+        return true
+    }
+
+    /// The app is told that it has become the active one, or no longer is — it alone: nothing changes on screen.
+    private func tell(active: Bool) {
+        NSEvent.otherEvent(with: .appKitDefined, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: Int(windowID),
+                           context: nil, subtype: active ? 1 : 2, data1: 0, data2: 0)?.cgEvent?.postToPid(pid)
+    }
+
+    /// Before a button goes down by signal. An app in the background takes a click on most of its views only in
+    /// its key window, and only while it believes itself active. Both are said to it alone: nothing comes to the
+    /// front on screen, and the user's keyboard stays with the app they are in. (Tried on macOS 26.3 against
+    /// AppKit views that refuse a window's first click: without this the click is dropped, with it it lands.)
+    private func engage(_ hit: Listed) -> String? {
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+            // Really in front, so really active — and its key window is the user's unless it is this one.
+            if hit.id == windowID, let focused = Self.element(app, kAXFocusedWindowAttribute), !CFEqual(focused, window) {
+                blocked = .otherWindow
+                return GhostObstacle.otherWindow.words
+            }
+            toldActive = false
+            return nil
+        }
+        // Once for a window, and again when it has been a while: the user may have been in the app meanwhile.
+        if let engaged, engaged.window == hit.id, Date().timeIntervalSince(engaged.at) <= 2 { return nil }
+        engaged = (hit.id, Date())
+        tell(active: true)
+        toldActive = true
+        usleep(6_000)
+        // A menu takes its clicks as they come, and a click beside it would close it: only ordinary windows
+        // (the one the work is in, a sheet, a dialog) are made the key one first.
+        guard hit.layer == 0 else { return nil }
+        // A click one point outside the window's corner: it reaches no view, and makes the window the key one.
+        let corner = CGPoint(x: hit.frame.minX - 1, y: hit.frame.minY - 1)
+        clickNumber += 1
+        signal(.leftMouseDown, at: corner, in: hit, button: 0, clicks: 1, flags: [])
+        usleep(2_000)
+        signal(.leftMouseUp, at: corner, in: hit, button: 0, clicks: 1, flags: [])
+        usleep(24_000)
+        return nil
+    }
+
+    func mouse(_ motion: HandsInput.Motion, at point: CGPoint, button: Int, clicks: Int, flags: CGEventFlags) -> String? {
+        let kinds: (down: CGEventType, up: CGEventType, drag: CGEventType) = button == 1 ? (.rightMouseDown, .rightMouseUp, .rightMouseDragged)
+            : button == 0 ? (.leftMouseDown, .leftMouseUp, .leftMouseDragged) : (.otherMouseDown, .otherMouseUp, .otherMouseDragged)
+        let cannot = "마우스 신호를 만들지 못함 (이 macOS에서는 뒤에서 보내는 길이 막힘)"
+        switch motion {
+        case .move:
+            // Hovering: for what an app shows under the pointer. Many apps look at the real pointer instead.
+            if let hit = spot(point) { signal(.mouseMoved, at: point, in: hit, button: 0, clicks: 0, flags: flags) }
+        case .down:
+            guard let hit = spot(point) else { return "그 자리에는 이 앱의 창이 없음" }
+            if let why = engage(hit) { return why }
+            clickNumber += 1
+            guard signal(kinds.down, at: point, in: hit, button: button, clicks: clicks, flags: flags) else { return cannot }
+            held = (hit, button, point)
+            pressedAt = Date()
+        case .drag:
+            guard let held else { return "버튼이 눌려 있지 않음" }
+            guard signal(kinds.drag, at: point, in: held.window, button: button, clicks: clicks, flags: flags) else { return cannot }
+            self.held?.at = point
+        case .up:
+            guard let held else { return nil }
+            self.held = nil
+            // A button that comes up in the same instant it went down is no click to some apps.
+            let since = Date().timeIntervalSince(pressedAt)
+            if since < 0.012 { usleep(UInt32((0.012 - since) * 1_000_000)) }
+            guard signal(kinds.up, at: point, in: held.window, button: button, clicks: clicks, flags: flags) else { return cannot }
+        }
+        return nil
+    }
+
+    private func wheel(at point: CGPoint, down: Double, right: Double) -> Bool {
+        guard let hit = spot(point), let place = Self.setWindowLocation, let field = Self.windowField,
+              let event = CGEvent(scrollWheelEvent2Source: mouseSource, units: .pixel, wheelCount: 2, wheel1: Int32(-down), wheel2: Int32(-right), wheel3: 0) else { return false }
+        event.location = point
+        event.flags = []
+        event.setIntegerValueField(.eventTargetUnixProcessID, value: Int64(pid))
+        event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(hit.id))
+        event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(hit.id))
+        event.setIntegerValueField(field, value: Int64(hit.id))
+        place(event, CGPoint(x: point.x - hit.frame.minX, y: point.y - hit.frame.minY))
+        event.setIntegerValueField(.eventSourceUserData, value: stamp)
+        event.postToPid(pid)
+        return true
+    }
+
+    func leave() {
+        // A button that is still down by signal comes up where it was last: no app is left in the middle of a drag.
+        if let held {
+            let up: CGEventType = held.button == 1 ? .rightMouseUp : held.button == 0 ? .leftMouseUp : .otherMouseUp
+            signal(up, at: held.at, in: held.window, button: held.button, clicks: 1, flags: [])
+        }
+        held = nil
+        // What it was told is taken back — unless the user has really brought it to the front meanwhile.
+        if toldActive, NSWorkspace.shared.frontmostApplication?.processIdentifier != pid { tell(active: false) }
+        toldActive = false
+        engaged = nil
+        said = nil
+    }
+
     // MARK: Seeing
+
+    func extras(pixelsPerPoint: CGFloat) async -> [(image: CGImage, frame: CGRect)] {
+        let more = own().filter { $0.id != windowID }
+        guard !more.isEmpty, let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) else { return [] }
+        var out: [(image: CGImage, frame: CGRect)] = []
+        for entry in more.prefix(6).reversed() {
+            guard let found = content.windows.first(where: { $0.windowID == entry.id }),
+                  let image = try? await Self.capture(found, size: entry.frame.size, pixelsPerPoint: pixelsPerPoint) else { continue }
+            out.append((image, entry.frame))
+        }
+        return out
+    }
+
+    private static func capture(_ window: SCWindow, size: CGSize, pixelsPerPoint: CGFloat) async throws -> CGImage {
+        let configuration = SCStreamConfiguration()
+        configuration.width = max(8, Int((size.width * pixelsPerPoint).rounded()))
+        configuration.height = max(8, Int((size.height * pixelsPerPoint).rounded()))
+        configuration.scalesToFit = true
+        configuration.showsCursor = false
+        configuration.ignoreShadowsSingleWindow = true
+        return try await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: window), configuration: configuration)
+    }
 
     func image(pixelsPerPoint: CGFloat) async -> CGImage? {
         guard let frame else { return nil }
@@ -359,14 +652,8 @@ final class AXTarget: GhostTarget {
             shareable = content?.windows.first { $0.windowID == windowID }
         }
         guard let shareable else { return nil }
-        let configuration = SCStreamConfiguration()
-        configuration.width = max(8, Int((frame.width * pixelsPerPoint).rounded()))
-        configuration.height = max(8, Int((frame.height * pixelsPerPoint).rounded()))
-        configuration.scalesToFit = true
-        configuration.showsCursor = false
-        configuration.ignoreShadowsSingleWindow = true
         do {
-            return try await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: shareable), configuration: configuration)
+            return try await Self.capture(shareable, size: frame.size, pixelsPerPoint: pixelsPerPoint)
         } catch {
             self.shareable = nil
             return nil
@@ -383,9 +670,9 @@ final class AXTarget: GhostTarget {
         var alpha: Double
     }
 
-    /// The windows on screen, front to back — numbers only.
-    nonisolated static func listed() -> [Listed] {
-        let entries = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    /// The windows on screen, front to back — numbers only. `all`: also the ones put away or on another desktop.
+    nonisolated static func listed(all: Bool = false) -> [Listed] {
+        let entries = CGWindowListCopyWindowInfo(all ? [.optionAll, .excludeDesktopElements] : [.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
         return entries.compactMap { entry in
             guard let id = entry[kCGWindowNumber as String] as? CGWindowID, let pid = entry[kCGWindowOwnerPID as String] as? pid_t,
                   let box = entry[kCGWindowBounds as String] as? NSDictionary, let frame = CGRect(dictionaryRepresentation: box) else { return nil }

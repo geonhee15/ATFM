@@ -117,6 +117,8 @@ struct VoiceTurns {
         var voicedLeast = 0.1
         /// Sounds that are loud for longer than this in all are not judged by that: a whisper has no pitch either.
         var burst = 1.0
+        /// Words that are plainly a finished request ("…해 줘") are not waited on for the whole pause.
+        var hurries = true
     }
 
     enum Command: Equatable {
@@ -124,6 +126,8 @@ struct VoiceTurns {
         case begin
         /// Speech ended: have the transcriber finish what it has.
         case finalize
+        /// It had not ended after all: the speaker went on after a breath.
+        case resume
         /// What has been written down so far, for the bar.
         case draft(String)
         /// A whole utterance.
@@ -157,8 +161,17 @@ struct VoiceTurns {
     private var loudTotal = 0.0
     /// Whether anybody measured that for this utterance.
     private var judged = false
+    /// What is written down so far reads as a finished request.
+    private var hurried = false
+    /// The silence that ended the last utterance, in seconds.
+    private(set) var lastPause = 0.0
 
     init(settings: Settings = Settings()) { self.settings = settings }
+
+    /// What is written down of the utterance under way.
+    var draft: String { text }
+    /// The silence that ends the utterance as it stands: shorter once it reads as a finished request.
+    var pause: Double { hurried && settings.hurries ? max(0.4, settings.endPause * 0.6) : settings.endPause }
 
     var threshold: Float { max(settings.floor, noise + settings.margin) }
     var isIdle: Bool { state == .idle }
@@ -198,6 +211,7 @@ struct VoiceTurns {
             finals = []
             volatile = ""
             lastFinal = nil
+            hurried = false
             return [.begin]
         case .speaking:
             // Sound that goes on and on without the transcriber making a word of it is the room, not a voice (a
@@ -211,7 +225,8 @@ struct VoiceTurns {
             }
             voicedTotal += voiced ?? 0
             let tooLong = clock - beganAt >= settings.longest
-            guard clock - lastLoud >= settings.endPause || tooLong else { return [] }
+            guard clock - lastLoud >= pause || tooLong else { return [] }
+            lastPause = clock - lastLoud
             state = .closing
             capped = tooLong
             closingSince = clock
@@ -231,7 +246,7 @@ struct VoiceTurns {
                 state = .speaking
                 lastLoud = clock
                 loudFor = 0
-                return []
+                return [.resume]
             }
             if let lastFinal, clock - lastFinal >= settings.settle { return finish() }
             if clock - closingSince >= settings.grace { return finish() }
@@ -250,6 +265,7 @@ struct VoiceTurns {
         } else {
             volatile = words
         }
+        hurried = VoiceWords.isRequest(text)
         return [.draft(text)]
     }
 
@@ -263,6 +279,7 @@ struct VoiceTurns {
         finals = []
         volatile = ""
         lastFinal = nil
+        hurried = false
     }
 
     private mutating func finish() -> [Command] {
@@ -276,6 +293,7 @@ struct VoiceTurns {
         volatile = ""
         lastFinal = nil
         loudFor = 0
+        hurried = false
         return said.isEmpty ? [.drop] : [.say(said)]
     }
 }
@@ -321,6 +339,18 @@ enum VoiceWords {
         return !plain.isEmpty && plain.count <= 8 && stops.contains(plain)
     }
 
+    /// The endings of a sentence that asks somebody to do something, as it is said to an assistant.
+    private static let asks = ["해주세요", "해줄래요", "주세요", "줄래요", "줄래", "줘봐", "줘요", "줘라", "주라", "줘", "해봐", "해봐요"]
+
+    /// Plainly a finished request: it ends the way a request to do something ends. ("사파리 열어 줘" does;
+    /// "사파리 열어" may still be going on, and "그거 어디 있어?" may be for anybody.) Used to stop waiting for more
+    /// words sooner, and to take a plain request without first asking a model whose words they were.
+    static func isRequest(_ text: String) -> Bool {
+        let plain = plain(text)
+        guard plain.count >= 4 else { return false }
+        return asks.contains { plain.hasSuffix($0) }
+    }
+
     static func verdict(_ text: String) -> Verdict {
         let plain = plain(text)
         guard !plain.isEmpty, plain.count <= 8 else { return .other }
@@ -360,6 +390,9 @@ struct MacShare {
         }
     }
 
+    /// How it stands for the utterance under way.
+    var part: Float? { counting ? (raw > 0 ? min(1, mac / raw) : 0) : nil }
+
     /// It is over. Nil when none was under way.
     mutating func end() -> Float? {
         guard counting else { return nil }
@@ -385,6 +418,11 @@ enum VoiceEvent: Equatable {
     /// How much of the utterance that `said` is about to bring was the Mac's own sound, 0...1. Only comes while
     /// that sound is being taken out of the microphone's, and then right before every `said`.
     case mac(Float)
+    /// The pause that ends an utterance has passed, and the transcriber is having its last word: what is written
+    /// down so far, how much of the sound was the Mac's own so far (where that is told apart), and how long the
+    /// pause was. `said` or `dropped` follows — or `resumed`, when the speaker went on after all.
+    case closing(String, mac: Float?, after: Double)
+    case resumed
 }
 
 /// Where the microphone stands.
@@ -755,7 +793,10 @@ final class MicVoice: @unchecked Sendable {
         }
         // From the first syllable to the pause after the last one — the pause too: whoever only took a breath is still heard.
         if wasFeeding || turns.isFeeding { writer?.feed(buffer) }
-        if commands.contains(.finalize) { writer?.pause() }
+        if commands.contains(.finalize) {
+            writer?.pause()
+            tell(.closing(turns.draft, mac: cut != nil ? share.part : nil, after: turns.lastPause))
+        }
         for command in commands { act(on: command) }
         recent.append(buffer)
         recentSeconds += seconds
@@ -785,6 +826,7 @@ final class MicVoice: @unchecked Sendable {
         case .drop:
             _ = share.end()
             tell(.dropped)
+        case .resume: tell(.resumed)
         case .begin, .finalize: break
         }
     }

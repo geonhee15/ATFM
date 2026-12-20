@@ -38,11 +38,13 @@ final class RealGhostFinder: GhostFinder {
 ///
 /// Until the first action it is the real Mac (the model was shown the real screen). The first action picks the
 /// window: the one at the spot it points at, or the one of the app that was just opened. From then on the
-/// pictures show that window alone, in its place on an otherwise blank screen, so coordinates stay what they were.
+/// pictures show that window and what its app opens over it (menus, sheets, dialogs), in their place on an
+/// otherwise blank screen, so coordinates stay what they were.
 ///
-/// What cannot be done this way (dragging, a click with ⌘ or ⇧ held, a spot the app does not describe to
-/// assistive software) is refused in words the model can act on; `useScreen` turns this into the real Mac for
-/// the rest of the turn.
+/// What the app describes to assistive software is pressed through that interface. Everything else — dragging,
+/// a click with ⌘ or ⇧ held, the middle button, a spot on a drawing — goes as mouse signals to the app alone
+/// (`GhostTarget.mouse`). Where an app does not act on those while it is in the background, the picture shows
+/// that nothing happened, and `useScreen` turns this into the real Mac for the rest of the turn.
 @MainActor
 final class GhostWorld: HandsWorld {
     let base: HandsWorld
@@ -52,8 +54,10 @@ final class GhostWorld: HandsWorld {
     private(set) var usesScreen = false
     private(set) var pointer: CGPoint?
     private var trouble: String?
-    private var downAt: (point: CGPoint, at: Date)?
-    private var dragged = false
+    private var note: String?
+    /// The button is down as far as the hands know. Nothing has gone to the app yet (`sent`) until it is known
+    /// whether this is a click — which may be pressed by name — or the start of a drag.
+    private var down: (point: CGPoint, at: Date, button: Int, clicks: Int, flags: UInt64, sent: Bool)?
     private var checked: (at: Date, found: GhostObstacle?)?
     /// The user's touches up to here were looked at; `theirs` is the last one that went into the window itself.
     private var weighed = Date.distantPast
@@ -117,6 +121,8 @@ final class GhostWorld: HandsWorld {
     /// From here on the real pointer and the real keyboard, as if this were the Mac itself.
     func useScreen() {
         usesScreen = true
+        target?.leave()
+        down = nil
         trouble = nil
         onCursor?(nil, false)
         trace?("ghost: the real mouse from here on")
@@ -141,12 +147,13 @@ final class GhostWorld: HandsWorld {
 
     /// The turn is over: the next one starts from the real screen again.
     func reset() {
+        target?.leave()
         target = nil
         pointer = nil
         usesScreen = false
         trouble = nil
-        downAt = nil
-        dragged = false
+        note = nil
+        down = nil
         checked = nil
         onCursor?(nil, false)
     }
@@ -160,10 +167,10 @@ final class GhostWorld: HandsWorld {
         onCursor?(pointer, pressed)
     }
 
-    /// The window the work is in is what shows at that spot of the real screen.
+    /// The window the work is in (or what its app opened over it) is what shows at that spot of the real screen.
     private func onTarget(_ point: CGPoint) -> Bool {
         guard let target, let top = HandsWindow.top(at: point, in: base.windows()) else { return false }
-        return top.id == Int(target.windowID)
+        return target.holds(top.id)
     }
 
     // MARK: What the hands ask
@@ -217,9 +224,15 @@ final class GhostWorld: HandsWorld {
         return trouble
     }
 
+    func takeNote() -> String? {
+        defer { note = nil }
+        guard !usesScreen else { return nil }
+        return [note, target?.takeNote()].compactMap { $0 }.first
+    }
+
     var pictureNote: String? {
         guard isBound, let target else { return nil }
-        return "This picture shows only the window your own cursor works in (\(target.name)); the rest of the screen is left blank on purpose. Coordinates refer to this picture."
+        return "This picture shows only the window your own cursor works in (\(target.name)) and what that app opened over it (a menu, a sheet, a dialog); the rest of the screen is left blank on purpose. Coordinates refer to this picture."
     }
 
     // MARK: Seeing
@@ -264,19 +277,23 @@ final class GhostWorld: HandsWorld {
         guard let frame = target.frame, let screen = screen(of: frame) else { throw ScreenEyeError.failed }
         let bounds = screen.bounds
         let size = ScreenEye.fit(CGSize(width: bounds.width * 2, height: bounds.height * 2), width: width)
-        guard let window = await target.image(pixelsPerPoint: CGFloat(size.width) / bounds.width),
-              let image = Self.compose(window, at: frame, on: bounds, size: size), let jpeg = ScreenEye.encode(image) else { throw ScreenEyeError.failed }
+        let scale = CGFloat(size.width) / bounds.width
+        guard let window = await target.image(pixelsPerPoint: scale) else { throw ScreenEyeError.failed }
+        let over = await target.extras(pixelsPerPoint: scale)
+        guard let image = Self.compose(window, at: frame, on: bounds, size: size, over: over), let jpeg = ScreenEye.encode(image) else { throw ScreenEyeError.failed }
         return ScreenPicture(jpeg: jpeg, width: image.width, height: image.height, bounds: bounds, print: ScreenEye.print(of: image), display: screen.id)
     }
 
-    nonisolated static func compose(_ window: CGImage, at frame: CGRect, on bounds: CGRect, size: (width: Int, height: Int)) -> CGImage? {
+    nonisolated static func compose(_ window: CGImage, at frame: CGRect, on bounds: CGRect, size: (width: Int, height: Int), over: [(image: CGImage, frame: CGRect)] = []) -> CGImage? {
         guard bounds.width > 0, let context = CGContext(data: nil, width: size.width, height: size.height, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
                                                         bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
         context.setFillColor(red: 0.17, green: 0.17, blue: 0.18, alpha: 1)
         context.fill(CGRect(x: 0, y: 0, width: size.width, height: size.height))
         let k = CGFloat(size.width) / bounds.width
         context.interpolationQuality = .high
-        context.draw(window, in: CGRect(x: (frame.minX - bounds.minX) * k, y: CGFloat(size.height) - (frame.maxY - bounds.minY) * k, width: frame.width * k, height: frame.height * k))
+        for (image, frame) in [(image: window, frame: frame)] + over {
+            context.draw(image, in: CGRect(x: (frame.minX - bounds.minX) * k, y: CGFloat(size.height) - (frame.maxY - bounds.minY) * k, width: frame.width * k, height: frame.height * k))
+        }
         return context.makeImage()
     }
 
@@ -288,34 +305,68 @@ final class GhostWorld: HandsWorld {
         guard let target else { return }                // `bind` left the reason behind
         switch input {
         case .mouse(let motion, let at, let button, let clicks, let flags):
-            let inside = target.frame?.contains(at) ?? false
+            let held = CGEventFlags(rawValue: flags)
+            let outside = "그 자리는 지금 일하는 창(\(target.name)) 밖임. 다른 앱의 창에서 일하려면 open으로 그 앱을 열 것"
             switch motion {
             case .move:
-                guard inside else { return }
+                guard target.reaches(at) else { return }
                 pointer = at
                 showCursor(pressed: false)
+                _ = target.mouse(.move, at: at, button: 0, clicks: 0, flags: held)
             case .down:
-                downAt = (at, Date())
-                dragged = false
+                down = (at, Date(), button, clicks, flags, false)
             case .drag:
-                dragged = true
-                fail("끌기는 전용 커서로 못 함")
-            case .up:
-                defer {
-                    downAt = nil
-                    dragged = false
-                }
-                guard let downAt, !dragged else { return }
-                // Held down and let go much later: that was to be a drag, not a click.
-                guard Date().timeIntervalSince(downAt.at) < 1, hypot(downAt.point.x - at.x, downAt.point.y - at.y) <= 4 else { return }
-                guard inside else { return fail("그 자리는 지금 일하는 창(\(target.name)) 밖임") }
-                guard button != 2 else { return fail("가운데 버튼은 전용 커서로 못 누름") }
-                guard CGEventFlags(rawValue: flags).intersection([.maskCommand, .maskShift, .maskAlternate, .maskControl]).isEmpty else {
-                    return fail("⌘ · ⇧ · ⌥ · ⌃를 누른 채 누르기는 전용 커서로 못 함")
+                guard var press = down else { return }
+                if !press.sent {
+                    // Only now is it known to be a drag: the button goes down where it was pressed.
+                    guard target.reaches(press.point) else {
+                        down = nil
+                        return fail(outside)
+                    }
+                    if let why = target.mouse(.down, at: press.point, button: press.button, clicks: press.clicks, flags: CGEventFlags(rawValue: press.flags)) {
+                        down = nil
+                        return fail(why)
+                    }
+                    press.sent = true
+                    down = press
+                    note = "끌기를 마우스 신호로 보냄. 사진이 그대로면 이 앱은 뒤에서 끌기를 받지 않는 것"
                 }
                 pointer = at
                 showCursor(pressed: true)
-                if let why = target.press(at: at, clicks: clicks, right: button == 1) { fail(why) }
+                if let why = target.mouse(.drag, at: at, button: press.button, clicks: press.clicks, flags: held) {
+                    down = nil
+                    fail(why)
+                }
+            case .up:
+                defer { down = nil }
+                guard let press = down else { return }
+                if press.sent {
+                    pointer = at
+                    showCursor(pressed: false)
+                    if let why = target.mouse(.up, at: at, button: press.button, clicks: press.clicks, flags: held) { fail(why) }
+                    return
+                }
+                guard target.reaches(at) else { return fail(outside) }
+                pointer = at
+                showCursor(pressed: true)
+                let plain = button != 2 && held.intersection([.maskCommand, .maskShift, .maskAlternate, .maskControl]).isEmpty
+                    && Date().timeIntervalSince(press.at) < 1 && hypot(press.point.x - at.x, press.point.y - at.y) <= 4
+                var partly = false
+                if plain {
+                    // What the app describes of itself is pressed by that description: it works in any app, in
+                    // front or not.
+                    switch target.press(at: at, clicks: clicks, right: button == 1) {
+                    case .done: return
+                    case .refused(let why): return fail(why)
+                    case .partly: partly = true
+                    case .nothing: break
+                    }
+                }
+                // Everything else — a modifier held, the middle button, a spot on a drawing, a press that was
+                // held or moved — goes to the app as mouse signals.
+                let why = target.mouse(.down, at: press.point, button: button, clicks: clicks, flags: held) ?? target.mouse(.up, at: at, button: button, clicks: clicks, flags: held)
+                if let why, !partly { return fail(why) }
+                if why == nil, !partly { note = "그 자리를 마우스 신호로 누름. 사진이 그대로면 이 앱은 뒤에서 누르기를 받지 않는 것" }
             }
         case .key(let code, let down, let flags):
             if down, target.isTypingSecret { return fail("비밀번호 칸이 열려 있어서 키를 보내지 않음") }

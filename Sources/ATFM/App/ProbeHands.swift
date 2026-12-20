@@ -20,6 +20,8 @@ final class FakeWorld: HandsWorld {
     var patch: (cells: Range<Int>, tone: UInt8)?
     var posted: [HandsInput] = []
     var looks = 0, glances = 0
+    /// What the screen showed at each picture taken.
+    var lookTones: [UInt8] = []
     var zoomed: [CGRect] = []
     var onPost: ((HandsInput) -> Void)?
     /// A world that knows its own input from the user's, what the last touch was, and how often it was asked to watch.
@@ -48,6 +50,7 @@ final class FakeWorld: HandsWorld {
     func look(display: CGDirectDisplayID?, width: CGFloat, hiding: Set<String>) async throws -> ScreenPicture {
         if blind { throw ScreenEyeError.notAllowed }
         looks += 1
+        lookTones.append(tone)
         let (id, box) = bounds(display)
         return ScreenPicture(jpeg: Data([0xFF, 0xD8, 0xFF, 0xD9]), width: Int(width), height: Int(width * box.height / box.width), bounds: box, print: print(), display: id)
     }

@@ -849,7 +849,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         assistant.trace = { NSLog("ATFM assistant: %@", $0) }
         if let script = env["ATFM_DEBUG_ASSISTANT_PLAY"] { Task { await assistant.debugPlay(script) } }
         for word in words.split(separator: ",").map(String.init) {
-            if word == "fill" { assistant.debugFill() }
+            if word == "fill" {
+                assistant.debugFill()
+                assistant.talk.debugTimings()
+            }
             if word == "frames", let path = env["ATFM_DEBUG_ASSISTANT_CARD"] {          // pictures of the card growing from the offer into the question
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                     MainActor.assumeIsolated {

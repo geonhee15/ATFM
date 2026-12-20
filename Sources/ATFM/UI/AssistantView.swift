@@ -197,9 +197,11 @@ struct AssistantView: View {
             }
             Toggle("처음 누르기 전에 한 번 물어보기", isOn: $talk.asksFirst).font(.system(size: 12)).toggleStyle(.checkbox)
             Toggle("전용 커서로 일하기", isOn: $talk.ownCursor).font(.system(size: 12)).toggleStyle(.checkbox)
-            Text(talk.ownCursor ? "내 마우스와 키보드는 그대로 두고, Claude가 자기 커서로 창 하나 안에서 일해요. 그 창을 덮거나 닫으면 멈춰요. 끌기는 못 해서, 그럴 때만 내 마우스를 빌려요."
+            Text(talk.ownCursor ? "내 마우스와 키보드는 그대로 두고, Claude가 자기 커서로 창 하나 안에서 일해요(누르기 · 끌기 · ⌘ 누른 채 누르기 · 입력 · 스크롤). 그 창을 덮거나 닫으면 멈춰요. 뒤에서 보낸 마우스 신호를 받지 않는 앱에서는 그때만 내 마우스를 빌려요."
                                 : "Claude가 내 마우스와 키보드를 직접 움직여요. 손을 대면 멈춰요.")
                 .font(.system(size: 10.5)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
+            Divider().opacity(0.5)
+            liveSpeedRows(talk)
             Divider().opacity(0.5)
             HStack(spacing: 8) {
                 Image(systemName: talk.listens ? "mic.fill" : "mic.slash").font(.system(size: 13)).foregroundStyle(talk.listens ? Theme.accent : Color.secondary).frame(width: 18)
@@ -232,6 +234,42 @@ struct AssistantView: View {
         }
         .padding(14)
         .card()
+    }
+
+    /// What makes a turn shorter, and where the last turns spent their time.
+    @ViewBuilder private func liveSpeedRows(_ talk: LiveTalk) -> some View {
+        @Bindable var talk = talk
+        Text("빠르게").font(.system(size: 12, weight: .semibold))
+        Toggle("뻔한 명령은 모델 없이 바로 하기 (스크롤 · 새 탭 · 뒤로 · 새로고침 · 앱 열기)", isOn: $talk.reflexes).font(.system(size: 12)).toggleStyle(.checkbox)
+        Toggle("말이 끝나는 대로 미리 보내기", isOn: $talk.sendsEarly).font(.system(size: 12)).toggleStyle(.checkbox)
+        Text("받아쓰기가 마지막 글자를 확정하기 전에 요청을 먼저 보내요. 확정된 말이 달라지면 그 요청은 버리고 다시 보내서, 그만큼 요금이 더 나갈 수 있어요.")
+            .font(.system(size: 10.5)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
+        Toggle("한 번의 일 동안 대화를 Anthropic 쪽에 맡겨 두고 새 내용만 보내기 (베타)", isOn: $talk.threads).font(.system(size: 12)).toggleStyle(.checkbox)
+        Text("여러 단계짜리 일에서 두 번째 요청부터 가벼워져요. 그 대화는 Anthropic 쪽에 최대 1시간 남아요. 아직 실제로 확인하지 못한 기능이라, 거절되면 저절로 예전 방식으로 보내요.")
+            .font(.system(size: 10.5)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
+        if talk.speed.model.hasFastMode {
+            Toggle("\(talk.speed.model.title)의 답을 더 빨리 쓰게 하기 (요금 2배)", isOn: $talk.fastOutput).font(.system(size: 12)).toggleStyle(.checkbox)
+        }
+        if !talk.timings.isEmpty {
+            DisclosureGroup {
+                VStack(alignment: .leading, spacing: 3) {
+                    if let summary = LiveTiming.summary(talk.timings) {
+                        Text(summary).font(.system(size: 10.5, weight: .medium)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                    ForEach(talk.timings.suffix(6).reversed()) { timing in
+                        Text(timing.line).font(.system(size: 10.5)).monospacedDigit().foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
+                    }
+                    HStack {
+                        Text("말이나 화면은 적지 않고 숫자만, 앱을 끌 때까지만 둬요.").font(.system(size: 10)).foregroundStyle(.tertiary)
+                        Spacer()
+                        linkButton("지우기") { talk.clearTimings() }
+                    }
+                }
+                .padding(.top, 4)
+            } label: {
+                Text("최근에 걸린 시간 (\(talk.timings.count)번)").font(.system(size: 12))
+            }
+        }
     }
 
     @ViewBuilder private func liveVoiceNotice(_ talk: LiveTalk) -> some View {

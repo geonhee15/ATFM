@@ -82,8 +82,17 @@ final class AssistantHands {
         var settle: (longest: Double, gap: Double) {
             switch self {
             case .deliberate: return (1.2, 0.12)
-            case .balanced: return (0.9, 0.09)
-            case .fast: return (0.6, 0.07)
+            case .balanced: return (0.9, 0.07)
+            case .fast: return (0.6, 0.05)
+            }
+        }
+        /// How much longer or shorter than usual an action's effect is waited for before the screen is taken
+        /// as not going to change.
+        var patience: Double {
+            switch self {
+            case .deliberate: return 1.3
+            case .balanced: return 1
+            case .fast: return 0.7
             }
         }
     }
@@ -92,6 +101,8 @@ final class AssistantHands {
         var requests = 0, actions = 0, refused = 0, changed = 0, observed = 0, retries = 0, dropped = 0
         /// Seconds of waiting the actions themselves asked for (a run on made-up data skips most of it).
         var waited = 0.0
+        /// Seconds spent waiting for the screen to come to rest and taking its picture.
+        var settled = 0.0
     }
 
     static let mostSteps = 40
@@ -129,6 +140,12 @@ final class AssistantHands {
     private var expected: (front: String, windows: [HandsWindow])?
     /// The picture showed a screen at rest, so a spot that looks different now has really changed.
     private var steady = true
+    /// The screen at a glance right after the last picture: what "has anything changed?" is asked against.
+    private var rested: Task<[UInt8]?, Never>?
+    /// How long what was done since the last picture may take to show at all, in seconds.
+    private var awaited = 0.0
+    /// The Mac gets a moment after every action before the next one.
+    private var readyAt = Date.distantPast
     private var display: CGDirectDisplayID?
     private var armedAt = Date.distantFuture
     private var lastPosted = Date.distantPast
@@ -532,31 +549,63 @@ final class AssistantHands {
         pictures += 1
         display = taken.display
         expected = (world.frontApp, world.windows())
+        // The same screen at a glance, taken while the model reads the picture: what the next look is held against.
+        let world = world, hidden = hidden
+        rested = Task { await world.glance(display: taken.display, hiding: hidden) }
         return taken
     }
 
     /// A picture of the screen once it has stopped moving — or after a second and a bit, if it never does.
+    ///
+    /// "Stopped" is two glances that agree. A screen that has not moved at all since before the action is only
+    /// taken as at rest once what was done has had its time to show (`awaited`): a click on a link shows
+    /// nothing for a moment, and a picture taken in that moment sends the model round once more for nothing.
+    /// And one that has plainly changed is not waited on any longer than it takes to stand still.
     private func observe() async throws -> ScreenPicture {
         onStep?("결과 확인 중")
         stats.observed += 1
         let began = Date()
-        var before: [UInt8]?, calm = false
-        // Two glances that far apart have to agree: closer together, an animation would pass for a still screen.
+        defer { stats.settled += Date().timeIntervalSince(began) }
         let (longest, gap) = pace.settle
-        try await pause(gap / pace.factor)
-        while Date().timeIntervalSince(began) < longest {
-            guard let now = await world.glance(display: display, hiding: hidden) else { break }
+        let first = quick ? 0 : min(longest, awaited * pace.patience)
+        awaited = 0
+        var last = await rested?.value, changed = false, calm = false
+        rested = nil
+        while true {
+            let elapsed = Date().timeIntervalSince(began)
+            guard elapsed < longest, let now = await world.glance(display: display, hiding: hidden) else { break }
             try check()
-            if let before, ScreenEye.difference(before, now) < 0.004 {
-                calm = true
-                break
+            if let last {
+                if ScreenEye.difference(last, now) >= 0.004 {
+                    changed = true
+                } else if elapsed >= first || (changed && elapsed >= first * 0.4) {
+                    calm = true
+                    break
+                }
             }
-            before = now
+            last = now
             try await pause(gap / pace.factor)
         }
         let taken = try await look()
         steady = calm
         return taken
+    }
+
+    /// What was just done from outside the hands (an app opened, a menu picked) may take this long to show.
+    func expecting(_ seconds: Double) { awaited = max(awaited, seconds) }
+
+    /// Whether anything at all on the screen is different from what the model last saw — a quick look, for a turn
+    /// that ends on its last action without another picture. True where it cannot be told.
+    func showsChange() async throws -> Bool {
+        guard let before = await rested?.value else { return true }
+        let until = Date().addingTimeInterval(quick ? 0.06 : max(0.2, awaited * pace.patience))
+        while true {
+            guard let now = await world.glance(display: display, hiding: hidden) else { return true }
+            try check()
+            if ScreenEye.difference(before, now) > 0 { return true }
+            guard Date() < until else { return false }
+            try await Task.sleep(nanoseconds: 30_000_000)
+        }
     }
 
     /// Before an answer's first action: is the Mac still what the model saw?
@@ -589,6 +638,15 @@ final class AssistantHands {
         try check()
         try await clearWay()
         _ = world.takeTrouble()
+        _ = world.takeNote()
+        // The moment the Mac gets after an action is waited out before the next one — not after the last one,
+        // where the look at the screen waits for it to rest anyway.
+        if !Self.lookers.contains(name), name != "wait" {
+            while Date() < readyAt {
+                try check()
+                try await Task.sleep(nanoseconds: 8_000_000)
+            }
+        }
         let ok: [[String: Any]] = [["type": "text", "text": "OK"]]
         let flags = try modifiers(input["text"] as? String, unless: ["type", "key", "hold_key"].contains(name))
         switch name {
@@ -717,9 +775,19 @@ final class AssistantHands {
         try troubled()
         stats.actions += 1
         doubts = 0
-        try await pause(0.12)
+        let moment = 0.12 * pace.factor
+        stats.waited += moment
+        readyAt = Date().addingTimeInterval(quick ? min(moment, 0.02) : moment)
+        // What may take a moment to show: a click, a drag, Return or a shortcut more than a letter or a scroll.
+        let slow = ["left_click", "right_click", "middle_click", "double_click", "triple_click", "left_click_drag", "left_mouse_up"].contains(name)
+            || (name == "key" && !Self.quiet.contains((input["text"] as? String ?? "").lowercased()))
+        awaited = max(awaited, slow ? 0.3 : 0.12)
+        if let note = world.takeNote() { return [["type": "text", "text": "OK (\(note))"]] }
         return ok
     }
+
+    /// Keys that show what they do at once (the caret moves, a letter appears).
+    private static let quiet: Set<String> = ["left", "right", "up", "down", "backspace", "delete", "home", "end", "shift", "space"]
 
     /// From the last picture's pixels to the display's points.
     private func point(_ value: Any?) throws -> CGPoint? {

@@ -44,6 +44,9 @@ enum AssistantModel: String, Codable, CaseIterable {
     /// Whether a request its safety filter declines can be handed to another model by the API itself.
     var hasFallback: Bool { self != .haiku }
 
+    /// Whether the API will write its answers out faster for twice the price (`speed: "fast"`).
+    var hasFastMode: Bool { self == .opus || self == .fable }
+
     /// How hard it thinks while helping (`output_config.effort`).
     var helpEffort: String { self == .fable ? "high" : "medium" }
 

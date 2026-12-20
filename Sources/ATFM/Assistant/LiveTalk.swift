@@ -11,7 +11,12 @@ import Observation
 /// - every action is carried out the moment its block has arrived, while the rest of the answer is still
 ///   streaming in, so the first click does not wait for the last one to be written;
 /// - when the actions are done, the screen as it came to rest goes back with their results, and the model
-///   either goes on or says in a sentence what it did.
+///   either goes on or says in a sentence what it did — unless the model ended the answer with `finish`, which
+///   ends the turn on the spot (no second request) when everything it asked for was carried out;
+/// - what needs no model at all is done without one (`LiveReflex`: a scroll, a new tab, opening an app);
+/// - and nothing waits for a question that can be answered meanwhile: the request leaves when the pause after
+///   the words has passed, while the transcriber is still having its last word, and while a quick model reads
+///   whether the words were for the bar at all — what comes of it is held at a gate until that is known.
 ///
 /// What keeps that safe is the same as for every use of the hands, and none of it waits for the model: any
 /// touch of the mouse or keyboard ends the turn and lets go of what is held; a new utterance cuts the turn off;
@@ -74,6 +79,17 @@ final class LiveTalk {
     var asksFirst: Bool { didSet { keep(asksFirst, "liveAsksFirst") } }
     /// Work with a cursor of its own in one window, leaving the pointer and the keyboard to the user.
     var ownCursor: Bool { didSet { keep(ownCursor, "liveOwnCursor") } }
+    /// A turn's request leaves when the pause after the words has passed, before the transcriber's last word.
+    var sendsEarly: Bool { didSet { keep(sendsEarly, "liveSendsEarly") } }
+    /// The few commands that need no model are done without one.
+    var reflexes: Bool { didSet { keep(reflexes, "liveReflexes") } }
+    /// The conversation of a turn is kept on the API's side for up to an hour, so that each later request of the
+    /// turn carries only what is new (a beta of the API; off unless the user turns it on).
+    var threads: Bool { didSet { keep(threads, "liveThreads") } }
+    /// Opus writes its answers out faster, at twice the price.
+    var fastOutput: Bool { didSet { keep(fastOutput, "liveFastOutput") } }
+    /// Where the last turns spent their time. In memory only.
+    private(set) var timings: [LiveTiming] = []
     /// What is done with words heard while the Mac itself is playing something out loud.
     var loudMode: LoudMode {
         didSet {
@@ -93,6 +109,10 @@ final class LiveTalk {
     @ObservationIgnored private var opened = (turn: 0, count: 0)
     /// Decides whether words heard meanwhile were meant for the bar (words, the task, busy). Nil: the fast model is asked.
     @ObservationIgnored var judge: ((String, String, Bool) async -> Bool)?
+    /// Whether an app of that name is on this Mac, plainly enough to open it without asking a model.
+    @ObservationIgnored var knowsApp: (String) -> Bool = { AssistantCenter.scratch ? false : LiveReflex.knows($0) }
+    /// Opens the connection to the API ahead of the request; the checks count the calls.
+    @ObservationIgnored var warm: () -> Void = { ClaudeAPI.warm() }
     /// Opens an app or an address (app, url, in the background); the checks put a made-up one here.
     @ObservationIgnored var opener: (String?, String?, Bool) async -> (ok: Bool, words: String, pid: pid_t?) = { await LiveOpen.open(app: $0, url: $1, background: $2) }
     /// Finds the window the own cursor works in. Nil (a run on made-up data): no own cursor.
@@ -162,6 +182,24 @@ final class LiveTalk {
     @ObservationIgnored private var turn: Task<Void, Never>?
     @ObservationIgnored private var turnID = 0
     @ObservationIgnored private var hands: AssistantHands?
+    /// What holds the turn at hand back until its words are known to be the bar's, and heard right.
+    @ObservationIgnored private var gate: (id: Int, gate: LiveGate)?
+    /// A turn begun on the words as they stood when the pause came.
+    @ObservationIgnored private var early: (id: Int, plain: String, gate: LiveGate)?
+    /// A turn whose words turned out not to be the bar's (or not what was said): it ends without a trace.
+    @ObservationIgnored private var dismissed: (id: Int, counts: Bool)?
+    /// The turn at hand, timed.
+    @ObservationIgnored private var clocking: LiveTiming?
+    /// What the turn that is about to begin has already waited: for the pause, for the judge.
+    @ObservationIgnored private var waitedToHear: Double?
+    @ObservationIgnored private var waitedForJudge: Double?
+    @ObservationIgnored private var closingAt: (at: Date, after: Double)?
+    @ObservationIgnored private var warmedAt = Date.distantPast
+    /// The API said no to keeping conversations, or to writing faster: not asked again while the app runs.
+    @ObservationIgnored private var threadsBroken = false
+    @ObservationIgnored private var fastBroken = false
+    /// What the input of a turn's first request costs, as last seen: a request that was thrown away is charged that.
+    @ObservationIgnored private var firstInputCost: Double?
     @ObservationIgnored private var pending: CheckedContinuation<Bool, Never>?
     @ObservationIgnored private var history: [AssistantPrompt.LiveExchange] = []
     @ObservationIgnored private var raw = ""
@@ -189,6 +227,12 @@ final class LiveTalk {
         /// From the words to the first input posted, and to the end of the turn (the last turn that acted).
         var firstAction: TimeInterval?, done: TimeInterval?
         var dollars = 0.0
+        /// Turns that ended with their last action, without another request; turns that needed no request at all.
+        var oneShots = 0, reflexes = 0
+        /// Requests that left before the transcriber's last word, and how many of them were thrown away.
+        var early = 0, earlyLost = 0
+        /// Times the quick judge was asked, and times the words were taken without asking it.
+        var judged = 0, unjudged = 0
     }
 
     init(center: AssistantCenter, world: HandsWorld? = nil, quick: Bool = AssistantHands.dry) {
@@ -204,6 +248,10 @@ final class LiveTalk {
         patience = VoicePatience(rawValue: scratch ? "" : defaults.string(forKey: "livePatience") ?? "") ?? .normal
         asksFirst = scratch ? false : defaults.bool(forKey: "liveAsksFirst")
         ownCursor = scratch ? false : defaults.object(forKey: "liveOwnCursor") as? Bool ?? true
+        sendsEarly = scratch ? true : defaults.object(forKey: "liveSendsEarly") as? Bool ?? true
+        reflexes = scratch ? true : defaults.object(forKey: "liveReflexes") as? Bool ?? true
+        threads = scratch ? false : defaults.bool(forKey: "liveThreads")
+        fastOutput = scratch ? false : defaults.bool(forKey: "liveFastOutput")
         loudMode = LoudMode(rawValue: scratch ? "" : defaults.string(forKey: "liveLoudMode") ?? "") ?? .separate
     }
 
@@ -233,6 +281,7 @@ final class LiveTalk {
         strangers = 0
         nameOnly = false
         trace?("live: awake")
+        warmUp()
         restartVoice()
         clock?.invalidate()
         clock = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.tick() } }
@@ -250,6 +299,10 @@ final class LiveTalk {
         takenOverBy = nil
         weighing?.cancel()
         weighing = nil
+        early?.gate.settle(false)
+        early = nil
+        gate?.gate.settle(false)
+        gate = nil
         hearingOver = false
         loudNow = false
         stopVoice()
@@ -366,8 +419,16 @@ final class LiveTalk {
         take(words, spoken: false)
     }
 
-    /// An utterance, spoken or typed.
-    func take(_ words: String, spoken: Bool) {
+    /// The connection to the API is opened ahead of the words: on waking, at the first syllable, at the first key.
+    /// It costs nothing (no key, no content), and spares the first request its handshake.
+    private func warmUp() {
+        guard center.hasKey, Date().timeIntervalSince(warmedAt) > 45 else { return }
+        warmedAt = Date()
+        warm()
+    }
+
+    /// An utterance, spoken or typed. With a gate, what comes of it waits there (see `LiveGate`).
+    func take(_ words: String, spoken: Bool, gate: LiveGate? = nil) {
         let words = String(words.trimmingCharacters(in: .whitespacesAndNewlines).prefix(4000))
         guard !words.isEmpty else { return }
         if !isAwake { wake() }
@@ -389,14 +450,115 @@ final class LiveTalk {
             if isBusy { stop("멈췄어") }
             return
         }
+        // What needs no model is done without one — and without a key.
+        if gate == nil, reflexes, !isBusy, pending == nil, let reflex = LiveReflex.match(words, knows: knowsApp), react(reflex, to: words, spoken: spoken) { return }
         guard center.hasKey else {
             note = center.keyWords(casual: true)
             keyWords = note
             replyDone = Date()
             return
         }
-        begin(words, spoken: spoken)
+        begin(words, spoken: spoken, gate: gate)
     }
+
+    // MARK: Without a model
+
+    /// The window in front, where it may be worked in: not while the screen is locked, a password is being
+    /// typed, or what is in front is something the hands keep away from.
+    private func reflexTarget() -> GhostTarget? {
+        guard !world.isLocked, !world.isTypingSecret, let target = ghostFinder?.front(), !target.isTypingSecret,
+              !AssistantHands.guarded.union(center.hiddenIDs).contains(target.bundleID), target.obstacle() == nil else { return nil }
+        return target
+    }
+
+    /// Does it, where it can be done; false sends the words to the model after all.
+    private func react(_ reflex: LiveReflex, to words: String, spoken: Bool) -> Bool {
+        let began = Date()
+        func shown(_ line: String, problem: String? = nil) {
+            said = words
+            raw = ""
+            reply = problem == nil ? line : ""
+            note = problem
+            question = nil
+            activity = ""
+            takenOverBy = nil
+            phase = .idle
+            replyDone = Date()
+            lastWords = Date()
+            strangers = 0
+            stats.turns += 1
+            stats.reflexes += 1
+            history.append(AssistantPrompt.LiveExchange(words: words, reply: problem ?? line, did: "모델 없이 맥에서 바로 함", cut: "", at: began))
+            if history.count > 12 { history.removeFirst(history.count - 12) }
+            var timing = LiveTiming(id: turnID, at: began, model: "맥", spoken: spoken)
+            timing.reflex = true
+            timing.heardFor = waitedToHear
+            timing.actions = 1
+            timing.firstAction = Date().timeIntervalSince(began)
+            timing.total = timing.firstAction ?? 0
+            waitedToHear = nil
+            waitedForJudge = nil
+            keepTiming(timing)
+            trace?("live: done without a model")
+            changed?()
+        }
+        switch reflex {
+        case .key(let code, let flags, let did):
+            guard let target = reflexTarget() else { return false }
+            let held = CGEventFlags(rawValue: flags)
+            guard target.key(code: code, down: true, flags: held) == nil else { return false }
+            _ = target.key(code: code, down: false, flags: held)
+            target.leave()
+            turnID += 1
+            shown(did)
+        case .scroll(let pages, let did):
+            guard let target = reflexTarget(), let frame = target.frame else { return false }
+            // Where the pointer is, when it is over that window: that is the part the user is looking at.
+            let spot = frame.contains(world.mouse) ? world.mouse : CGPoint(x: frame.midX, y: frame.midY)
+            guard target.scroll(at: spot, down: pages * Double(frame.height), right: 0) == nil else { return false }
+            target.leave()
+            turnID += 1
+            shown(did)
+        case .open(let name):
+            turnID += 1
+            let id = turnID
+            said = words
+            reply = ""
+            raw = ""
+            note = nil
+            question = nil
+            activity = "\(name) 여는 중"
+            phase = .working
+            replyDone = .distantFuture
+            let old = turn
+            turn = Task { [weak self] in
+                await old?.value
+                guard let self, self.turnID == id else { return }
+                let done = await self.opener(name, nil, false)
+                guard self.turnID == id else { return }
+                self.turn = nil
+                if Task.isCancelled {
+                    // "멈춰" while it was opening.
+                    self.activity = ""
+                    self.phase = .idle
+                    self.note = self.stopNote.flatMap { $0.isEmpty ? nil : $0 }
+                    self.stopNote = nil
+                    self.replyDone = Date()
+                    return
+                }
+                shown(reflex.did, problem: done.ok ? nil : "\(name) 열지 못했어")
+            }
+        }
+        return true
+    }
+
+    private func keepTiming(_ timing: LiveTiming) {
+        timings.append(timing)
+        if timings.count > 12 { timings.removeFirst(timings.count - 12) }
+    }
+
+    /// The numbers the tab shows are thrown away.
+    func clearTimings() { timings = [] }
 
     /// The stop button, Esc, or "멈춰".
     func stop(_ words: String = "멈췄어") {
@@ -409,6 +571,11 @@ final class LiveTalk {
     /// Ends the turn at hand: the request, the hands, a question that waits.
     private func halt() {
         turn?.cancel()
+        // Whatever waited at a gate is not going to pass it.
+        if let held = gate {
+            gate = nil
+            held.gate.settle(false)
+        }
         hands?.releaseAll("halt")
         if let pending {
             self.pending = nil
@@ -416,7 +583,7 @@ final class LiveTalk {
         }
     }
 
-    private func begin(_ words: String, spoken: Bool) {
+    private func begin(_ words: String, spoken: Bool, gate: LiveGate? = nil) {
         let old = turn
         var cut: String?
         if old != nil, isBusy {
@@ -428,6 +595,7 @@ final class LiveTalk {
         }
         turnID += 1
         let id = turnID
+        self.gate = gate.map { (id, $0) }
         said = words
         reply = ""
         raw = ""
@@ -437,6 +605,7 @@ final class LiveTalk {
         takenOverBy = nil
         phase = .thinking
         replyDone = .distantFuture
+        warmUp()
         let loud = spoken && soundsNow
         turn = Task { [weak self] in
             // The turn before has let go of everything before this one looks at the screen.
@@ -452,6 +621,13 @@ final class LiveTalk {
         let began = Date()
         stopNote = nil
         stats.turns += 1
+        var timing = LiveTiming(id: id, at: began, model: speed.model.word, spoken: spoken)
+        timing.heardFor = waitedToHear
+        timing.judged = waitedForJudge
+        timing.early = early?.id == id
+        waitedToHear = nil
+        waitedForJudge = nil
+        clocking = timing
         // From the first word on: by the time the hands start, it is known whether the user's own are still busy.
         world.watchTouches(true)
         defer { world.watchTouches(false) }
@@ -480,9 +656,11 @@ final class LiveTalk {
         self.hands = hands
         var firstPost: Date?
         hands.onPost = { if firstPost == nil { firstPost = Date() } }
+        // An app opened or a menu picked is something done too, though no input was posted for it.
+        var firstDone: Date? { (opened.turn == id && opened.count > 0) || (picked.turn == id && picked.count > 0) ? doneAt : nil }
         var answer = "", problem: String?
         do {
-            answer = try await converse(words, spoken: spoken, loud: loud, cut: cut, hands: hands)
+            answer = try await converse(words, spoken: spoken, loud: loud, cut: cut, hands: hands, id: id)
         } catch {
             if let stopNote { problem = stopNote }
             else if Task.isCancelled || error is CancellationError { problem = "" }
@@ -499,6 +677,17 @@ final class LiveTalk {
         if self.ghost === ghost { self.ghost = nil }
         let opens = opened.turn == id ? opened.count : 0, menus = picked.turn == id ? picked.count : 0
         let acted = hands.stats.actions > 0 || opens > 0 || menus > 0
+        let gone = dismissed?.id == id
+        if gate?.id == id { gate = nil }
+        if var timing = clocking, timing.id == id {
+            clocking = nil
+            timing.settled = hands.stats.settled
+            timing.actions = hands.stats.actions + opens + menus
+            timing.firstAction = (firstPost ?? firstDone).map { $0.timeIntervalSince(began) }
+            timing.total = Date().timeIntervalSince(began)
+            // A turn that was thrown away is not one of the turns the numbers are about.
+            if !gone, timing.requests > 0 { keepTiming(timing) }
+        }
         if hands.stats.actions > 0 {
             stats.actions += hands.stats.actions
             stats.firstAction = firstPost.map { $0.timeIntervalSince(began) }
@@ -516,13 +705,15 @@ final class LiveTalk {
         question = nil
         activity = ""
         takenOverBy = nil
-        let silent = answer.trimmingCharacters(in: .whitespacesAndNewlines) == "∅" || (answer.isEmpty && problem == nil && !acted)
+        let silent = gone || answer.trimmingCharacters(in: .whitespacesAndNewlines) == "∅" || (answer.isEmpty && problem == nil && !acted)
         if silent {
             // Not meant for the bar: nothing is shown and nothing is remembered.
             reply = ""
             said = ""
             trace?("live: not addressed")
-            if spoken {
+            let counts = dismissed.map { $0.id != id || $0.counts } ?? true
+            if gone { dismissed = nil }
+            if spoken, counts {
                 strangers += 1
                 if strangers >= Self.strangersAllowed, !nameOnly {
                     nameOnly = true
@@ -579,9 +770,51 @@ final class LiveTalk {
         var allowed = false
         /// The models this answer's model may pass the turn up to.
         var above: [AssistantModel] = []
+        /// The answer asked to end the turn here (`finish`), and with what words.
+        var finish: (id: String, say: String)?
+        /// When the first sign of the answer arrived.
+        var firstSign: Date?
     }
 
-    private func converse(_ words: String, spoken: Bool, loud: Bool, cut: String?, hands: AssistantHands) async throws -> String {
+    /// When an app was last opened or a menu picked by the turn at hand.
+    @ObservationIgnored private var doneAt: Date?
+
+    /// The turn at hand may show and do things: its words are known to be the bar's, and heard right.
+    private func passes(_ id: Int) async -> Bool {
+        guard let held = gate, held.id == id else { return true }
+        return await held.gate.wait()
+    }
+
+    /// The gate of a turn opens: what was held back is shown.
+    private func open(_ gate: LiveGate, of id: Int) {
+        gate.settle(true)
+        guard turnID == id else { return }
+        if self.gate?.id == id { self.gate = nil }
+        let shown = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !shown.isEmpty, !shown.hasPrefix("∅") { reply = shown }
+    }
+
+    /// The words of a turn were not the bar's, or not what was said: it ends, and leaves nothing behind. A
+    /// request that had already left is charged for what was sent.
+    private func dismiss(_ gate: LiveGate, of id: Int, counts: Bool) {
+        gate.settle(false)
+        guard turnID == id, isBusy else { return }
+        dismissed = (id, counts)
+        if let cost = firstInputCost, clocking?.id == id {
+            stats.dollars += cost
+            center.charge(cost, help: true)
+        }
+        trace?("live: a turn was thrown away before it did anything")
+        stopNote = ""
+        halt()
+        // Whatever follows is not cutting anything off.
+        phase = .idle
+        said = ""
+        reply = ""
+        activity = ""
+    }
+
+    private func converse(_ words: String, spoken: Bool, loud: Bool, cut: String?, hands: AssistantHands, id: Int) async throws -> String {
         let key = center.key()
         guard !key.isEmpty else { throw Problem.noKey }
         let world = stage
@@ -633,16 +866,29 @@ final class LiveTalk {
         let options = handsOptions ?? AssistantHands.Options.current
         var retried = false, recovered = false
         var rounds = 0
+        // The conversation kept on the API's side: the answer to carry on from, and how much of it is there already.
+        var keeps = threads && !threadsBroken, keptAfter: String?, keptCount = 0
+        if let since = clocking?.at { clocking?.prepared = Date().timeIntervalSince(since) }
         while rounds < Self.mostRounds {
             rounds += 1
             try Task.checkCancellation()
             if phase != .working { phase = .thinking }
             // "결과 확인 중" is over once the picture is taken: from here the model is deciding.
             if rounds > 1, takenOverBy == nil { activity = "다음 할 일 정하는 중" }
-            let call = AssistantAPI.Call(apiKey: key, model: setup.model, effort: setup.effort, system: AssistantPrompt.liveSystem(memory: memory, speed: setup, ownCursor: ghost != nil),
+            var call = AssistantAPI.Call(apiKey: key, model: setup.model, effort: setup.effort, system: AssistantPrompt.liveSystem(memory: memory, speed: setup, ownCursor: ghost != nil),
                                          messages: messages, tools: AssistantPrompt.liveTools(speed: setup, zoom: options.zooms, displays: all.count, ownCursor: ghost != nil),
                                          maxTokens: 6000, thinking: setup.thinking, fallback: setup.fallback)
-            trace?("live asks \(setup.model.word) · \(messages.count) messages")
+            call.fast = fastOutput && !fastBroken && setup.model.hasFastMode
+            if keeps {
+                if let keptAfter {
+                    call.thread = .carryOn(after: keptAfter)
+                    call.messages = Array(messages[keptCount...])
+                    clocking?.kept = true
+                } else {
+                    call.thread = .create
+                }
+            }
+            trace?("live asks \(setup.model.word) · \(call.messages.count) of \(messages.count) messages\(call.thread == nil ? "" : " · kept")\(call.fast ? " · fast" : "")")
             let round = Round()
             round.above = setup.above
             let (stream, feed) = AsyncStream<AssistantMessage.ToolCall>.makeStream()
@@ -650,14 +896,21 @@ final class LiveTalk {
             let runner = Task { @MainActor [weak self] in
                 for await call in stream {
                     guard let self, round.stop == nil, !Task.isCancelled else { continue }
+                    // Nothing is done before the words are known to be the bar's, and heard right.
+                    guard await self.passes(id), !Task.isCancelled else { continue }
                     await self.carryOut(call, round: round, hands: hands, handsOff: handsOff, shownOnly: shownOnly)
                 }
             }
             freshText = true
             let reply: AssistantMessage
+            let asked = Date()
             do {
                 reply = try await withTaskCancellationHandler {
-                    try await ask(call, { [weak self] event in self?.show(event) }, { call in
+                    try await ask(call, { [weak self] event in
+                        if round.firstSign == nil { round.firstSign = Date() }
+                        self?.show(event)
+                    }, { call in
+                        if round.firstSign == nil { round.firstSign = Date() }
                         round.handed.insert(call.id)
                         feed.yield(call)
                     })
@@ -671,6 +924,27 @@ final class LiveTalk {
                 feed.finish()
                 await runner.value
                 if let stop = round.stop { throw stop }
+                if !Task.isCancelled, round.seen == 0 {
+                    // The API would not keep the conversation, or not write faster: the same request without
+                    // that, and not asked for again. (A kept conversation that has merely run out is normal.)
+                    if let trouble = error as? AssistantAPI.ThreadTrouble, call.thread != nil {
+                        trace?("live: the conversation could not be kept (\(trouble.code)); sending all of it")
+                        if !trouble.isExpiry { threadsBroken = true }
+                        keeps = false
+                        keptAfter = nil
+                        rounds -= 1
+                        continue
+                    }
+                    if call.fast, case ClaudeError.http(let status, _, _, _) = error, status == 400 || status == 403 || status == 429 {
+                        trace?("live: faster writing was refused (\(status)); at the usual speed from here")
+                        fastBroken = true
+                        rounds -= 1
+                        continue
+                    }
+                }
+                // Whatever went wrong: what follows in this turn is sent whole.
+                keeps = false
+                keptAfter = nil
                 guard !Task.isCancelled, AssistantHands.isPassing(error) else { throw error }
                 stats.requests += 1
                 if round.seen == 0, !retried {
@@ -695,11 +969,26 @@ final class LiveTalk {
                 messages[messages.count - 1]["content"] = tail
                 continue
             }
+            let answered = Date(), sign = round.firstSign ?? answered
             await withTaskCancellationHandler { await runner.value } onCancel: { runner.cancel() }
             stats.requests += 1
-            let cost = reply.usage.dollars(setup.model)
+            let cost = reply.usage.dollars(setup.model) * (call.fast ? 2 : 1)
             stats.dollars += cost
             center.charge(cost, help: true)
+            if rounds == 1 {
+                var input = reply.usage
+                input.output = 0
+                firstInputCost = input.dollars(setup.model) * (call.fast ? 2 : 1)
+            }
+            if clocking?.id == id {
+                clocking?.requests += 1
+                clocking?.waited += sign.timeIntervalSince(asked)
+                if clocking?.firstWait == nil { clocking?.firstWait = sign.timeIntervalSince(asked) }
+                clocking?.wrote += answered.timeIntervalSince(sign)
+                clocking?.cached += reply.usage.cacheRead
+                clocking?.fresh += reply.usage.input + reply.usage.cacheWrite
+            }
+            trace?(String(format: "live answer: first sign after %.3f s, whole after %.3f s", sign.timeIntervalSince(asked), answered.timeIntervalSince(asked)))
             if let stop = round.stop { throw stop }
             try Task.checkCancellation()
 
@@ -709,9 +998,40 @@ final class LiveTalk {
             let content = reply.replay
             guard !content.isEmpty else { throw ClaudeError.empty(stopReason: reply.stopReason) }
             messages.append(["role": "assistant", "content": content])
+            // From here the API has this much of the conversation (where it keeps it at all).
+            if keeps, let answer = reply.id, reply.stopReason != "pause_turn" {
+                keptAfter = answer
+                keptCount = messages.count
+            } else {
+                keeps = false
+                keptAfter = nil
+            }
             if calls.isEmpty {
                 if reply.stopReason == "pause_turn" { continue }
+                guard await passes(id) else { throw CancellationError() }
                 return reply.text
+            }
+            // The answer ended with `finish`: when everything before it was carried out and the screen shows
+            // that something happened, the turn is over here — no picture, no second request.
+            if let finish = round.finish {
+                var why: String?
+                if calls.last?.id != finish.id {
+                    why = "finish가 그 답의 맨 마지막이 아니어서 끝내지 않음"
+                } else if handsOff != nil || round.failed {
+                    why = "앞의 동작 가운데 실행되지 않은 것이 있어서 끝내지 않음. 결과와 사진을 보고 이어서 할 것"
+                } else if round.seen == 0 {
+                    why = "이 답에 실행된 동작이 없어서 finish로 끝낼 것이 없음. 동작 없이 답할 때는 글로만 답할 것"
+                } else if try await !hands.showsChange() {
+                    why = "동작 뒤에 화면이 전혀 달라지지 않아서 끝내지 않음. 사진에서 동작이 먹혔는지 확인할 것"
+                }
+                guard let why else {
+                    stats.oneShots += 1
+                    if clocking?.id == id { clocking?.oneShot = true }
+                    trace?("live: ended on the last action, without another request")
+                    return finish.say.isEmpty ? reply.text : finish.say
+                }
+                trace?("live: finish not honoured")
+                round.results[finish.id] = ["type": "tool_result", "tool_use_id": finish.id, "is_error": true, "content": why]
             }
             var results: [[String: Any]] = calls.map { call in
                 round.results[call.id] ?? ["type": "tool_result", "tool_use_id": call.id, "is_error": true, "content": "Not executed."]
@@ -724,6 +1044,9 @@ final class LiveTalk {
             }
             messages.append(["role": "user", "content": results])
             if let next = round.next, next != setup.model {
+                // Another model: what the API kept was this one's conversation.
+                keeps = false
+                keptAfter = nil
                 setup = LiveSpeed.speed(of: next)
                 takenOverBy = next
                 activity = "\(next.title)에게 넘기는 중"
@@ -796,6 +1119,8 @@ final class LiveTalk {
             guard !Task.isCancelled else { return refuse("Stopped.") }
             guard done.ok else { return refuse(done.words) }
             opened = opened.turn == turnID ? (turnID, opened.count + 1) : (turnID, 1)
+            doneAt = doneAt.flatMap { opened.count > 1 ? $0 : nil } ?? Date()
+            hands.expecting(0.8)
             // With its own cursor: the window that was opened is where the work goes on. A cold start may take a
             // moment before there is a window at all.
             if let ghost, !ghost.usesScreen, let pid = done.pid {
@@ -831,6 +1156,8 @@ final class LiveTalk {
             activity = "메뉴에서 고르는 중"
             if let why = ghost.menu(path) { return refuse(why) }
             picked = picked.turn == turnID ? (turnID, picked.count + 1) : (turnID, 1)
+            if opened.turn != turnID, picked.count == 1 { doneAt = Date() }
+            hands.expecting(0.4)
             result["content"] = [["type": "text", "text": "메뉴 \(path.joined(separator: " → ")) 고름"]] as [[String: Any]]
             round.seen += 1
             round.lastAction = call
@@ -889,6 +1216,10 @@ final class LiveTalk {
             }
             guard !Task.isCancelled else { return }
             say(words)
+        case "finish":
+            // Whether the turn ends here is decided when the whole answer is in (see `converse`).
+            round.finish = (call.id, text("say"))
+            say("끝냄")
         case "hand_over":
             guard let next = AssistantModel(word: text("to")), round.above.contains(next) else { return refuse("넘길 수 없는 모델") }
             round.next = next
@@ -926,10 +1257,13 @@ final class LiveTalk {
                 raw = ""
             }
             raw += piece
+            // Nothing shows before the words are known to be the bar's.
+            if let gate, gate.id == turnID, gate.gate.verdict == nil { return }
             // "∅" means the words were not for the bar: it never shows.
             let shown = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             reply = shown.hasPrefix("∅") ? "" : shown
         case .began(let kind, let name):
+            if let gate, gate.id == turnID, gate.gate.verdict == nil { return }
             if kind == "server_tool_use" { activity = name == "web_fetch" ? "페이지 읽는 중" : "웹에서 찾는 중" }
         case .called:
             break
@@ -976,6 +1310,11 @@ final class LiveTalk {
         cutRoom = nil
         separatesNow = false
         macPart = nil
+        closingAt = nil
+        if let early {
+            self.early = nil
+            dismiss(early.gate, of: early.id, counts: false)
+        }
         syncSound()
     }
 
@@ -1056,30 +1395,87 @@ final class LiveTalk {
         case .began:
             heard = ""
             macPart = nil
+            closingAt = nil
+            warmUp()
             if phase == .idle { phase = .hearing } else if isBusy { hearingOver = true }
         case .draft(let text):
             heard = text
+            // The words are still changing: what was sent ahead was not what was said.
+            if let early, VoiceWords.plain(text) != early.plain { abandonEarly() }
             // "멈춰" does not wait for the pause after it.
-            if isBusy, VoiceWords.isStop(text) { stop("멈췄어") }
+            if isBusy, early == nil, VoiceWords.isStop(text) { stop("멈췄어") }
+        case .closing(let text, let part, let after):
+            closingAt = (Date(), after)
+            sendEarly(text, mac: part)
+        case .resumed:
+            closingAt = nil
+            abandonEarly()
         case .said(let text):
             heard = ""
             if phase == .hearing { phase = .idle }
             hearingOver = false
             let part = macPart
             macPart = nil
+            // From the last sound to here: the pause that ended it, and the transcriber's last word.
+            waitedToHear = closingAt.map { $0.after + Date().timeIntervalSince($0.at) }
+            closingAt = nil
             trace?("live: heard \(text.count) characters" + (part.map { ", \(Int($0 * 100))% of the sound the Mac's own" } ?? ""))
+            if let early {
+                // The turn that left at the pause: it goes on if these are the words it left with.
+                self.early = nil
+                if early.id == turnID, isBusy, VoiceWords.plain(text) == early.plain, (part ?? 0) < Self.macsPart {
+                    said = text
+                    if clocking?.id == early.id { clocking?.heardFor = waitedToHear }
+                    waitedToHear = nil
+                    trace?("live: the words sent ahead were the words said")
+                    return open(early.gate, of: early.id)
+                }
+                stats.earlyLost += 1
+                dismiss(early.gate, of: early.id, counts: false)
+            }
             receive(text, mac: part)
         case .mac(let part):
             macPart = part
         case .dropped:
             heard = ""
             macPart = nil
+            closingAt = nil
+            abandonEarly()
             hearingOver = false
             if phase == .hearing { phase = .idle }
         case .failed(let words):
             mic = .failed(words)
             if phase == .hearing { phase = .idle }
         }
+    }
+
+    /// The pause after the words has passed, and the transcriber is having its last word on them (a few tenths
+    /// of a second, sometimes a whole one). Where the words as they stand would go straight to the model anyway,
+    /// they go now: the picture is taken and the request leaves, and what comes back waits at a gate until
+    /// `said` brings the same words. If it brings others, that turn is thrown away and the right one begins.
+    private func sendEarly(_ text: String, mac part: Float?) {
+        guard sendsEarly, early == nil, !isBusy, pending == nil, phase == .hearing || phase == .idle, center.hasKey else { return }
+        let plain = VoiceWords.plain(text)
+        guard plain.count >= 4, !VoiceWords.isNoise(text), !VoiceWords.isStop(text), VoiceWords.verdict(text) == .other else { return }
+        // Only what `receive` would take as it is: no Mac's sound in it, no room that has been talking to itself.
+        guard (part ?? 0) < Self.macsPart else { return }
+        guard VoiceWords.calls(text) || !(nameOnly || (loudMode != .all && !separatesNow && soundsNow)) else { return }
+        // What is done without a model waits for the last word: it is done in no time anyway.
+        guard !(reflexes && LiveReflex.match(text, knows: knowsApp) != nil) else { return }
+        let gate = LiveGate(), before = turnID
+        take(text, spoken: true, gate: gate)
+        guard turnID != before else { return }
+        early = (turnID, plain, gate)
+        stats.early += 1
+        trace?("live: sent ahead of the transcriber's last word")
+    }
+
+    /// The speaker went on, or it came to nothing: what was sent ahead is thrown away.
+    private func abandonEarly() {
+        guard let early else { return }
+        self.early = nil
+        stats.earlyLost += 1
+        dismiss(early.gate, of: early.id, counts: false)
     }
 
     /// A spoken utterance. What is plainly for the bar goes through at once (its name, "stop" while it works, yes
@@ -1110,6 +1506,12 @@ final class LiveTalk {
         let mixed = (part ?? 0) >= Self.macsPart
         let guarded = nameOnly || (loudMode != .all && !separatesNow && soundsNow)
         guard guarded || isBusy || mixed else { return take(text, spoken: true) }
+        // A plain request while a task is under way, with none of the Mac's sound in it and in a room where
+        // nobody else has been talking: the user is correcting the bar. Nobody needs to be asked.
+        if isBusy, !mixed, !guarded, VoiceWords.isRequest(text) {
+            stats.unjudged += 1
+            return take(text, spoken: true)
+        }
         // The Mac's sound was in it: the words may be the video's. A quick judge reads them, conversation or not;
         // when it cannot be asked, the louder side wins.
         if mixed, !guarded { return weigh(text, otherwise: (part ?? 0) < Self.macsLikely && !isBusy, mixed: true) }
@@ -1119,16 +1521,39 @@ final class LiveTalk {
     }
 
     /// `otherwise` is what happens to the words when nobody can be asked: what used to happen to them anyway.
+    ///
+    /// With nothing under way and words that read as a request, the turn begins at once and is held at a gate
+    /// until the judge has spoken: the judge is the quicker of the two, so its question costs no time. While a
+    /// task is under way the judge is waited for — the task must not be cut off for somebody else's words.
     private func weigh(_ text: String, otherwise: Bool, mixed: Bool = false) {
-        weighing?.cancel()
-        let task = said, busy = isBusy
+        let task = said, busy = isBusy, began = Date()
+        stats.judged += 1
         trace?("live: weighing words that were not plainly for the bar")
+        if !busy, pending == nil, center.hasKey, VoiceWords.isRequest(text), !(reflexes && LiveReflex.match(text, knows: knowsApp) != nil) {
+            let gate = LiveGate(), before = turnID
+            take(text, spoken: true, gate: gate)
+            if turnID != before {
+                let id = turnID
+                Task { [weak self] in
+                    guard let self else { return }
+                    let mine = await self.ruled(text, task: task, busy: false, otherwise: otherwise, mixed: mixed)
+                    self.trace?("live: weighed meanwhile — \(mine ? "for the bar" : "not for the bar")")
+                    if self.clocking?.id == id { self.clocking?.judged = Date().timeIntervalSince(began) }
+                    mine ? self.open(gate, of: id) : self.dismiss(gate, of: id, counts: true)
+                }
+                return
+            }
+        }
+        weighing?.cancel()
         weighing = Task { [weak self] in
             guard let self else { return }
             let mine = await self.ruled(text, task: task, busy: busy, otherwise: otherwise, mixed: mixed)
             guard !Task.isCancelled, self.isAwake else { return }
             self.trace?("live: weighed — \(mine ? "for the bar" : "not for the bar")")
-            if mine { self.take(text, spoken: true) }
+            if mine {
+                self.waitedForJudge = Date().timeIntervalSince(began)
+                self.take(text, spoken: true)
+            }
         }
     }
 
@@ -1152,8 +1577,9 @@ final class LiveTalk {
                                                  + "방금 들린 말: " + String(words.prefix(300))]],
                                      maxTokens: 16, caches: false, thinking: fast.thinking, fallback: fast.fallback)
         let work = Task { try await AssistantAPI.send(call) }
+        // Longer than this and the answer is not worth waiting for: the words go the way they used to.
         let limit = Task {
-            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
             work.cancel()
         }
         defer { limit.cancel() }
@@ -1168,6 +1594,31 @@ final class LiveTalk {
     // MARK: Debug
 
     /// The bar in one of its states, on made-up words: for pictures of it.
+    /// Made-up numbers for a picture of the tab.
+    func debugTimings() {
+        guard AssistantCenter.scratch else { return }
+        func made(_ id: Int, _ model: String, first: Double?, waited: Double, wrote: Double, total: Double, act: Double?, requests: Int, change: (inout LiveTiming) -> Void = { _ in }) -> LiveTiming {
+            var timing = LiveTiming(id: id, at: Date(), model: model, spoken: true)
+            timing.requests = requests
+            timing.firstWait = first
+            timing.waited = waited
+            timing.wrote = wrote
+            timing.total = total
+            timing.firstAction = act
+            timing.actions = act == nil ? 0 : 2
+            timing.heardFor = requests == 0 ? nil : 0.6
+            change(&timing)
+            return timing
+        }
+        timings = [
+            made(1, "Sonnet", first: 1.1, waited: 2.3, wrote: 1.6, total: 5.2, act: 1.6, requests: 2) { $0.settled = 0.4 },
+            made(2, "Sonnet", first: 0.9, waited: 0.9, wrote: 0.7, total: 2.1, act: 1.3, requests: 1) { $0.oneShot = true; $0.early = true; $0.settled = 0.2 },
+            made(3, "맥", first: nil, waited: 0, wrote: 0, total: 0.02, act: 0.02, requests: 0) { $0.reflex = true },
+            made(4, "Sonnet", first: 1.3, waited: 1.3, wrote: 0.5, total: 2.4, act: nil, requests: 1) { $0.judged = 0.5 },
+        ]
+        changed?()
+    }
+
     func debugShow(_ name: String) {
         guard AssistantCenter.scratch else { return }
         if name == "asleep" { return }
@@ -1215,6 +1666,7 @@ final class LiveTalk {
     /// The bar was clicked: it takes the keyboard for a line.
     func startTyping() {
         if !isAwake { wake() }
+        warmUp()
         isTyping = true
         focusRequests += 1
         changed?()

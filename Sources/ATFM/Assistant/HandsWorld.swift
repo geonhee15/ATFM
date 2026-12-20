@@ -84,6 +84,8 @@ protocol HandsWorld: AnyObject {
     var obstacle: GhostObstacle? { get }
     /// Why what was just posted could not be done. Asked once: the next call says nil.
     func takeTrouble() -> String?
+    /// How what was just posted was done, where the model should know. Asked once.
+    func takeNote() -> String?
     /// What the pictures show, where that is not simply the screen.
     var pictureNote: String? { get }
 }
@@ -94,6 +96,7 @@ extension HandsWorld {
     func watchTouches(_ on: Bool) {}
     var obstacle: GhostObstacle? { nil }
     func takeTrouble() -> String? { nil }
+    func takeNote() -> String? { nil }
     var pictureNote: String? { nil }
 }
 

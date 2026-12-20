@@ -7,6 +7,8 @@ struct AssistantMessage {
     var refusalCategory: String?
     /// The model that wrote it (another one than asked for when the API fell back).
     var model: String?
+    /// The API's name for this answer: what a conversation kept on its side is carried on from.
+    var id: String?
     var usage = AssistantUsage()
 
     struct ToolCall {
@@ -103,6 +105,7 @@ struct AssistantStream {
         case "message_start":
             guard let start = object["message"] as? [String: Any] else { return nil }
             message.model = start["model"] as? String
+            message.id = start["id"] as? String
             take(usage: start["usage"])
         case "content_block_start":
             guard let index = object["index"] as? Int, let block = object["content_block"] as? [String: Any] else { return nil }
@@ -202,6 +205,30 @@ enum AssistantAPI {
         /// False: a request this model's filter declines is not handed to another one. (A request with
         /// "between_tools" cannot be: only Sonnet 5.5 takes that setting.)
         var fallback = true
+        /// The conversation is kept on the API's side, so that each request carries only what is new.
+        var thread: Thread?
+        /// Opus only: its answer is written out faster, at twice the price.
+        var fast = false
+    }
+
+    /// A conversation the API keeps for a while (a beta): the first request of one sends everything and says
+    /// "create"; the ones after it name the answer they follow and send only what came since — no instructions,
+    /// no tools, and none of the pictures that went before. What the server keeps it may also lose: a request
+    /// that cannot be carried on says so, and the whole conversation is sent again (`ThreadTrouble`).
+    enum Thread: Equatable {
+        case create
+        case carryOn(after: String)
+
+        static let beta = "message-threads-2026-08-12"
+    }
+
+    /// A request that was to carry a kept conversation on, or begin one, was turned down as such.
+    struct ThreadTrouble: Error {
+        /// The API's word for it, where it gave one ("thread_not_found" when what it kept is gone).
+        var code: String
+        var underlying: Error
+        /// What the server kept ran out: nothing is wrong with keeping conversations there.
+        var isExpiry: Bool { code == "thread_not_found" }
     }
 
     static func body(_ call: Call) -> [String: Any] {
@@ -212,15 +239,34 @@ enum AssistantAPI {
         var body: [String: Any] = [
             "model": call.model.rawValue, "max_tokens": call.maxTokens, "stream": true,
             "thinking": call.thinking ?? ["type": "adaptive"], "output_config": output,
-            "system": [system], "messages": call.messages,
+            "messages": call.messages,
         ]
         // A request one model's safety filter declines is handed to another within the same call.
         if call.model.hasFallback, call.fallback { body["fallbacks"] = "default" }
-        if !call.tools.isEmpty {
-            body["tools"] = call.tools
-            if call.caches { body["cache_control"] = ["type": "ephemeral"] }      // a conversation: cache up to its end
+        if call.fast, call.model.hasFastMode { body["speed"] = "fast" }
+        // A conversation: cache up to its end. (In a kept conversation every request says the same here.)
+        if !call.tools.isEmpty, call.caches { body["cache_control"] = ["type": "ephemeral"] }
+        switch call.thread {
+        case .carryOn(let id):
+            // The instructions and the tools are on the server already; sending them again is an error.
+            body["thread"] = ["type": "continue", "previous_message_id": id]
+            return body
+        case .create:
+            body["thread"] = ["type": "create"]
+        case nil:
+            break
         }
+        body["system"] = [system]
+        if !call.tools.isEmpty { body["tools"] = call.tools }
         return body
+    }
+
+    /// The betas a request asks for, in one fixed order: a kept conversation has to name the same ones every time.
+    static func betas(_ call: Call) -> [String] {
+        var betas: [String] = []
+        if call.thread != nil { betas.append(Thread.beta) }
+        if call.model.hasFallback, call.fallback { betas.append(ClaudeAPI.fallbackBeta) }
+        return betas
     }
 
     static func urlRequest(_ call: Call) throws -> URLRequest {
@@ -229,9 +275,23 @@ enum AssistantAPI {
         http.setValue("application/json", forHTTPHeaderField: "Content-Type")
         http.setValue(call.apiKey, forHTTPHeaderField: "x-api-key")
         http.setValue(ClaudeAPI.version, forHTTPHeaderField: "anthropic-version")
-        if call.model.hasFallback, call.fallback { http.setValue(ClaudeAPI.fallbackBeta, forHTTPHeaderField: "anthropic-beta") }
+        let betas = betas(call)
+        if !betas.isEmpty { http.setValue(betas.joined(separator: ","), forHTTPHeaderField: "anthropic-beta") }
         http.httpBody = try JSONSerialization.data(withJSONObject: body(call))
         return http
+    }
+
+    /// What a request that carried a kept conversation was turned down for, if it was turned down as that: the
+    /// API's own code where it gives one, and otherwise any plain "no" to the request itself (a conversation that
+    /// cannot be kept there at all looks like nothing else).
+    static func threadTrouble(status: Int, body: String, call: Call) -> String? {
+        guard call.thread != nil, [400, 404, 409, 422].contains(status) else { return nil }
+        let error = ((try? JSONSerialization.jsonObject(with: Data(body.utf8))) as? [String: Any])?["error"] as? [String: Any]
+        if let code = (error?["details"] as? [String: Any])?["error_code"] as? String, code.hasPrefix("thread") { return code }
+        let message = (error?["message"] as? String ?? "").lowercased()
+        if message.contains("thread") { return "thread" }
+        // A request that is wrong in itself would be wrong without the conversation too: sent once more that way, it says so.
+        return status == 404 ? "thread_not_found" : "request"
     }
 
     @MainActor
@@ -245,7 +305,9 @@ enum AssistantAPI {
                 raw += line
                 if raw.count > 16_000 { break }
             }
-            throw ClaudeAPI.failure(status: http.statusCode, body: raw, retryAfter: http.value(forHTTPHeaderField: "retry-after").flatMap(Double.init))
+            let failure = ClaudeAPI.failure(status: http.statusCode, body: raw, retryAfter: http.value(forHTTPHeaderField: "retry-after").flatMap(Double.init))
+            if let code = threadTrouble(status: http.statusCode, body: raw, call: call) { throw ThreadTrouble(code: code, underlying: failure) }
+            throw failure
         }
         var stream = AssistantStream()
         for try await line in bytes.lines {
