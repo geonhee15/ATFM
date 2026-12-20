@@ -66,6 +66,8 @@ final class GhostWorld: HandsWorld {
     var refusal: (String) -> String? = { _ in nil }
     /// Where the drawn cursor goes and whether it just pressed; nil when there is nothing to show.
     var onCursor: (@MainActor (CGPoint?, Bool) -> Void)?
+    /// The user's keys are going somewhere of ATFM's own right now (the bar's text field), not to the window.
+    var keysElsewhere: () -> Bool = { false }
     var trace: ((String) -> Void)?
 
     init(base: HandsWorld, finder: GhostFinder) {
@@ -82,6 +84,14 @@ final class GhostWorld: HandsWorld {
     @discardableResult
     func bind(pid: pid_t) -> Bool {
         guard !usesScreen, let found = finder.target(pid: pid), refusal(found.bundleID) == nil else { return false }
+        adopt(found, at: nil)
+        return true
+    }
+
+    /// The window in front, as it is now: where a routine goes on that no action has given a window yet.
+    @discardableResult
+    func bindFront() -> Bool {
+        guard !usesScreen, target == nil, let found = finder.front(), refusal(found.bundleID) == nil else { return false }
         adopt(found, at: nil)
         return true
     }
@@ -185,9 +195,11 @@ final class GhostWorld: HandsWorld {
             weighed = touch
             // The user's own key or click in the very window the work is in: that is taking over. Whatever they
             // do anywhere else is theirs to do, and moving the pointer across the window is nothing.
+            // (What they type into the bar itself, and a click on the bar, are words for the bar: the window
+            // under it has not been touched.)
             switch base.touchKind {
-            case .key? where target.hasUserFocus: theirs = touch
-            case .click? where onTarget(base.mouse): theirs = touch
+            case .key? where target.hasUserFocus && !keysElsewhere(): theirs = touch
+            case .click? where onTarget(base.mouse) && !base.isOwn(base.mouse): theirs = touch
             default: break
             }
         }

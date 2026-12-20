@@ -230,6 +230,7 @@ extension Probe {
                     + (CGEventFlags(rawValue: flags).contains(.maskShift) ? "s" : "")
                 case .scroll(let pages, _): return "scroll \(pages)"
                 case .open(let name): return "open \(name)"
+                case .visit(let url, _): return "visit \(url)"
                 case nil: return "-"
                 }
             }
@@ -1941,9 +1942,316 @@ extension Probe {
                 check("최근 걸린 시간의 가운데 값", middles && summary.contains("첫 응답까지 1.2초") && summary.contains("전체 4.0초") && single == nil, summary)
             }
 
+            print("live probe: 되풀이 (맥이 모델 없이 혼자)")
+            do {
+                func change(_ text: String) -> LiveRoutine.Change? { LiveRoutine.change(text) }
+                let paces: Bool = change("더 빨리") == .faster && change("좀 더 천천히 해 줘") == .slower && change("3초로") == .every(3) && change("2초마다 해 줘") == .every(2)
+                let more: Bool = change("1.5초 간격으로") == .every(1.5) && change("오 초로 바꿔 줘") == .every(5) && change("클로드, 5초로 해 줘") == .every(5)
+                let holds: Bool = change("잠깐만") == .pause && change("계속해") == .resume && change("다시") == .resume
+                check("속도를 바꾸는 말을 맥이 알아들음", paces && more && holds, "\(paces) \(more) \(holds)")
+                let others: Bool = change("3초 뒤에 꺼 줘") == nil && change("유튜브 3초로 돌려 줘") == nil && change("빨리 좀 와 봐") == nil
+                let others2: Bool = change("이 영상 다시 틀어 줘") == nil && change("계속 내려 줘") == nil && change("이십 초로") == nil
+                check("다른 뜻의 말은 속도 바꾸기로 듣지 않음", others && others2, "\(others) \(others2)")
+                let read = LiveRoutine.read(["actions": [["action": "key", "text": "Down"]], "every": 2, "label": "2초마다 다음 쇼츠"])
+                let lines: Bool = read.routine?.line(rounds: 7, paused: false) == "2초마다 다음 쇼츠 · 7번" && read.routine?.line(rounds: 0, paused: true) == "2초마다 다음 쇼츠 · 잠깐 멈춤"
+                check("부른 것을 읽음: 동작 · 간격 · 이름 (이름에 든 간격은 뺌)", read.routine?.steps.count == 1 && read.routine?.every == 2 && read.routine?.label == "다음 쇼츠" && lines,
+                      "\(read.routine?.label ?? "-") · \(read.routine?.line(rounds: 7, paused: false) ?? "-")")
+                @MainActor func why(_ input: [String: Any]) -> String { LiveRoutine.read(input).why ?? "" }
+                let noType: Bool = why(["actions": [["action": "type", "text": "a"]], "every": 1]).contains("key · scroll")
+                let noWait: Bool = why(["actions": [["action": "wait", "duration": 1]], "every": 1]).contains("기다리기만")
+                let noPace: Bool = why(["actions": [["action": "key", "text": "Down"]]]).contains("every") && why(["actions": [["action": "key"]], "every": 1]).contains("text")
+                let noEmpty: Bool = why(["actions": [[String: Any]](), "every": 1]).contains("비어")
+                let clamped: Bool = LiveRoutine.read(["actions": [["action": "key", "text": "Down"]], "every": 0.01]).routine?.every == 0.3
+                check("되풀이할 수 없는 것은 까닭과 함께 거절 (글자 입력, 기다리기만, 간격 없음)", noType && noWait && noPace && noEmpty && clamped, "\(noType) \(noWait) \(noPace) \(noEmpty) \(clamped)")
+                if var plan = read.routine {
+                    let halves: Bool = plan.paced(.faster) == 1 && plan.paced(.slower) == 4
+                    plan.every = 0.5
+                    check("더 빨리는 절반, 더 천천히는 두 배, 0.3초보다 빠르게는 안 함", halves && plan.paced(.faster) == 0.3, "\(plan.paced(.faster))")
+                }
+            }
+            let nextShort: [String: Any] = ["action": "key", "text": "Down"]
+            @MainActor func shorts(_ every: Double, times: Int? = nil, id: String = "r") -> [String: Any] {
+                var input: [String: Any] = ["actions": [nextShort], "every": every, "label": "다음 쇼츠", "say": "넘기기 시작할게"]
+                if let times { input["times"] = times }
+                return tool(id, "repeat", input)
+            }
+            @MainActor func presses(_ world: FakeWorld) -> Int { world.words.filter { $0.hasPrefix("key 125 down") }.count }
+            do {
+                let world = FakeWorld()
+                let (talk, log) = bar(world, [turn(use("w", "wait", ["duration": 0.6])), done("기다렸어.")], name: "wait")
+                talk.pace = .fast
+                let began = Date()
+                talk.take("0.6초 기다렸다가 말해 줘", spoken: false)
+                await settled(talk)
+                let took = Date().timeIntervalSince(began)
+                check("기다리라고 한 시간은 조작 속도와 상관없이 그대로 기다림", took >= 0.6 && took < 1.6 && log.calls.count == 2, String(format: "%.2f s", took))
+            }
+            do {
+                let world = FakeWorld()
+                var stamps: [Date] = []
+                world.onPost = { input in if case .key(125, true, _) = input { stamps.append(Date()) } }
+                let (talk, log) = bar(world, [turn(shorts(0.3))], name: "routine")
+                talk.take("0.3초마다 다음 쇼츠로 넘겨 줘", spoken: true)
+                await wait { talk.routineRounds >= 4 }
+                let gaps = zip(stamps.dropFirst(), stamps).map { $0.timeIntervalSince($1) }
+                check("repeat 한 번으로 시작하고 그 답에서 끝남 (요청 1번)", log.calls.count == 1 && talk.isRepeating && talk.phase == .idle && talk.reply == "넘기기 시작할게" && talk.stats.routines == 1,
+                      "\(log.calls.count) · \(talk.phase) · \(talk.reply)")
+                check("그 뒤로는 맥이 혼자, 간격을 지켜서 누름", presses(world) >= 4 && gaps.count >= 3 && gaps.prefix(3).allSatisfy { $0 > 0.24 && $0 < 0.42 }, "\(gaps.map { String(format: "%.2f", $0) })")
+                check("바에는 무엇을 몇 번 했는지", talk.routineLine?.hasPrefix("0.3초마다 다음 쇼츠 · ") == true, talk.routineLine ?? "-")
+                check("도구 목록과 규칙에 되풀이가 들어 있음", log.calls[0].tools.contains { $0["name"] as? String == "repeat" } && log.calls[0].tools.contains { $0["name"] as? String == "stop_repeat" }
+                      && log.calls[0].system.contains("repeat를 한 번") && log.calls[0].system.contains("scroll이 아니라 key로"))
+                talk.take("더 천천히", spoken: true)
+                check("\"더 천천히\"는 모델 없이 그 자리에서: 간격이 두 배", log.calls.count == 1 && talk.routine?.every == 0.6 && talk.reply == "이제 0.6초마다 할게" && talk.stats.adjusted == 1,
+                      "\(talk.routine?.every ?? 0) · \(talk.reply)")
+                talk.take("1초로 해 줘", spoken: false)
+                let oneSecond: Bool = talk.routine?.every == 1
+                talk.take("0.3초로", spoken: true)
+                check("\"1초로\", \"0.3초로\"도", oneSecond && talk.routine?.every == 0.3 && log.calls.count == 1, "\(talk.routine?.every ?? 0)")
+                talk.take("잠깐", spoken: true)
+                let held = presses(world)
+                try? await Task.sleep(nanoseconds: 700_000_000)
+                check("\"잠깐\"이면 멈춰 있고", talk.routinePaused && presses(world) == held && talk.isRepeating && talk.routineLine?.contains("잠깐 멈춤") == true, "\(held) → \(presses(world))")
+                talk.take("계속", spoken: true)
+                await wait(3) { presses(world) > held }
+                check("\"계속\"이면 이어서 함", !talk.routinePaused && presses(world) > held)
+                talk.take("멈춰", spoken: true)
+                let ended = presses(world)
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                check("\"멈춰\"면 끝: 더 누르지 않고, 왜 멈췄는지 한 줄", !talk.isRepeating && presses(world) == ended && talk.note == "멈췄어" && talk.routineLine == nil, "\(ended) → \(presses(world)) · \(talk.note ?? "-")")
+                check("손을 지켜보는 것도 꺼지고, 모델은 처음 한 번만 물음", world.watching == 0 && log.calls.count == 1, "\(world.watching) \(log.calls.count)")
+            }
+            do {
+                let world = FakeWorld()
+                world.tells = true
+                let (talk, _) = bar(world, [turn(shorts(0.3))], name: "routine-touch")
+                talk.take("계속 넘겨 줘", spoken: false)
+                await wait { talk.routineRounds >= 2 }
+                world.kind = .click
+                world.lastTouch = Date()
+                await wait(2) { !talk.isRepeating }
+                check("내가 직접 손대면 되풀이가 멈추고 까닭을 말함", !talk.isRepeating && (talk.note ?? "").contains("멈췄어"), talk.note ?? "-")
+            }
+            do {
+                let world = FakeWorld()
+                let (talk, log) = bar(world, [turn(use("a", "key", ["text": "space"]), shorts(0.3, times: 3)), done("모델이 다시 답함")], name: "routine-times")
+                talk.take("세 번만 넘겨 줘", spoken: true)
+                await wait(5) { talk.stats.routines == 1 && !talk.isRepeating && !talk.isBusy }
+                check("준비 동작을 먼저 하고, 정한 횟수만 하고 끝남", world.words.first?.hasPrefix("key 49 down") == true && presses(world) == 3 && talk.note == "3번 다 했어" && log.calls.count == 1,
+                      "\(world.words.first ?? "-") · \(presses(world)) · \(talk.note ?? "-") · \(log.calls.count)")
+            }
+            do {
+                let world = FakeWorld()
+                let (talk, log) = bar(world, [turn(shorts(0.3), use("a", "key", ["text": "space"])), done("다시 정할게.")], name: "routine-order")
+                talk.take("넘겨 줘", spoken: true)
+                await settled(talk)
+                let back = log.calls.count > 1 ? results(log.calls[1]) : []
+                check("repeat가 답의 마지막이 아니면 시작하지 않고 모델에게 알림", !talk.isRepeating && back.first?["is_error"] as? Bool == true && said(back.first ?? [:]).contains("맨 마지막"), said(back.first ?? [:]))
+            }
+            do {
+                let (talk, log) = bar(FakeWorld(), [turn(shorts(0.3), tool("f", "finish", ["say": "넘기는 중이야"]))], name: "routine-finish")
+                talk.take("넘겨 줘", spoken: true)
+                await wait { talk.isRepeating && !talk.isBusy }
+                check("repeat 바로 뒤의 finish는 같은 뜻으로 받아들임", talk.isRepeating && log.calls.count == 1 && talk.reply == "넘기기 시작할게", "\(log.calls.count) \(talk.reply)")
+                talk.sleep()
+                check("재우면 되풀이도 끝남", !talk.isRepeating && talk.phase == .asleep)
+            }
+            do {
+                let world = FakeWorld()
+                let scroll: [String: Any] = ["action": "scroll", "scroll_direction": "down", "scroll_amount": 2]
+                let (talk, log) = bar(world, [turn(shorts(0.3)), done("일곱 번째쯤이야."), turn(use("a", "left_click", ["coordinate": [400, 300]])), done("눌렀어."),
+                                              turn(tool("r2", "repeat", ["actions": [scroll], "every": 0.4, "label": "조금씩 내리기"])),
+                                              turn(tool("s", "stop_repeat")), done("그만뒀어.")], name: "routine-turns")
+                talk.take("계속 넘겨 줘", spoken: true)
+                await wait { talk.routineRounds >= 2 }
+                talk.take("지금 몇 번째야?", spoken: true)
+                await settled(talk)
+                let told = log.calls.count > 1 ? opening(log.calls[1]) : ""
+                check("되풀이하는 중에 다른 것을 물으면: 모델이 되풀이를 알고 답하고, 되풀이는 계속", talk.isRepeating && talk.reply == "일곱 번째쯤이야." && told.contains("지금 맥이 혼자 되풀이하는 중: 0.3초마다 key Down (다음 쇼츠)"), told)
+                let before = talk.routineRounds
+                talk.take("거기 눌러 줘", spoken: true)
+                await settled(talk)
+                await wait(3) { talk.routineRounds > before + 1 }
+                check("모델이 직접 조작한 뒤에도 되풀이는 이어짐", talk.isRepeating && world.downs == 1 && talk.routineRounds > before + 1 && talk.reply == "눌렀어.", "\(before) → \(talk.routineRounds) · \(talk.reply)")
+                talk.take("그거 말고 조금씩 내려 줘", spoken: true)
+                await wait { talk.routine?.label == "조금씩 내리기" && !talk.isBusy }
+                await wait(3) { world.words.contains("scroll -120,0") }
+                check("새 repeat는 하던 되풀이를 바꿈", talk.routine?.label == "조금씩 내리기" && talk.stats.routines == 2 && talk.routine?.every == 0.4 && world.words.contains("scroll -120,0"),
+                      "\(talk.routine?.label ?? "-") · \(talk.stats.routines)")
+                talk.take("이제 됐어", spoken: true)
+                await settled(talk)
+                check("stop_repeat로 모델이 멈춤", !talk.isRepeating && talk.reply == "그만뒀어." && said(results(log.calls.last!).first ?? [:]).contains("되풀이를 멈춤"), "\(talk.reply) · \(said(results(log.calls.last!).first ?? [:]))")
+                talk.take("하나 더", spoken: true)
+                await settled(talk)
+                check("끝난 되풀이는 다음 요청에 지난 일로 남음", opening(log.calls.last!).contains("조금 전까지 맥이 혼자 되풀이하던 것"), opening(log.calls.last!))
+            }
+            do {
+                let g = ghostly([turn(shorts(0.3))], name: "routine")
+                g.talk.take("계속 넘겨 줘", spoken: true)
+                await wait { g.talk.routineRounds >= 3 }
+                check("전용 커서로: 앞에 있던 창에만 키가 가고, 내 키보드로는 아무것도 안 나감", g.target.log.filter { $0 == "key 125" }.count >= 3 && g.world.posted.isEmpty && g.finder.asked.contains("front") && g.target.left == 0,
+                      "\(g.target.log) · \(g.world.words) · \(g.finder.asked) · \(g.target.left)")
+                g.talk.isTyping = true
+                g.target.focus = true
+                g.world.kind = .key
+                g.world.lastTouch = Date()
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                check("바에 글을 쓰는 것은 그 창을 건드린 것이 아님", g.talk.isRepeating)
+                g.talk.isTyping = false
+                g.world.kind = .click
+                g.world.mouse = CGPoint(x: 500, y: 110)
+                g.world.own = CGRect(x: 300, y: 100, width: 472, height: 76)
+                g.world.lastTouch = Date()
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                check("바를 누르는 것도", g.talk.isRepeating)
+                g.world.own = nil
+                g.world.kind = .key
+                g.world.lastTouch = Date()
+                await wait(2) { !g.talk.isRepeating }
+                check("그 창에 직접 입력하면 멈추고 그렇게 말함", !g.talk.isRepeating && g.talk.note == "내가 일하던 창에 네가 직접 입력해서 멈췄어" && g.target.left >= 1, "\(g.talk.note ?? "-") · \(g.target.left)")
+            }
+            do {
+                let g = ghostly([turn(shorts(0.3))], name: "routine-closed")
+                g.talk.take("계속 넘겨 줘", spoken: true)
+                await wait { g.talk.routineRounds >= 1 }
+                g.target.blocked = .closed
+                await wait(3) { !g.talk.isRepeating }
+                check("일하던 창이 닫히면 멈추고 그렇게 말함", !g.talk.isRepeating && (g.talk.note ?? "").contains("닫"), g.talk.note ?? "-")
+            }
+
+            print("live probe: 끼어들기")
+            do {
+                let world = FakeWorld()
+                let asked = Notes()
+                let (talk, log) = bar(world, [turn(shorts(0.3)), done("좋아요 눌렀어.")], name: "routine-voice")
+                talk.judge = { words, task, busy in
+                    asked.list.append("\(words)|\(task)|\(busy)")
+                    return !words.contains("빨리")
+                }
+                talk.take("계속 넘겨 줘", spoken: false)
+                await wait { talk.routineRounds >= 1 }
+                talk.heardFromMicrophone(.mac(0.9))
+                talk.heardFromMicrophone(.said("멈춰"))
+                check("영상에서 나온 \"멈춰\"는 듣지 않음", talk.isRepeating)
+                talk.heardFromMicrophone(.mac(0.45))
+                talk.heardFromMicrophone(.said("더 천천히"))
+                check("영상 소리가 섞여도 내 말이 더 크면 속도를 바꿈 (모델도, 가려 듣기도 없이)", talk.routine?.every == 0.6 && asked.list.isEmpty && log.calls.count == 1, "\(talk.routine?.every ?? 0) \(asked.list)")
+                talk.heardFromMicrophone(.mac(0.7))
+                talk.heardFromMicrophone(.said("더 빨리"))
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                check("영상 소리가 더 크면 바로 바꾸지 않고, 되풀이 중임을 아는 모델이 먼저 가림", talk.routine?.every == 0.6 && asked.list.count == 1 && asked.list[0].contains("다음 쇼츠 되풀이하는 중") && asked.list[0].hasSuffix("|true"),
+                      "\(talk.routine?.every ?? 0) \(asked.list)")
+                talk.heardFromMicrophone(.mac(0.45))
+                talk.heardFromMicrophone(.said("이 영상 좋아요 눌러 줘"))
+                await wait { log.calls.count == 2 }
+                await settled(talk)
+                check("섞인 소리 속의 다른 부탁은 모델에게 가고, 되풀이는 그대로", log.calls.count == 2 && talk.isRepeating && talk.reply == "좋아요 눌렀어.", "\(log.calls.count) \(talk.reply)")
+                talk.heardFromMicrophone(.mac(0.2))
+                talk.heardFromMicrophone(.said("멈춰"))
+                check("내 \"멈춰\"는 바로", !talk.isRepeating)
+            }
+            do {
+                let (talk, _) = bar(FakeWorld(), [turn(shorts(0.3)), turn(shorts(0.3))], name: "routine-draft")
+                talk.take("계속 넘겨 줘", spoken: false)
+                await wait { talk.routineRounds >= 1 }
+                talk.heardFromMicrophone(.began)
+                talk.heardFromMicrophone(.draft("멈춰"))
+                check("조용한 방에서는 \"멈춰\"가 말이 끝나기를 기다리지 않음", !talk.isRepeating)
+                talk.take("다시 넘겨 줘", spoken: false)
+                await wait { talk.isRepeating && talk.routineRounds >= 1 }
+                talk.isPlaying = { true }
+                talk.heardFromMicrophone(.began)
+                talk.heardFromMicrophone(.draft("멈춰"))
+                let waited = talk.isRepeating
+                talk.heardFromMicrophone(.said("멈춰"))
+                check("맥에서 소리가 나는 중에는 누구 말인지 알 때까지 기다렸다가 멈춤", waited && !talk.isRepeating, "\(waited) \(talk.isRepeating)")
+            }
+            do {
+                let asked = Notes()
+                let (talk, log) = bar(FakeWorld(), [turn(use("a", "left_click", ["coordinate": [400, 300]])), done("두 번째 걸 눌렀어.")], think: 0.4, name: "correct")
+                talk.judge = { words, _, _ in
+                    asked.list.append(words)
+                    return true
+                }
+                talk.take("첫 번째 거 눌러 줘", spoken: true)
+                await wait { log.calls.count == 1 }
+                talk.heardFromMicrophone(.said("아니 그거 말고 두 번째 거"))
+                await settled(talk)
+                check("일하는 중의 고치는 말은 가려 듣기를 기다리지 않고 바로 끼어듦", asked.list.isEmpty && talk.stats.unjudged == 1 && log.calls.count == 2 && talk.reply == "두 번째 걸 눌렀어.", "\(asked.list) \(talk.stats.unjudged) \(log.calls.count)")
+                let second = log.calls.count > 1 ? opening(log.calls[1]) : ""
+                check("새 요청에 끊긴 일과 고치는 말이 함께 가고, 규칙은 고쳐서 이어 하라고 함", second.contains("끼어들어 끊겼음: \"첫 번째 거 눌러 줘\"") && second.contains("아니 그거 말고 두 번째 거") && log.calls[0].system.contains("고쳐서"), second)
+            }
+            do {
+                let (talk, log) = bar(FakeWorld(), [turn(use("a", "left_click", ["coordinate": [400, 300]])), done("위에 걸 눌렀어."), done("x")], think: 0.5, name: "correct-loud")
+                talk.take("거기 눌러 줘", spoken: true)
+                await wait { log.calls.count == 1 }
+                talk.heardFromMicrophone(.mac(0.4))
+                talk.heardFromMicrophone(.said("오늘 날씨 진짜 좋다"))
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                check("영상 소리가 섞인 말이 부탁이 아니면, 가려 줄 모델이 없을 때 하던 일을 끊지 않음", log.calls.count == 1 && talk.isBusy, "\(log.calls.count)")
+                talk.heardFromMicrophone(.mac(0.4))
+                talk.heardFromMicrophone(.said("거기 말고 위에 거 눌러 줘"))
+                await settled(talk)
+                check("부탁이면 가려 줄 모델이 없어도 놓치지 않음", log.calls.count == 2 && talk.reply == "위에 걸 눌렀어.", "\(log.calls.count) \(talk.reply)")
+            }
+
+            print("live probe: 모델 없이 여는 사이트 · 검색")
+            do {
+                let asked = Notes()
+                let g = ghostly([done("모델이 답함"), done("모델이 또 답함")], name: "reflex-site")
+                g.talk.opener = { app, url, _ in
+                    asked.list.append("\(app ?? "-")|\(url ?? "-")")
+                    return (true, "열었음", nil)
+                }
+                g.talk.take("유튜브 열어 줘", spoken: true)
+                await settled(g.talk)
+                check("그 이름의 앱이 없고 누구나 아는 사이트면 모델 없이 주소로 엶", asked.list == ["-|https://www.youtube.com"] && g.log.calls.isEmpty && g.talk.reply == "유튜브 열었어", "\(asked.list) · \(g.talk.reply)")
+                g.talk.take("서울 날씨 검색해 줘", spoken: true)
+                await settled(g.talk)
+                check("찾을 말뿐인 검색도", asked.list.last == "-|https://www.google.com/search?q=%EC%84%9C%EC%9A%B8%20%EB%82%A0%EC%94%A8" && g.talk.reply == "\"서울 날씨\" 검색했어" && g.log.calls.isEmpty, "\(asked.list.last ?? "-") · \(g.talk.reply)")
+                g.talk.take("이거 검색해 줘", spoken: true)
+                await settled(g.talk)
+                g.talk.take("유튜브에서 고양이 검색해 줘", spoken: true)
+                await settled(g.talk)
+                check("화면의 것이나 사이트 안에서 찾으라는 말은 모델에게", asked.list.count == 2 && g.log.calls.count == 2, "\(asked.list.count) \(g.log.calls.count)")
+                g.talk.knowsApp = { $0 == "유튜브" }
+                g.talk.take("유튜브 열어 줘", spoken: true)
+                await settled(g.talk)
+                check("같은 이름의 앱이 있으면 앱이 먼저", asked.list.last == "유튜브|-", asked.list.last ?? "-")
+            }
+
+            print("live probe: 상시 감시 보관")
+            do {
+                let center = AssistantCenter(directory: URL(fileURLWithPath: folder).appendingPathComponent("live-probe-archive"))
+                center.key = { "not-a-key" }
+                let told = Notes()
+                var followed = 0
+                center.notify = { text, _ in told.list.append(text) }
+                center.archiveChanged = { followed += 1 }
+                check("검사에서는 꺼내 둔 채로 시작", !center.watchArchived)
+                center.setWatching(true, told: false)
+                let was = center.isWatching
+                center.watchArchived = true
+                check("보관하면 켜져 있던 감시가 꺼지고, 단축키 쪽이 따라옴", was && !center.isWatching && followed == 1, "\(was) \(center.isWatching) \(followed)")
+                center.setWatching(true, told: false)
+                let quiet = told.list.isEmpty
+                center.toggleWatching()
+                check("보관 중에는 무엇으로도 켜지지 않고, 직접 켜려 하면 보관함을 알려 줌", !center.isWatching && quiet && told.list.last?.contains("보관") == true, "\(center.isWatching) \(told.list)")
+                center.watchArchived = false
+                let stillOff = !center.isWatching
+                center.setWatching(true, told: false)
+                check("다시 꺼내면 꺼진 채로 돌아오고, 그때부터 켤 수 있음", stillOff && followed == 2 && center.isWatching)
+                center.setWatching(false, told: false)
+                var world = PaletteWorld()
+                world.watching = false
+                let offered = PaletteCatalog.commands(world).contains { $0.action == .assistantWatch(true) }
+                world.watchArchived = true
+                let hidden = !PaletteCatalog.commands(world).contains { $0.action == .assistantWatch(true) }
+                check("명령 팔레트에서도 보관 중에는 나오지 않음", offered && hidden, "\(offered) \(hidden)")
+            }
+
             print("live probe: \(passed) passed, \(failed) failed")
         }
-        let until = Date().addingTimeInterval(240)
+        let until = Date().addingTimeInterval(330)
         while !finished, Date() < until { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
         if !finished { print("live probe: timed out") }
     }

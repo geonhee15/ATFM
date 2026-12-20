@@ -35,6 +35,19 @@ final class AssistantCenter {
 
     // Settings
     private(set) var isWatching = false
+    /// The always-on watcher is put away for now: it does not run and cannot be switched on — not by its
+    /// shortcut, not from the menu, not from the palette — and its settings, its notes and what it learned sit
+    /// in a section of their own at the bottom of the tab. Nothing is deleted: taking it out brings it all back.
+    var watchArchived: Bool {
+        didSet {
+            guard watchArchived != oldValue else { return }
+            keep(watchArchived, "assistantWatchArchived")
+            if watchArchived { setWatching(false, told: false) }
+            archiveChanged?()
+        }
+    }
+    /// The shortcut and the menu follow.
+    @ObservationIgnored var archiveChanged: (() -> Void)?
     var pace: LookPace { didSet { keep(pace.rawValue, "assistantPace"); sense.pace = pace.seconds } }
     var style: WatchStyle { didSet { keep(style.rawValue, "assistantStyle"); if style != oldValue { styleChanged() } } }
     /// The least time between two looks at the live feed.
@@ -151,6 +164,8 @@ final class AssistantCenter {
         let stored = real ? defaults.data(forKey: "assistantHiddenApps").flatMap { try? JSONDecoder().decode([HiddenApp].self, from: $0) } : nil
         hiddenApps = stored ?? ScreenEye.hiddenAtFirst.map { HiddenApp(id: $0.id, name: $0.name) }
         shortcutIsLive = (real ? defaults.object(forKey: "assistantShortcutIsLive") as? Bool : nil) ?? true
+        // Put away unless the user took it out. (The checks were written against a watcher that can be switched on.)
+        watchArchived = real ? defaults.object(forKey: "assistantWatchArchived") as? Bool ?? true : environment["ATFM_DEBUG_ASSISTANT_ARCHIVED"] == "1"
         sense.pace = pace.seconds
         live.onFrame = { [weak self] in self?.frameArrived() }
         live.onStop = { [weak self] byUser in self?.feedEnded(byUser) }
@@ -230,7 +245,10 @@ final class AssistantCenter {
             })
         }
         watch(NSWorkspace.screensDidWakeNotification) { $0.displaysAsleep = false }
-        if !Self.scratch, UserDefaults.standard.bool(forKey: "assistantWatching") { setWatching(true, told: false) }
+        if !Self.scratch, UserDefaults.standard.bool(forKey: "assistantWatching") {
+            // Put away while it was on: taking it out later must not start it behind the user's back.
+            if watchArchived { keep(false, "assistantWatching") } else { setWatching(true, told: false) }
+        }
     }
 
     /// The key is in, was changed, or the keychain said no.
@@ -262,6 +280,10 @@ final class AssistantCenter {
     func setWatching(_ on: Bool, told: Bool) {
         if !on, watchesOnceKeyed { watchesOnceKeyed = false }
         guard on != isWatching else { return }
+        if on, watchArchived {
+            if told { notify?("상시 감시는 보관해 뒀어요 · ATFM Assistant 탭 맨 아래 보관함에서 다시 꺼낼 수 있어요", "archivebox") }
+            return
+        }
         if on, !hasKey {
             // Still being read from the keychain (at launch, mostly): not "no key" — watching goes on when it is in.
             let reading = keyStatus() == .reading
@@ -910,7 +932,7 @@ final class AssistantCenter {
         memory.write("- ATFM 노치 기능: 양쪽 같은 너비로 넓어지는 동작까지 끝남", to: .projects)
         memory.tell("이름은 김하늘\n한빛고등학교 2학년\n말 놓는 게 편해\n오늘 물리 수행평가 발표했어\n내일 1교시에 수학 쪽지 시험")
         spent[day] = Spent(watching: 0.31, helping: 0.12, looks: 38)
-        isWatching = true
+        isWatching = !watchArchived          // put away, it does not watch — the picture must not say it does
         lastLook = ago(2)
     }
 

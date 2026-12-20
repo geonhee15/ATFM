@@ -339,6 +339,15 @@ enum VoiceWords {
         return !plain.isEmpty && plain.count <= 8 && stops.contains(plain)
     }
 
+    private static let corrections = ["아니", "아냐", "그거말고", "그게아니라", "그말고", "말고", "잠깐", "잠시", "다시", "대신", "그리고", "아그리고", "근데", "wait", "actually", "instead", "nonot"]
+
+    /// Begins the way a correction of something under way does: "아니 그거 말고 두 번째", "잠깐 그 전에 …",
+    /// "그리고 제목도 …". While a task is under way such words are the user's, about that task.
+    static func isCorrection(_ text: String) -> Bool {
+        let plain = plain(text)
+        return plain.count >= 5 && corrections.contains { plain.hasPrefix($0) }
+    }
+
     /// The endings of a sentence that asks somebody to do something, as it is said to an assistant.
     private static let asks = ["해주세요", "해줄래요", "주세요", "줄래요", "줄래", "줘봐", "줘요", "줘라", "주라", "줘", "해봐", "해봐요"]
 

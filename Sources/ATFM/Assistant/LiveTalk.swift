@@ -127,6 +127,29 @@ final class LiveTalk {
     /// What this turn deals with: the window the own cursor works in, or the Mac itself.
     private var stage: HandsWorld { ghost ?? world }
     var isBusy: Bool { phase == .thinking || phase == .working || phase == .asking }
+
+    // MARK: Again and again (`LiveRoutine`)
+
+    /// What the Mac is doing again and again right now, by itself: no model is asked between two rounds.
+    private(set) var routine: LiveRoutine?
+    private(set) var routineRounds = 0
+    /// Held back by a word ("잠깐") until another one ("계속").
+    private(set) var routinePaused = false
+    var isRepeating: Bool { routine != nil }
+    /// The bar's line for it: "2초마다 다음 쇼츠 · 7번".
+    var routineLine: String? { routine.map { $0.line(rounds: routineRounds, paused: routinePaused) } }
+    @ObservationIgnored private var routineTask: Task<Void, Never>?
+    @ObservationIgnored private var routineID = 0
+    @ObservationIgnored private var routineHands: AssistantHands?
+    @ObservationIgnored private var routineGhost: GhostWorld?
+    @ObservationIgnored private var routineBegan = Date.distantPast
+    /// The turn whose own hands are at work meanwhile: the rounds wait until it is over.
+    @ObservationIgnored private var routineYields: Int?
+    /// What an answer asked to be repeated: it starts once its turn has let go of everything.
+    @ObservationIgnored private var planned: (turn: Int, routine: LiveRoutine)?
+    /// How the last one ended, for the next request's opening.
+    @ObservationIgnored private var routineEnded: (words: String, at: Date)?
+
     var isOnScreen: Bool { isAwake || stays }
     var hasCard: Bool { !reply.isEmpty || question != nil || note != nil }
 
@@ -233,6 +256,8 @@ final class LiveTalk {
         var early = 0, earlyLost = 0
         /// Times the quick judge was asked, and times the words were taken without asking it.
         var judged = 0, unjudged = 0
+        /// Things started to be repeated by the Mac itself, and words that changed their pace without a model.
+        var routines = 0, adjusted = 0
     }
 
     init(center: AssistantCenter, world: HandsWorld? = nil, quick: Bool = AssistantHands.dry) {
@@ -242,7 +267,9 @@ final class LiveTalk {
         opensMicrophone = world == nil && !AssistantCenter.scratch
         let defaults = UserDefaults.standard, scratch = AssistantCenter.scratch
         stays = scratch ? true : defaults.object(forKey: "liveStays") as? Bool ?? true
-        speed = LiveSpeed(rawValue: scratch ? "" : defaults.string(forKey: "liveSpeed") ?? "") ?? .balanced
+        // Until the user picks one: the quickest model (it passes what is hard up to the next one by itself).
+        // The checks keep the one they were written against.
+        speed = LiveSpeed(rawValue: scratch ? "" : defaults.string(forKey: "liveSpeed") ?? "") ?? (scratch ? .balanced : .fastest)
         pace = AssistantHands.Pace(rawValue: scratch ? "" : defaults.string(forKey: "livePace") ?? "") ?? .balanced
         listens = scratch ? true : defaults.object(forKey: "liveListens") as? Bool ?? true
         patience = VoicePatience(rawValue: scratch ? "" : defaults.string(forKey: "livePatience") ?? "") ?? .normal
@@ -290,6 +317,7 @@ final class LiveTalk {
 
     func sleep() {
         guard isAwake else { return }
+        endRoutine(nil)
         halt()
         // What is left of the turn ends on its own; it must not wake the bar again when it does.
         turnID += 1
@@ -329,6 +357,7 @@ final class LiveTalk {
 
     /// ATFM is quitting.
     func shutdown() {
+        endRoutine(nil)
         halt()
         stopVoice()
         clock?.invalidate()
@@ -337,7 +366,7 @@ final class LiveTalk {
     private func tick() {
         guard isAwake else { return }
         let now = Date()
-        if !isBusy, phase != .hearing, !isTyping, now.timeIntervalSince(lastWords) > Self.sleepsAfter {
+        if !isBusy, routine == nil, phase != .hearing, !isTyping, now.timeIntervalSince(lastWords) > Self.sleepsAfter {
             trace?("live: quiet for long, going to sleep")
             sleep()
             return
@@ -447,9 +476,11 @@ final class LiveTalk {
             }
         }
         if VoiceWords.isStop(words) {
-            if isBusy { stop("멈췄어") }
+            if isBusy || routine != nil { stop("멈췄어") }
             return
         }
+        // What is being repeated takes a word about its pace by itself: "더 빨리", "3초로", "잠깐", "계속".
+        if gate == nil, pending == nil, routine != nil, let change = LiveRoutine.change(words) { return adjust(change, by: words) }
         // What needs no model is done without one — and without a key.
         if gate == nil, reflexes, !isBusy, pending == nil, let reflex = LiveReflex.match(words, knows: knowsApp), react(reflex, to: words, spoken: spoken) { return }
         guard center.hasKey else {
@@ -519,7 +550,10 @@ final class LiveTalk {
             target.leave()
             turnID += 1
             shown(did)
-        case .open(let name):
+        case .open, .visit:
+            var name: String?, address: String?
+            if case .open(let app) = reflex { name = app }
+            if case .visit(let url, _) = reflex { address = url }
             turnID += 1
             let id = turnID
             said = words
@@ -527,14 +561,14 @@ final class LiveTalk {
             raw = ""
             note = nil
             question = nil
-            activity = "\(name) 여는 중"
+            activity = name.map { "\($0) 여는 중" } ?? "여는 중"
             phase = .working
             replyDone = .distantFuture
             let old = turn
             turn = Task { [weak self] in
                 await old?.value
                 guard let self, self.turnID == id else { return }
-                let done = await self.opener(name, nil, false)
+                let done = await self.opener(name, address, false)
                 guard self.turnID == id else { return }
                 self.turn = nil
                 if Task.isCancelled {
@@ -546,7 +580,7 @@ final class LiveTalk {
                     self.replyDone = Date()
                     return
                 }
-                shown(reflex.did, problem: done.ok ? nil : "\(name) 열지 못했어")
+                shown(reflex.did, problem: done.ok ? nil : (name.map { "\($0) 열지 못했어" } ?? "열지 못했어"))
             }
         }
         return true
@@ -562,6 +596,11 @@ final class LiveTalk {
 
     /// The stop button, Esc, or "멈춰".
     func stop(_ words: String = "멈췄어") {
+        // What the Mac repeats by itself stops with everything else.
+        if routine != nil {
+            trace?("live: repeating stopped by the user")
+            endRoutine(isBusy ? nil : words)
+        }
         guard isBusy else { return }
         trace?("live: stopped by the user")
         stopNote = words
@@ -588,7 +627,7 @@ final class LiveTalk {
         var cut: String?
         if old != nil, isBusy {
             let did = hands.flatMap { $0.stats.actions > 0 ? $0.summary : nil } ?? "아직 아무것도 하지 않음"
-            cut = "\"\(String(said.prefix(120)))\" — 그때까지 한 것: \(did)"
+            cut = "\"\(String(said.prefix(300)))\" — 그때까지 한 것: \(did)"
             trace?("live: cut by new words")
             stopNote = ""
             halt()
@@ -638,6 +677,7 @@ final class LiveTalk {
             ghost.refusal = { offLimits.contains($0) ? "그 창은 대신 조작하지 않는 앱의 것임 (시스템 설정, 시스템 확인 창, 비밀번호 앱, 사용자가 빼 둔 앱). 사용자가 직접 해야 함" : nil }
             ghost.onCursor = cursor
             ghost.trace = trace
+            ghost.keysElsewhere = { [weak self] in self?.isTyping ?? false }
         }
         self.ghost = ghost
         let hands = AssistantHands(world: ghost ?? world, options: handsOptions ?? .current, quick: quick)
@@ -672,9 +712,18 @@ final class LiveTalk {
             else { problem = AssistantAPI.words(for: error) }
         }
         hands.release()
-        // The own cursor goes with the turn: the next one starts from the screen as it is.
-        ghost?.reset()
+        // What the answer asked to be repeated starts here, in the window the turn worked in (its own cursor
+        // goes on with it). Otherwise the own cursor goes with the turn: the next one starts from the screen as it is.
+        let plan = planned.flatMap { $0.turn == id ? $0.routine : nil }
+        if planned?.turn == id { planned = nil }
+        if let plan, problem == nil, turnID == id, isAwake {
+            startRoutine(plan, ghost: ghost)
+        } else {
+            ghost?.reset()
+        }
         if self.ghost === ghost { self.ghost = nil }
+        // What was being repeated waited for this turn's hands: it goes on.
+        if routineYields == id { routineYields = nil }
         let opens = opened.turn == id ? opened.count : 0, menus = picked.turn == id ? picked.count : 0
         let acted = hands.stats.actions > 0 || opens > 0 || menus > 0
         let gone = dismissed?.id == id
@@ -772,6 +821,8 @@ final class LiveTalk {
         var above: [AssistantModel] = []
         /// The answer asked to end the turn here (`finish`), and with what words.
         var finish: (id: String, say: String)?
+        /// The answer asked for something to be repeated from here on (`repeat`).
+        var routine: (id: String, plan: LiveRoutine, say: String)?
         /// When the first sign of the answer arrived.
         var firstSign: Date?
     }
@@ -851,7 +902,7 @@ final class LiveTalk {
         }()
         let all = world.displays
         var opening = AssistantPrompt.liveOpening(words: words, spoken: spoken, loud: loud, scene: scene, history: history, cut: cut,
-                                                  problem: blind, now: Date())
+                                                  problem: blind, now: Date(), routine: routineNote)
         if let picture {
             opening += " (\(picture.width) × \(picture.height)"
             if all.count > 1, let index = all.firstIndex(where: { $0.id == picture.display }) { opening += ", 디스플레이 \(all.count)개 중 \(index + 1)번. 다른 디스플레이는 switch_display로 봄" }
@@ -1011,6 +1062,27 @@ final class LiveTalk {
                 guard await passes(id) else { throw CancellationError() }
                 return reply.text
             }
+            // The answer ended with `repeat`: from here the Mac goes on by itself, at its pace, and the turn is
+            // over — no picture, no second request. (A `finish` right after it only says the same.)
+            if let asked = round.routine {
+                let last = calls.last?.id, before = calls.dropLast().last?.id
+                var why: String?
+                if !(last == asked.id || (round.finish != nil && last == round.finish?.id && before == asked.id)) {
+                    why = "repeat가 그 답의 맨 마지막이 아니어서 시작하지 않음. 준비 동작이 있으면 먼저 하고, repeat는 답의 맨 마지막에 한 번만 부를 것"
+                } else if handsOff != nil || round.failed {
+                    why = "앞의 동작 가운데 실행되지 않은 것이 있어서 되풀이를 시작하지 않음. 결과와 사진을 보고 다시 정할 것"
+                }
+                guard let why else {
+                    planned = (id, asked.plan)
+                    stats.oneShots += 1
+                    if clocking?.id == id { clocking?.oneShot = true }
+                    trace?("live: the Mac repeats from here, without a model")
+                    let line = [asked.say, round.finish?.say ?? "", reply.text].first { !$0.isEmpty }
+                    return line ?? "\(asked.plan.cadence) 되풀이할게. 그만하려면 \"멈춰\"라고 해"
+                }
+                trace?("live: repeat not started")
+                round.results[asked.id] = ["type": "tool_result", "tool_use_id": asked.id, "is_error": true, "content": why]
+            }
             // The answer ended with `finish`: when everything before it was carried out and the screen shows
             // that something happened, the turn is over here — no picture, no second request.
             if let finish = round.finish {
@@ -1081,6 +1153,8 @@ final class LiveTalk {
                     changed?()                  // the bar lets clicks through from here on
                     try await hands.hold()
                 }
+                // What the Mac repeats by itself waits while this turn's own hands are at work.
+                if routine != nil, !AssistantHands.lookers.contains(call.name) { routineYields = turnID }
                 phase = .working
                 var failed = round.failed
                 result = try await hands.result(for: call, first: round.seen == 0, failed: &failed)
@@ -1178,6 +1252,28 @@ final class LiveTalk {
             result["content"] = [["type": "text", "text": "이제부터 사용자의 진짜 마우스와 키보드를 씀. 사용자가 손을 대면 그 자리에서 멈춤. 일하던 창을 앞으로 가져왔고, 아래 사진은 전체 화면임"]] as [[String: Any]]
             round.seen += 1
             round.lastAction = call
+        case "repeat":
+            if let handsOff { return refuse(handsOff) }
+            let read = LiveRoutine.read(call.input)
+            guard let plan = read.routine else { return refuse(read.why ?? "repeat를 읽지 못함") }
+            guard AssistantHands.isAllowed else {
+                round.stop = AssistantHands.Stop.notAllowed
+                return refuse("Stopped.")
+            }
+            if asksFirst, !round.allowed {
+                guard await confirm("\(plan.cadence) 되풀이해도 돼?") else {
+                    round.failed = true
+                    return refuse("사용자가 지금은 하지 말라고 함. 하지 말고, 하지 않았다고 한 문장으로 말할 것")
+                }
+                round.allowed = true
+            }
+            round.routine = (call.id, plan, text("say"))
+            say("되풀이를 시작함")
+        case "stop_repeat":
+            guard let running = routine else { return say("지금 되풀이하는 것이 없음") }
+            let line = running.line(rounds: routineRounds, paused: false)
+            endRoutine(nil)
+            say("되풀이를 멈춤 (\(line))")
         case "confirm":
             let action = text("action")
             guard !action.isEmpty else { return refuse("action이 비어 있음") }
@@ -1402,8 +1498,9 @@ final class LiveTalk {
             heard = text
             // The words are still changing: what was sent ahead was not what was said.
             if let early, VoiceWords.plain(text) != early.plain { abandonEarly() }
-            // "멈춰" does not wait for the pause after it.
-            if isBusy, early == nil, VoiceWords.isStop(text) { stop("멈췄어") }
+            // "멈춰" does not wait for the pause after it. (For what the Mac repeats by itself only in a quiet
+            // room: over a video it waits until it is known whose word it was.)
+            if isBusy || (routine != nil && !soundsNow), early == nil, VoiceWords.isStop(text) { stop("멈췄어") }
         case .closing(let text, let part, let after):
             closingAt = (Date(), after)
             sendEarly(text, mac: part)
@@ -1457,6 +1554,8 @@ final class LiveTalk {
         guard sendsEarly, early == nil, !isBusy, pending == nil, phase == .hearing || phase == .idle, center.hasKey else { return }
         let plain = VoiceWords.plain(text)
         guard plain.count >= 4, !VoiceWords.isNoise(text), !VoiceWords.isStop(text), VoiceWords.verdict(text) == .other else { return }
+        // A word about the pace of what is being repeated never goes to a model.
+        guard !(routine != nil && LiveRoutine.change(text) != nil) else { return }
         // Only what `receive` would take as it is: no Mac's sound in it, no room that has been talking to itself.
         guard (part ?? 0) < Self.macsPart else { return }
         guard VoiceWords.calls(text) || !(nameOnly || (loudMode != .all && !separatesNow && soundsNow)) else { return }
@@ -1491,6 +1590,15 @@ final class LiveTalk {
         // "Stop" stops, whoever said it: the worst that comes of it is a task to ask for again.
         if isBusy, VoiceWords.isStop(text) { return take(text, spoken: true) }
         if let part, part >= Self.macsOwn { return trace?("live: the Mac's own sound, not a voice") ?? () }
+        // What the Mac repeats by itself: "멈춰" stops it, and a word about its pace changes it — on the spot,
+        // with nobody asked, also over the sound of the very video it is turning the pages of. Only where that
+        // sound cannot be told from a voice at all, or made up most of the word, is it left to the usual rules.
+        if routine != nil, !asking {
+            if VoiceWords.isStop(text) { return take(text, spoken: true) }
+            if LiveRoutine.change(text) != nil, (part ?? 0) < Self.macsLikely, loudMode == .all || separatesNow || !soundsNow || VoiceWords.calls(text) {
+                return take(text, spoken: true)
+            }
+        }
         let verdict = VoiceWords.verdict(text)
         if asking, verdict != .other {
             // Whose "yes" it was cannot be said: the question stays. A "no" is safe to take from anybody.
@@ -1508,15 +1616,17 @@ final class LiveTalk {
         guard guarded || isBusy || mixed else { return take(text, spoken: true) }
         // A plain request while a task is under way, with none of the Mac's sound in it and in a room where
         // nobody else has been talking: the user is correcting the bar. Nobody needs to be asked.
-        if isBusy, !mixed, !guarded, VoiceWords.isRequest(text) {
+        // (So is what begins the way a correction does: "아니 그거 말고 …", "잠깐 …", "그리고 …".)
+        if isBusy, !mixed, !guarded, VoiceWords.isRequest(text) || VoiceWords.isCorrection(text) {
             stats.unjudged += 1
             return take(text, spoken: true)
         }
         // The Mac's sound was in it: the words may be the video's. A quick judge reads them, conversation or not;
-        // when it cannot be asked, the louder side wins.
-        if mixed, !guarded { return weigh(text, otherwise: (part ?? 0) < Self.macsLikely && !isBusy, mixed: true) }
+        // when it cannot be asked, the louder side wins — and a plain request in the user's own voice is not
+        // lost for it, task under way or not.
+        if mixed, !guarded { return weigh(text, otherwise: (part ?? 0) < Self.macsLikely && (!isBusy || VoiceWords.isRequest(text)), mixed: true) }
         // Not called by name: that only counts while a conversation is going on, and then a quick judge decides.
-        guard isBusy || Date().timeIntervalSince(lastWords) < Self.followsFor else { return trace?("live: not called by name") ?? () }
+        guard isBusy || routine != nil || Date().timeIntervalSince(lastWords) < Self.followsFor else { return trace?("live: not called by name") ?? () }
         weigh(text, otherwise: !guarded)
     }
 
@@ -1526,17 +1636,20 @@ final class LiveTalk {
     /// until the judge has spoken: the judge is the quicker of the two, so its question costs no time. While a
     /// task is under way the judge is waited for — the task must not be cut off for somebody else's words.
     private func weigh(_ text: String, otherwise: Bool, mixed: Bool = false) {
-        let task = said, busy = isBusy, began = Date()
+        // What the Mac repeats by itself is what the bar is doing, as far as the judge is concerned.
+        let repeated = routine.map { "\($0.cadence) \($0.label.isEmpty ? "같은 동작을" : $0.label) 되풀이하는 중" }
+        let task = isBusy ? said : repeated ?? said, busy = isBusy || repeated != nil, began = Date()
         stats.judged += 1
         trace?("live: weighing words that were not plainly for the bar")
-        if !busy, pending == nil, center.hasKey, VoiceWords.isRequest(text), !(reflexes && LiveReflex.match(text, knows: knowsApp) != nil) {
+        if !isBusy, pending == nil, center.hasKey, VoiceWords.isRequest(text), !(reflexes && LiveReflex.match(text, knows: knowsApp) != nil),
+           !(routine != nil && LiveRoutine.change(text) != nil) {
             let gate = LiveGate(), before = turnID
             take(text, spoken: true, gate: gate)
             if turnID != before {
                 let id = turnID
                 Task { [weak self] in
                     guard let self else { return }
-                    let mine = await self.ruled(text, task: task, busy: false, otherwise: otherwise, mixed: mixed)
+                    let mine = await self.ruled(text, task: task, busy: repeated != nil, otherwise: otherwise, mixed: mixed)
                     self.trace?("live: weighed meanwhile — \(mine ? "for the bar" : "not for the bar")")
                     if self.clocking?.id == id { self.clocking?.judged = Date().timeIntervalSince(began) }
                     mine ? self.open(gate, of: id) : self.dismiss(gate, of: id, counts: true)
@@ -1589,6 +1702,164 @@ final class LiveTalk {
         center.charge(cost, help: true)
         let answer = reply.text.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         return answer.hasPrefix("Y") ? true : answer.hasPrefix("N") ? false : otherwise
+    }
+
+    // MARK: Again and again
+
+    /// What a request is told about what the Mac is repeating (or was, a moment ago).
+    private var routineNote: String? {
+        if let routine {
+            let steps = routine.steps.map(\.words).joined(separator: " → ")
+            return "지금 맥이 혼자 되풀이하는 중: \(routine.cadence) \(steps)" + (routine.label.isEmpty ? "" : " (\(routine.label))")
+                + ", 지금까지 \(routineRounds)번" + (routinePaused ? ", 사용자가 잠깐 멈춰 둠" : "")
+                + ". 사용자의 말이 이 되풀이를 바꾸라는 것이면 repeat를 새로 부르고(새것으로 바뀜), 그만하라는 것이거나 새 부탁이 이 되풀이와 함께 갈 수 없으면 stop_repeat를 부르고, 상관없는 부탁이면 그대로 둡니다. 이 답이 computer 도구를 쓰는 동안에는 되풀이가 기다렸다가 답이 끝나면 이어집니다."
+        }
+        if let ended = routineEnded, Date().timeIntervalSince(ended.at) < 300 { return "조금 전까지 맥이 혼자 되풀이하던 것: \(ended.words)" }
+        return nil
+    }
+
+    /// From here on the Mac does it by itself, at its pace. `ghost` is the own cursor of the turn that asked for
+    /// it: the window it worked in is where the rounds go — or, where it had none yet, the window in front.
+    private func startRoutine(_ plan: LiveRoutine, ghost: GhostWorld?) {
+        endRoutine(nil)
+        routineID += 1
+        let id = routineID
+        if let ghost, !ghost.isBound, !ghost.usesScreen { ghost.bindFront() }
+        let hands = AssistantHands(world: ghost ?? world, options: handsOptions ?? .current, quick: quick)
+        hands.pace = pace
+        hands.hidden = center.hiddenIDs
+        hands.trace = trace
+        hands.onTrip = { [weak self, weak hands, weak ghost] stop in
+            guard let self, self.routineID == id else { return }
+            self.trace?("live: the watch ended the repeating (\(stop))")
+            self.endRoutine(Self.words(for: stop, by: hands?.touchedBy, locked: hands?.lockedOut ?? false, inWindow: ghost?.isBound ?? false, obstruction: hands?.obstruction))
+        }
+        routine = plan
+        routineRounds = 0
+        routinePaused = false
+        routineYields = nil
+        routineHands = hands
+        routineGhost = ghost
+        routineBegan = Date()
+        routineEnded = nil
+        stats.routines += 1
+        trace?(String(format: "live: repeating every %.2f s", plan.every))
+        routineTask = Task { [weak self] in await self?.repeatLoop(id, hands: hands, ghost: ghost) }
+        changed?()
+    }
+
+    /// The rounds. The pace holds from the start of one to the start of the next, whatever a round itself takes;
+    /// a new pace counts from the round that is waiting.
+    private func repeatLoop(_ id: Int, hands: AssistantHands, ghost: GhostWorld?) async {
+        var why: String?
+        do {
+            try await hands.hold()
+            guard routineID == id, let first = routine else { return }
+            // A spot is given in the picture the model decided from: the same picture once more, to find it by.
+            if first.steps.contains(where: { $0.input["coordinate"] != nil }) { _ = try await hands.see() }
+            var started = Date.distantPast
+            rounds: while routineID == id, let plan = routine {
+                try Task.checkCancellation()
+                // Held back by a word, or while a turn's own hands are at work.
+                if routinePaused || routineYields != nil {
+                    try await Task.sleep(nanoseconds: 40_000_000)
+                    continue
+                }
+                let due = started.addingTimeInterval(plan.every), now = Date()
+                if now < due {
+                    try await Task.sleep(nanoseconds: UInt64(max(0.004, min(0.04, due.timeIntervalSince(now))) * 1_000_000_000))
+                    continue
+                }
+                if now.timeIntervalSince(routineBegan) > LiveRoutine.longest {
+                    why = "30분 동안 되풀이해서 여기서 멈췄어"
+                    break
+                }
+                // On the beat where it can be kept; after a pause, from now.
+                started = now.timeIntervalSince(due) < plan.every ? due : now
+                for step in plan.steps {
+                    var failed = false
+                    let call = AssistantMessage.ToolCall(id: "routine", name: step.name, toolset: "computer", input: step.input, broken: false)
+                    _ = try await hands.result(for: call, first: false, failed: &failed)
+                    guard routineID == id else { return }
+                    if failed {
+                        why = "되풀이하던 동작이 거기서 안 돼서 멈췄어"
+                        break rounds
+                    }
+                }
+                routineRounds += 1
+                if let times = plan.times, routineRounds >= times {
+                    why = "\(routineRounds)번 다 했어"
+                    break
+                }
+            }
+        } catch {
+            guard routineID == id else { return }
+            if let stop = error as? AssistantHands.Stop {
+                why = Self.words(for: stop, by: hands.touchedBy, locked: hands.lockedOut, inWindow: ghost?.isBound ?? false, obstruction: hands.obstruction)
+                if stop == .notAllowed { center.needsAccessibility() }
+            } else if !(error is CancellationError), !Task.isCancelled {
+                why = "되풀이하다가 문제가 생겨서 멈췄어"
+            }
+        }
+        guard routineID == id else { return }
+        endRoutine(why)
+    }
+
+    /// Ends what is being repeated, and lets go of its window. `why` is the grey line the bar shows for it.
+    private func endRoutine(_ why: String?) {
+        guard let ended = routine else { return }
+        routineID += 1
+        routineTask?.cancel()
+        routineTask = nil
+        routineHands?.release()
+        routineHands = nil
+        routineGhost?.reset()
+        routineGhost = nil
+        routine = nil
+        routinePaused = false
+        routineYields = nil
+        routineEnded = ("\(ended.cadence) \(ended.steps.map(\.words).joined(separator: " → "))" + (ended.label.isEmpty ? "" : " (\(ended.label))")
+                        + "를 \(routineRounds)번 하고 끝남" + (why.map { $0.isEmpty ? "" : ": \($0)" } ?? ""), Date())
+        trace?("live: repeating ended after \(routineRounds) round(s)")
+        lastWords = Date()
+        // A turn that is under way has the bar: its own lines come first.
+        if let why, !why.isEmpty, isAwake, !isBusy {
+            reply = ""
+            note = why
+            replyDone = Date()
+        }
+        changed?()
+    }
+
+    /// A word about the pace of what is being repeated, understood on the Mac itself.
+    private func adjust(_ change: LiveRoutine.Change, by words: String) {
+        guard var plan = routine else { return }
+        let line: String
+        switch change {
+        case .pause:
+            routinePaused = true
+            line = "잠깐 멈췄어. \"계속\"이라고 하면 이어서 할게"
+        case .resume:
+            routinePaused = false
+            line = "이어서 할게"
+        case .faster, .slower, .every:
+            plan.every = plan.paced(change)
+            routine = plan
+            routinePaused = false
+            line = "이제 \(plan.cadence) 할게"
+        }
+        stats.adjusted += 1
+        lastWords = Date()
+        strangers = 0
+        trace?("live: the pace was changed by a word, without a model")
+        // A turn that is under way has the bar: the routine's own line shows the new pace.
+        if !isBusy {
+            said = words
+            reply = line
+            note = nil
+            replyDone = Date()
+        }
+        changed?()
     }
 
     // MARK: Debug
@@ -1655,6 +1926,12 @@ final class LiveTalk {
         case "typing":
             isTyping = true
             draft = "어디 눌러야 저장돼?"
+        case "routine", "routine-paused":
+            said = "2초마다 다음 쇼츠로 넘겨 줘"
+            routine = LiveRoutine(label: "다음 쇼츠", steps: [LiveRoutine.Step(name: "key", input: ["text": "Down"])], every: 2, times: nil)
+            routineRounds = 12
+            routinePaused = name == "routine-paused"
+            reply = routinePaused ? "잠깐 멈췄어. \"계속\"이라고 하면 이어서 할게" : "2초마다 넘길게. 그만하려면 \"멈춰\"라고 해"
         default: break
         }
         replyDone = .distantFuture

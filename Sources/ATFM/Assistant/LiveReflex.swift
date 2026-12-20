@@ -13,11 +13,13 @@ enum LiveReflex: Equatable {
     /// A scroll in the window in front: screenfuls down (negative: up), or all the way.
     case scroll(pages: Double, did: String)
     case open(String)
+    /// A web address in the default browser: a site everybody knows by its name, or a search for some words.
+    case visit(String, did: String)
 
     /// What the bar says when it has done it.
     var did: String {
         switch self {
-        case .key(_, _, let did), .scroll(_, let did): return did
+        case .key(_, _, let did), .scroll(_, let did), .visit(_, let did): return did
         case .open(let name): return "\(name) 열었어"
         }
     }
@@ -52,6 +54,59 @@ enum LiveReflex: Equatable {
         return table
     }()
 
+    /// Sites everybody knows by a name, as they are said (without spaces). An app of the same name comes first.
+    private static let sites: [String: (title: String, url: String)] = {
+        let list: [([String], String, String)] = [
+            (["유튜브", "유투브", "youtube"], "유튜브", "https://www.youtube.com"),
+            (["쇼츠", "유튜브쇼츠", "유투브쇼츠", "youtubeshorts", "shorts"], "쇼츠", "https://www.youtube.com/shorts"),
+            (["구글", "google"], "구글", "https://www.google.com"),
+            (["네이버", "naver"], "네이버", "https://www.naver.com"),
+            (["지메일", "gmail"], "Gmail", "https://mail.google.com"),
+            (["구글드라이브", "googledrive"], "구글 드라이브", "https://drive.google.com"),
+            (["구글캘린더", "googlecalendar"], "구글 캘린더", "https://calendar.google.com"),
+            (["구글독스", "구글문서", "googledocs"], "구글 문서", "https://docs.google.com/document"),
+            (["새구글독스", "새구글문서", "구글독스새로", "구글문서새로"], "새 구글 문서", "https://docs.new"),
+            (["새구글시트", "구글시트새로"], "새 구글 시트", "https://sheets.new"),
+            (["새구글슬라이드", "구글슬라이드새로"], "새 구글 슬라이드", "https://slides.new"),
+            (["깃허브", "깃헙", "github"], "GitHub", "https://github.com"),
+            (["넷플릭스", "netflix"], "넷플릭스", "https://www.netflix.com"),
+            (["인스타", "인스타그램", "instagram"], "인스타그램", "https://www.instagram.com"),
+            (["트위터", "twitter"], "X", "https://x.com"),
+            (["틱톡", "tiktok"], "틱톡", "https://www.tiktok.com"),
+            (["레딧", "reddit"], "레딧", "https://www.reddit.com"),
+            (["치지직", "chzzk"], "치지직", "https://chzzk.naver.com"),
+            (["트위치", "twitch"], "트위치", "https://www.twitch.tv"),
+            (["나무위키"], "나무위키", "https://namu.wiki"),
+            (["위키백과", "위키피디아", "wikipedia"], "위키백과", "https://ko.wikipedia.org"),
+            (["챗지피티", "chatgpt"], "ChatGPT", "https://chatgpt.com"),
+        ]
+        var table: [String: (title: String, url: String)] = [:]
+        for (names, title, url) in list { for name in names { table[name] = (title, url) } }
+        return table
+    }()
+
+    /// "서울 날씨 검색해 줘": the words to look for, when the sentence is nothing but that. Not what is about
+    /// something on screen ("이거 검색해 줘") or about a search inside a site ("유튜브에서 …"): those need a model.
+    static func query(_ text: String) -> String? {
+        var words = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        while let last = words.last, ".!?~ ".contains(last) { words.removeLast() }
+        guard let found = words.range(of: #"\s*(검색|구글링)\s*(좀\s*)?(해\s*주세요|해\s*줄래요?|해\s*줘\s*봐|해\s*줘요?|해\s*봐|해)?$"#, options: .regularExpression),
+              found.lowerBound > words.startIndex else { return nil }
+        var query = String(words[words.startIndex..<found.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        for name in ["클로드야", "클로드", "끌로드", "Claude", "claude"] where query.hasPrefix(name) {
+            query = String(query.dropFirst(name.count)).trimmingCharacters(in: CharacterSet(charactersIn: " ,"))
+            break
+        }
+        for place in ["구글에서", "구글에", "구글로", "인터넷에서", "인터넷에", "웹에서", "웹에"] where query.hasPrefix(place + " ") {
+            query = String(query.dropFirst(place.count)).trimmingCharacters(in: .whitespaces)
+            break
+        }
+        guard query.count >= 2, query.count <= 30 else { return nil }
+        let pointing = ["이거", "이것", "이걸", "저거", "저것", "그거", "그것", "그걸", "여기", "저기", "화면", "에서", "선택", "드래그", "방금", "아까"]
+        guard !pointing.contains(where: query.contains) else { return nil }
+        return query
+    }
+
     /// The endings that only make a command polite, longest first.
     private static let endings = ["해주세요", "해줄래요", "해줄래", "해줘봐", "해줘요", "해줘", "해봐", "해요", "해라", "주세요", "줄래요", "줄래", "줘봐", "줘요", "줘", "봐", "해", "please"]
     private static let names = ["클로드야", "클로드", "끌로드", "claude"]
@@ -79,8 +134,16 @@ enum LiveReflex: Equatable {
         for opener in openers where bare.hasSuffix(opener) && bare.count > opener.count {
             let name = String(bare.dropLast(opener.count))
             // "…에서 …", "…을 …": a sentence about something in an app, not the app.
-            guard name.count >= 2, name.count <= 16, !name.contains("에서"), knows(name) else { return nil }
-            return .open(name)
+            guard name.count >= 2, name.count <= 16, !name.contains("에서") else { return nil }
+            if knows(name) { return .open(name) }
+            // No app of that name: a site everybody calls that.
+            if let site = sites[name] { return .visit(site.url, did: "\(site.title) 열었어") }
+            return nil
+        }
+        // Everything but plain letters and digits is escaped: the address has to be one on any macOS.
+        let plainOnes = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
+        if let query = query(text), let escaped = query.addingPercentEncoding(withAllowedCharacters: plainOnes) {
+            return .visit("https://www.google.com/search?q=\(escaped)", did: "\"\(query)\" 검색했어")
         }
         return nil
     }

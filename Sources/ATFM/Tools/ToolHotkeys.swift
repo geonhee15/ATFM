@@ -38,6 +38,9 @@ final class ToolHotkeys {
     }
 
     private(set) var combos: [Action: KeyCombo]
+    /// Shortcuts of what is put away: not registered, so the keys go to whatever app wants them.
+    var disabled: Set<Action> = [] { didSet { if disabled != oldValue, isRegistered { registerAll() } } }
+    @ObservationIgnored private var isRegistered = false
     private(set) var recording: Action?
     private(set) var message: String?
 
@@ -81,8 +84,9 @@ final class ToolHotkeys {
 
     func registerAll() {
         unregisterAll()
+        isRegistered = true
         var problems: [String] = []
-        for action in Action.allCases {
+        for action in Action.allCases where !disabled.contains(action) {
             let combo = combo(for: action)
             switch HotkeyCenter.shared.register(combo, action: { [weak self] in self?.handlers[action]?() }) {
             case .success(let id):
@@ -94,11 +98,11 @@ final class ToolHotkeys {
         message = problems.isEmpty ? nil : problems.joined(separator: "\n")
         guard ProcessInfo.processInfo.environment["ATFM_DEBUG_DATA_DIR"] == nil else { return }       // a debug run leaves the user's keys alone
         mediaKeys.onKey = { [weak self] combo in
-            guard let self, self.recording == nil, let action = Action.allCases.first(where: { self.combo(for: $0) == combo }) else { return false }
+            guard let self, self.recording == nil, let action = Action.allCases.first(where: { !self.disabled.contains($0) && self.combo(for: $0) == combo }) else { return false }
             DispatchQueue.main.async { self.handlers[action]?() }
             return true
         }
-        mediaKeys.combos = Action.allCases.map(combo(for:))
+        mediaKeys.combos = Action.allCases.filter { !disabled.contains($0) }.map(combo(for:))
         mediaKeys.refresh()             // the permission may have been given since
     }
 
@@ -112,7 +116,7 @@ final class ToolHotkeys {
 
     @discardableResult
     func set(_ combo: KeyCombo, for action: Action) -> Bool {
-        if let other = Action.allCases.first(where: { $0 != action && self.combo(for: $0) == combo }) {
+        if let other = Action.allCases.first(where: { $0 != action && !disabled.contains($0) && self.combo(for: $0) == combo }) {
             message = "\(combo.display)는 이미 '\(other.title)'에 쓰고 있어요"
             registerAll()
             return false

@@ -84,6 +84,8 @@ struct PaletteWorld {
     var stopwatchHasTime = false
     var awake = false
     var watching = false
+    /// The always-on watcher is put away: it is not offered.
+    var watchArchived = false
     var phoneOn = false
     var phoneConnected = false
     var privacyOn = false
@@ -173,8 +175,10 @@ enum PaletteCatalog {
             ["잠자기 방지", "잠들지 않게", "awake", "caffeine", "카페인", "keep awake"])
         add("privacy", world.privacyOn ? "채팅 프라이버시 끄기" : "채팅 프라이버시 켜기", world.privacyOn ? "eye" : "eye.slash", .chatPrivacy(!world.privacyOn),
             ["chat privacy", "대화 가리기", "블러"])
-        add("watch", world.watching ? "상시 감시 끄기" : "상시 감시 켜기", world.watching ? "eye.slash.circle" : "eye.circle", .assistantWatch(!world.watching),
-            ["assistant watch", "어시스턴트", "화면 지켜보기"])
+        if !world.watchArchived {
+            add("watch", world.watching ? "상시 감시 끄기" : "상시 감시 켜기", world.watching ? "eye.slash.circle" : "eye.circle", .assistantWatch(!world.watching),
+                ["assistant watch", "어시스턴트", "화면 지켜보기"])
+        }
         add("phone", world.phoneOn ? "폰 연결 끄기" : "폰 연결 켜기", world.phoneOn ? "iphone.slash" : "smartphone", .phoneLink(!world.phoneOn),
             ["phone link", "핸드폰", "휴대폰", "안드로이드", "알림 받기"])
         if world.phoneConnected { add("phone.ring", "폰 울리기", "bell.and.waves.left.and.right", .phoneRing, ["find my phone", "폰 찾기", "핸드폰 찾기", "휴대폰 찾기", "벨"]) }

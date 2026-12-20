@@ -386,6 +386,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .palette: { [weak self] in self?.palettePanel?.toggle() },
             .fileTag: { [weak self] in self?.tagFinderSelection() },
         ]
+        // The always-on watcher is put away: its shortcut is not taken either.
+        let followArchive = { [weak self] in
+            guard let self else { return }
+            self.screenTools.hotkeys.disabled = self.assistant?.watchArchived == true ? [.assistantWatch] : []
+        }
+        followArchive()
+        assistant.archiveChanged = followArchive
         audioEditor.notify = { [weak self] title, message in
             self?.screenTools.hud.show(.message("\(title) · \(message)", symbol: "waveform"), duration: 2.5)
         }
@@ -1015,6 +1022,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         world.stopwatchHasTime = timers.stopwatchElapsed() > 0
         world.awake = keepAwake.isActive
         world.watching = assistant?.isWatching ?? false
+        world.watchArchived = assistant?.watchArchived ?? false
         world.phoneOn = phone?.isOn ?? false
         world.phoneConnected = phone?.isConnected ?? false
         world.privacyOn = chatPrivacy.isEnabled
@@ -1294,10 +1302,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(find)
         menu.addItem(.separator())
         if let assistant, assistant.hasKey {
-            let watch = NSMenuItem(title: "상시 감시", action: #selector(toggleAssistantWatching), keyEquivalent: "")
-            watch.target = self
-            watch.state = assistant.isWatching ? .on : .off
-            menu.addItem(watch)
+            if !assistant.watchArchived {
+                let watch = NSMenuItem(title: "상시 감시", action: #selector(toggleAssistantWatching), keyEquivalent: "")
+                watch.target = self
+                watch.state = assistant.isWatching ? .on : .off
+                menu.addItem(watch)
+            }
             let help = NSMenuItem(title: "도움 부르기", action: #selector(callAssistant), keyEquivalent: "")
             help.target = self
             menu.addItem(help)

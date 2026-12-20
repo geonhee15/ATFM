@@ -767,7 +767,9 @@ final class AssistantHands {
             did["key", default: 0] += 1
         case "wait":
             onStep?("기다리는 중")
-            try await pause(min(10, max(0, (input["duration"] as? NSNumber)?.doubleValue ?? 1)))
+            // As long as it was asked for: a wait is how a pace the user named is kept ("2초 간격으로"). It used
+            // to be cut short with the hands' own little waits, and "every two seconds" became every half one.
+            try await pause(min(60, max(0, (input["duration"] as? NSNumber)?.doubleValue ?? 1)), always: true)
             return ok
         default:
             throw Refused(reason: "\(name) is not available here.")

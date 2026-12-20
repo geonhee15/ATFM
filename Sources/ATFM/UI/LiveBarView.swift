@@ -115,8 +115,8 @@ struct LiveBarView: View {
         HStack(spacing: 9) {
             LiveOrb(phase: talk.phase, level: talk.level, size: 26)
             middle
-            if talk.isBusy {
-                round("stop.fill", tint: .red, help: "멈추기 (마우스나 키보드를 건드려도 멈춰요)") { talk.stop() }
+            if talk.isBusy || talk.isRepeating {
+                round("stop.fill", tint: .red, help: talk.isBusy ? "멈추기 (마우스나 키보드를 건드려도 멈춰요)" : "되풀이 멈추기 (\"멈춰\"라고 말해도 돼요)") { talk.stop() }
             }
             micButton
             round("xmark", tint: .secondary, help: "재우기 (⌘F1) — 마이크와 화면 보기를 끔") { talk.sleep() }
@@ -126,8 +126,14 @@ struct LiveBarView: View {
         .frame(width: Self.width, height: 44)
         .background(CardGlass(radius: 22, wash: wash))
         .background(shadow(22))
-        .overlay(Capsule().strokeBorder(talk.phase == .working ? Theme.accent.opacity(0.75) : border, lineWidth: talk.phase == .working ? 1.5 : 1).allowsHitTesting(false))
+        .overlay(Capsule().strokeBorder(atWork ? Theme.accent.opacity(0.75) : border, lineWidth: atWork ? 1.5 : 1).allowsHitTesting(false))
     }
+
+    /// The hands are at work, or the Mac is repeating something by itself.
+    private var atWork: Bool { talk.phase == .working || (talk.isRepeating && !talk.routinePaused) }
+
+    /// The one line is about what is being repeated.
+    private var showsRoutine: Bool { talk.isRepeating && talk.phase == .idle }
 
     @ViewBuilder
     private var middle: some View {
@@ -141,6 +147,11 @@ struct LiveBarView: View {
         } else {
             Button { talk.startTyping() } label: {
                 HStack(spacing: 6) {
+                    if showsRoutine {
+                        Image(systemName: talk.routinePaused ? "pause.fill" : "repeat")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Theme.accent)
+                    }
                     Text(line.text)
                         .font(.system(size: 12.5, weight: line.strong ? .medium : .regular))
                         .foregroundStyle(line.strong ? .primary : .secondary)
@@ -171,6 +182,8 @@ struct LiveBarView: View {
         case .working: return (talk.activity.isEmpty ? "대신 하는 중" : talk.activity, true)
         case .asking: return ("대답을 기다리는 중 — 응 / 아니", false)
         case .idle:
+            // What the Mac repeats by itself, and how often it has: said over it, a word changes its pace.
+            if let routine = talk.routineLine { return (routine, true) }
             switch talk.mic {
             case .on:
                 if talk.nameOnly { return ("\"클로드\"라고 부르거나, 눌러서 써 줘", false) }

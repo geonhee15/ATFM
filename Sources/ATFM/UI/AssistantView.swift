@@ -18,6 +18,8 @@ struct AssistantView: View {
     @State private var showAllTold = false
     @State private var freshlyTold: Set<String> = []
     @State private var toldJump = 0
+    /// The section of what is put away is open.
+    @State private var showsArchive = ProcessInfo.processInfo.environment["ATFM_DEBUG_ASSISTANT_ARCHIVE_OPEN"] == "1"
     @FocusState private var tellFocused: Bool
     @Environment(\.colorScheme) private var scheme
 
@@ -31,16 +33,27 @@ struct AssistantView: View {
                     if !canSee { permissionCard("화면 기록 권한이 필요해요", "화면을 봐야 도와줄 수 있어요. 허용한 뒤 ATFM을 다시 실행해 주세요.", "Privacy_ScreenCapture") }
                     if let at = center.leftover { leftoverCard(at) }
                     liveCard
-                    watchCard
+                    if !center.watchArchived { watchCard }
                     shortcutCard
                     handsCard
                     if center.lacksAccessibility { permissionCard("대신 조작하려면 손쉬운 사용 권한이 필요해요", "대신 해 달라고 부탁할 때만 써요.", "Privacy_Accessibility") }
-                    notesCard
-                    learningCard
+                    if !center.watchArchived {
+                        notesCard
+                        learningCard
+                    }
                     memoryCard
                     moneyCard
                     hiddenCard
                     toldCard.id("told")
+                    if center.watchArchived {
+                        archiveCard
+                        if showsArchive {
+                            // As it was left: to be looked at, not to be switched on from in here.
+                            watchCard.disabled(true).opacity(0.55)
+                            notesCard.opacity(0.75)
+                            learningCard.opacity(0.75)
+                        }
+                    }
                 }
                 .padding(.bottom, 4)
             }
@@ -302,6 +315,41 @@ struct AssistantView: View {
         }
     }
 
+    // MARK: Put away
+
+    /// The always-on watcher, put away: it does not run, and nothing switches it on until it is taken out.
+    private var archiveCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button { withAnimation(.snappy(duration: 0.22)) { showsArchive.toggle() } } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "archivebox").font(.system(size: 17, weight: .medium)).foregroundStyle(.secondary).frame(width: 28)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("보관함 · 상시 감시").font(.system(size: 14, weight: .semibold))
+                        Text("지금은 쓰지 않아요. 화면을 지켜보지 않고, 단축키 · 메뉴 · 명령 팔레트로도 켜지지 않아요.")
+                            .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 8)
+                    Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundStyle(.tertiary)
+                        .rotationEffect(.degrees(showsArchive ? 90 : 0))
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if showsArchive {
+                Divider().opacity(0.5)
+                Text("상시 감시는 켜 두면 화면을 계속 지켜보다가 먼저 말을 거는 기능이에요. 부를 때만 보는 라이브 바(\(hotkeys.combo(for: .assistantHelp).display))와는 따로 돌아요. 설정, 그동안의 감시 노트, 언제 도울지 배운 것은 아래에 그대로 남아 있어요.")
+                    .font(.system(size: 11)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Button("다시 꺼내 쓰기") { withAnimation(.snappy(duration: 0.25)) { center.watchArchived = false } }.controlSize(.small)
+                    Text("꺼내면 원래 자리로 돌아오고, 꺼진 채로 있어요.").font(.system(size: 10.5)).foregroundStyle(.tertiary)
+                    Spacer()
+                }
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 12)
+        .card()
+    }
+
     // MARK: Watching
 
     private var watchCard: some View {
@@ -508,7 +556,7 @@ struct AssistantView: View {
     private var shortcutCard: some View {
         VStack(alignment: .leading, spacing: 0) {
             HotkeyRow(action: .assistantHelp, hotkeys: hotkeys)
-            HotkeyRow(action: .assistantWatch, hotkeys: hotkeys)
+            if !center.watchArchived { HotkeyRow(action: .assistantWatch, hotkeys: hotkeys) }
             if let message = hotkeys.message { Text(message).font(.system(size: 11)).foregroundStyle(.red).padding(.horizontal, 14).padding(.bottom, 6) }
             if !trusted {
                 VStack(alignment: .leading, spacing: 3) {
@@ -781,6 +829,7 @@ struct AssistantView: View {
             }
             if center.dayLimit > 0 { UsageBar(fraction: today.watching / center.dayLimit, color: Theme.accent, height: 6) }
             Text(String(format: "오늘 지켜보기 $%.2f (%d번 보여 줌) · 돕기 $%.2f", today.watching, today.looks, today.helping)).font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary)
+            if !center.watchArchived {
             HStack {
                 Text("지켜보기 한도").font(.system(size: 12))
                 Spacer()
@@ -789,6 +838,7 @@ struct AssistantView: View {
             }
             Text("한도에 닿으면 감시만 쉬고, 직접 부르는 도움은 계속 돼요. 실시간으로 볼 때는 한도의 절반을 쓰면 보여 주는 간격이 2배, 80%를 쓰면 4배로 늘어나요.")
                 .font(.system(size: 10.5)).foregroundStyle(.tertiary).fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(14)
         .card()
