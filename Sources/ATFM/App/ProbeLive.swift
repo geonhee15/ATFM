@@ -241,6 +241,20 @@ extension Probe {
                   "\(key("새 탭 열어 줘")) \(key("다음 탭으로 가 줘")) \(key("이전 탭")) \(key("뒤로 가 줘")) \(key("새로고침 해 줘")) \(key("확대해 줘"))")
             check("말 전체가 그 명령일 때만: 더 붙은 말 · 하지 말라는 말 · 다른 말은 아님", key("스크롤 내려서 댓글 찾아 줘") == "-" && key("새 탭에서 유튜브 열어 줘") == "-" && key("스크롤 내리지 마") == "-"
                   && key("뒤로 가지 말고 기다려") == "-" && key("이거 뭐야?") == "-" && key("탭 닫아 줘") == "-" && key("") == "-")
+            check("복사 · 붙여넣기 · 되돌리기 · 전체 선택 · 닫은 탭 · 주소창", key("복사해 줘") == "8c" && key("이거 복사해 줄래?") == "8c" && key("붙여넣어 줘") == "9c" && key("여기에 붙여 줘") == "9c"
+                  && key("잘라내 줘") == "7c" && key("되돌려 줘") == "6c" && key("실행 취소해 줘") == "6c" && key("다시 실행") == "6cs" && key("전체 선택해 줘") == "0c"
+                  && key("닫은 탭 다시 열어 줘") == "17cs" && key("주소창 눌러 줘") == "37c",
+                  "\(key("복사해 줘")) \(key("붙여넣어 줘")) \(key("여기에 붙여 줘")) \(key("되돌려 줘")) \(key("다시 실행")) \(key("전체 선택해 줘")) \(key("닫은 탭 다시 열어 줘")) \(key("주소창 눌러 줘"))")
+            check("몇 번째 탭", key("세 번째 탭으로 가 줘") == "20c" && key("첫 번째 탭") == "18c" && key("5번 탭 보여 줘") == "23c" && key("마지막 탭으로 가 줘") == "25c" && key("이번 탭 닫아 줘") == "-"
+                  && key("아홉 번째 탭") == "-", "\(key("세 번째 탭으로 가 줘")) \(key("첫 번째 탭")) \(key("5번 탭 보여 줘")) \(key("마지막 탭으로 가 줘"))")
+            check("더 붙은 말은 여전히 아님", key("이 문단 복사해서 메모에 붙여 줘") == "-" && key("복사하지 마") == "-" && key("붙여넣고 엔터 쳐 줘") == "-" && key("저장해 줘") == "-" && key("엔터 쳐 줘") == "-")
+            func site(_ text: String) -> String { LiveReflex.siteQuery(text).map { "\($0.title)|\($0.query)" } ?? "-" }
+            check("사이트 안에서 찾기: 그 사이트와 찾을 말", site("유튜브에서 고양이 영상 검색해 줘") == "유튜브|고양이 영상" && site("네이버에서 서울 날씨 찾아 줘") == "네이버|서울 날씨"
+                  && site("클로드, 깃허브에서 swift argument parser 검색") == "GitHub|swift argument parser" && site("유튜브에서 검색 엔진 최적화를 검색해 줄래?") == "유튜브|검색 엔진 최적화"
+                  && site("구글 지도에서 강남역 맛집 찾아봐 줘") == "구글 지도|강남역 맛집",
+                  "\(site("유튜브에서 고양이 영상 검색해 줘")) · \(site("네이버에서 서울 날씨 찾아 줘")) · \(site("클로드, 깃허브에서 swift argument parser 검색")) · \(site("유튜브에서 검색 엔진 최적화를 검색해 줄래?")) · \(site("구글 지도에서 강남역 맛집 찾아봐 줘"))")
+            check("화면의 것 · 틀어 달라는 말 · 모르는 사이트 · 찾을 말이 없는 것은 아님", site("유튜브에서 이거 검색해 줘") == "-" && site("유튜브에서 뉴진스 노래 틀어 줘") == "-" && site("우리 학교 홈페이지에서 급식 검색해 줘") == "-"
+                  && site("유튜브에서 찾아 줘") == "-" && site("유튜브 열어 줘") == "-" && site("유튜브에서 방금 본 영상 찾아 줘") == "-")
             let knows: (String) -> Bool = { $0 == "사파리" }
             check("앱 하나의 이름뿐일 때만 앱 열기", LiveReflex.match("사파리 열어 줘", knows: knows) == .open("사파리") && LiveReflex.match("사파리 좀 켜 줄래", knows: knows) == .open("사파리")
                   && LiveReflex.match("사파리에서 뉴스 열어 줘", knows: knows) == nil && LiveReflex.match("크롬 열어 줘", knows: knows) == nil && LiveReflex.match("열어 줘", knows: knows) == nil)
@@ -872,6 +886,50 @@ extension Probe {
                     return nil
                 }
                 func leave() { left += 1 }
+                /// What the app says can be pressed; `late`: how many times it is asked before any of it is there.
+                var things: [GhostElement] = []
+                var late = 0, asks = 0
+                /// The menu a right click opens (none: the app shows no menu of its own), what of it is off, and
+                /// what hangs under an item.
+                var menuTitles: [String] = []
+                var menuOff: Set<String> = []
+                var submenus: [String: [String]] = [:]
+                func contextMenu(at point: CGPoint, pick path: [String]) async -> GhostMenu {
+                    log.append("rightmenu \(Int(point.x)),\(Int(point.y))" + (path.isEmpty ? "" : " " + path.joined(separator: ">")))
+                    guard !menuTitles.isEmpty else { return .unseen }
+                    func shown(_ title: String) -> String { (menuOff.contains(title) ? "(꺼짐) " : "") + title + (submenus[title] == nil ? "" : " ▸") }
+                    guard let first = path.first else { return .opened(menuTitles.map(shown)) }
+                    guard let index = AXTarget.match(first, in: menuTitles) else { return .missing(first, among: menuTitles.map(shown)) }
+                    let title = menuTitles[index]
+                    if menuOff.contains(title) { return .off(title) }
+                    if let under = submenus[title] {
+                        guard path.count > 1 else { return .deeper(title, among: under) }
+                        guard let inner = AXTarget.match(path[1], in: under) else { return .missing(path[1], among: under) }
+                        log.append("pick \(title)>\(under[inner])")
+                        return .picked("\(title) → \(under[inner])")
+                    }
+                    log.append("pick \(title)")
+                    return .picked(title)
+                }
+                func elements(limit: Int) async -> [GhostElement] { Array(things.prefix(limit)) }
+                func press(named name: String, kind: String?, near: CGPoint?, wait: Double) async -> GhostNamed {
+                    let until = Date().addingTimeInterval(wait)
+                    while true {
+                        let there = asks >= late ? things : []
+                        asks += 1
+                        let fits = there.filter { $0.name == name && (kind == nil || $0.kind == kind) }
+                        let hit = near.flatMap { spot in fits.min { hypot($0.frame.midX - spot.x, $0.frame.midY - spot.y) < hypot($1.frame.midX - spot.x, $1.frame.midY - spot.y) } } ?? fits.first
+                        if let hit {
+                            guard hit.enabled else { return .refused("\(hit.kind) \"\(hit.name)\"은(는) 지금 누를 수 없음 (꺼져 있음)") }
+                            let middle = CGPoint(x: hit.frame.midX, y: hit.frame.midY)
+                            log.append("named \(hit.kind) \(hit.name) \(Int(middle.x)),\(Int(middle.y))")
+                            // A drawing says nothing of how it is pressed: that goes as a signal.
+                            return hit.kind == "그림" ? .signalled("\(hit.kind) \"\(hit.name)\"", at: middle) : .done("\(hit.kind) \"\(hit.name)\" 누름", at: middle)
+                        }
+                        if Date() >= until { return .missing(among: there.map { "\($0.kind) \"\($0.name)\"" }) }
+                        try? await Task.sleep(nanoseconds: 20_000_000)
+                    }
+                }
                 func scroll(at point: CGPoint, down: Double, right: Double) -> String? {
                     log.append("scroll \(Int(down))")
                     return nil
@@ -953,7 +1011,7 @@ extension Probe {
                     check("그 뒤의 사진은 그 창만 보여 준다고 알림", hasImage(inner(back.last ?? [:])) && said(back.last ?? [:]).contains("only the window"), said(back.last ?? [:]))
                     check("전용 커서의 규칙과 도구가 요청에 들어감", g.log.calls[0].system.contains("전용 커서") && !g.log.calls[0].system.contains("건드리면 그 자리에서 멈추게")
                           && g.log.calls[0].tools.contains { $0["name"] as? String == "menu" } && g.log.calls[0].tools.contains { $0["name"] as? String == "use_real_mouse" })
-                    check("처음에는 진짜 화면을 보고, 일할 창은 첫 동작의 자리에서 정함", g.world.looks >= 1 && g.finder.asked.first == "point", "\(g.world.looks) \(g.finder.asked)")
+                    check("처음에는 진짜 화면을 보고, 일할 창은 첫 동작의 자리에서 정함", g.world.looks >= 1 && g.finder.asked.first { $0 != "front" } == "point", "\(g.world.looks) \(g.finder.asked)")
                 }
                 do {
                     let (plain, plainLog) = bar(FakeWorld(), [done("응.")], name: "ghost-off")
@@ -1102,7 +1160,7 @@ extension Probe {
                     g.talk.take("젠에서 구글 독스 새로 열어 줘", spoken: true)
                     await settled(g.talk)
                     let opened = g.log.calls.count > 1 ? results(g.log.calls[1]) : [], good = g.log.calls.count > 2 ? results(g.log.calls[2]) : [], bad = g.log.calls.count > 3 ? results(g.log.calls[3]) : []
-                    check("open으로 연 앱의 창이 일하는 창이 됨", g.finder.asked == ["pid"] && hasImage(inner(opened.first ?? [:])) && said(opened.first ?? [:]).contains("only the window"), "\(g.finder.asked) · \(said(opened.first ?? [:]))")
+                    check("open으로 연 앱의 창이 일하는 창이 됨", g.finder.asked.filter { $0 != "front" } == ["pid"] && hasImage(inner(opened.first ?? [:])) && said(opened.first ?? [:]).contains("only the window"), "\(g.finder.asked) · \(said(opened.first ?? [:]))")
                     check("메뉴를 이름으로 고르고, 그 뒤 사진이 함께 감", g.target.log.contains("menu 파일>새로운 탭") && hasImage(inner(good.first ?? [:])) && said(good.first ?? [:]).contains("고름"), "\(g.target.log)")
                     check("없는 메뉴는 거기 있는 이름과 함께 알림", bad.first?["is_error"] as? Bool == true && said(bad.first ?? [:]).contains("새로운 윈도우"), said(bad.first ?? [:]))
                     check("스크롤도 그 창으로만", g.target.log.contains("scroll 300") && g.world.posted.isEmpty && g.talk.reply == "열었어.", "\(g.target.log) · \(g.world.words)")
@@ -1600,7 +1658,8 @@ extension Probe {
                       "\(log.calls.count) · \(back.map { said($0) })")
                 talk.take("하나 더 부탁할게", spoken: true)
                 await settled(talk)
-                check("동작 없이 finish만 부르면 끝내지 않음", log.calls.count == 4 && talk.reply == "응." && said(results(log.calls[3]).first ?? [:]).contains("동작이 없어서"), "\(log.calls.count) · \(talk.reply)")
+                check("finish만 혼자 부르면 그 말로 끝냄 (같은 말을 하려고 요청을 한 번 더 보내지 않음)", log.calls.count == 3 && talk.reply == "했어" && talk.note == nil && talk.stats.oneShots == 0,
+                      "\(log.calls.count) · \(talk.reply) · \(talk.stats.oneShots)")
             }
 
             print("live probe: 화면이 멈추기를 기다리기 (실제 속도로)")
@@ -2208,15 +2267,209 @@ extension Probe {
                 g.talk.take("서울 날씨 검색해 줘", spoken: true)
                 await settled(g.talk)
                 check("찾을 말뿐인 검색도", asked.list.last == "-|https://www.google.com/search?q=%EC%84%9C%EC%9A%B8%20%EB%82%A0%EC%94%A8" && g.talk.reply == "\"서울 날씨\" 검색했어" && g.log.calls.isEmpty, "\(asked.list.last ?? "-") · \(g.talk.reply)")
+                g.talk.take("유튜브에서 고양이 영상 검색해 줘", spoken: true)
+                await settled(g.talk)
+                check("그 사이트 안에서 찾으라는 말은 그 사이트의 검색 주소로", asked.list.last == "-|https://www.youtube.com/results?search_query=%EA%B3%A0%EC%96%91%EC%9D%B4%20%EC%98%81%EC%83%81"
+                      && g.talk.reply == "유튜브에서 \"고양이 영상\" 검색했어" && g.log.calls.isEmpty, "\(asked.list.last ?? "-") · \(g.talk.reply)")
                 g.talk.take("이거 검색해 줘", spoken: true)
                 await settled(g.talk)
-                g.talk.take("유튜브에서 고양이 검색해 줘", spoken: true)
+                g.talk.take("유튜브에서 이 노래 틀어 줘", spoken: true)
                 await settled(g.talk)
-                check("화면의 것이나 사이트 안에서 찾으라는 말은 모델에게", asked.list.count == 2 && g.log.calls.count == 2, "\(asked.list.count) \(g.log.calls.count)")
+                check("화면의 것을 찾거나 거기서 틀어 달라는 말은 모델에게", asked.list.count == 3 && g.log.calls.count == 2, "\(asked.list.count) \(g.log.calls.count)")
                 g.talk.knowsApp = { $0 == "유튜브" }
                 g.talk.take("유튜브 열어 줘", spoken: true)
                 await settled(g.talk)
                 check("같은 이름의 앱이 있으면 앱이 먼저", asked.list.last == "유튜브|-", asked.list.last ?? "-")
+            }
+
+            print("live probe: 오른쪽 클릭 메뉴 · 이름으로 누르기 · 다시 보지 않고 끝내기")
+            do {
+                let spot: [NSNumber] = [400, 300]
+                @MainActor func menus(_ target: FakeTarget) {
+                    target.menuTitles = ["복사", "이름 바꾸기…", "공유", "지우기"]
+                    target.menuOff = ["지우기"]
+                    target.submenus = ["공유": ["메일", "메시지"]]
+                }
+                do {
+                    // Not knowing what is there: a right click tells the names, and the pick goes by name.
+                    let g = ghostly([turn(use("a", "right_click", ["coordinate": spot])),
+                                     turn(tool("b", "context_menu", ["coordinate": spot, "path": ["복사"]]), tool("f", "finish", ["say": "복사했어"]))], name: "menu-two")
+                    menus(g.target)
+                    g.talk.take("거기 오른쪽 클릭해서 복사해 줘", spoken: true)
+                    await settled(g.talk)
+                    let back = g.log.calls.count > 1 ? results(g.log.calls[1]) : []
+                    check("오른쪽 클릭의 결과에 메뉴 항목의 이름이 글로 오고 사진도 함께 옴", said(back.first ?? [:]).contains("메뉴가 열림") && said(back.first ?? [:]).contains("이름 바꾸기…")
+                          && said(back.first ?? [:]).contains("공유 ▸") && said(back.first ?? [:]).contains("(꺼짐) 지우기") && hasImage(inner(back.first ?? [:])) && back.first?["is_error"] == nil,
+                          said(back.first ?? [:]))
+                    check("그다음 답에서 이름으로 고르고, 화면이 그대로여도 다시 보지 않고 끝냄", g.log.calls.count == 2 && g.talk.reply == "복사했어" && g.talk.note == nil
+                          && g.target.log == ["rightmenu 400,300", "rightmenu 400,300 복사", "pick 복사"] && g.world.posted.isEmpty && g.talk.stats.oneShots == 1,
+                          "\(g.log.calls.count) · \(g.talk.reply) · \(g.target.log) · \(g.world.words)")
+                    check("오른쪽 클릭 메뉴 · 이름으로 누르기의 규칙과 도구가 요청에 들어감", g.log.calls[0].system.contains("오른쪽 클릭 메뉴") && g.log.calls[0].system.contains("이름으로 누르기")
+                          && g.log.calls[0].tools.contains { $0["name"] as? String == "context_menu" } && g.log.calls[0].tools.contains { $0["name"] as? String == "press" })
+                }
+                do {
+                    // Knowing the name: one answer, one request.
+                    let g = ghostly([turn(tool("a", "context_menu", ["coordinate": spot, "path": ["공유", "메일"]]), tool("f", "finish", ["say": "메일로 공유했어"]))], name: "menu-one")
+                    menus(g.target)
+                    g.talk.take("그거 메일로 공유해 줘", spoken: true)
+                    await settled(g.talk)
+                    check("이름을 알면 열고 고르는 것까지 한 번에, 하위 메뉴도", g.log.calls.count == 1 && g.talk.reply == "메일로 공유했어" && g.target.log == ["rightmenu 400,300 공유>메일", "pick 공유>메일"]
+                          && g.world.looks == 1 && g.cursor.list.contains("400,300 눌림"), "\(g.log.calls.count) · \(g.target.log) · \(g.world.looks) · \(g.cursor.list)")
+                }
+                do {
+                    let g = ghostly([turn(tool("a", "context_menu", ["coordinate": spot, "path": ["없는 것"]])), turn(tool("b", "context_menu", ["coordinate": spot, "path": ["지우기"]])),
+                                     turn(tool("c", "context_menu", ["coordinate": spot, "path": ["공유"]])), done("못 골랐어.")], name: "menu-wrong")
+                    menus(g.target)
+                    g.talk.take("거기서 없는 것 골라 줘", spoken: true)
+                    await settled(g.talk)
+                    let wrong = g.log.calls.count > 1 ? results(g.log.calls[1]) : [], off = g.log.calls.count > 2 ? results(g.log.calls[2]) : [], deep = g.log.calls.count > 3 ? results(g.log.calls[3]) : []
+                    check("없는 이름이면 고르지 않고 거기 있던 이름들을 알림", wrong.first?["is_error"] as? Bool == true && said(wrong.first ?? [:]).contains("없어서") && said(wrong.first ?? [:]).contains("이름 바꾸기…"),
+                          said(wrong.first ?? [:]))
+                    check("꺼진 항목은 고르지 않음", off.first?["is_error"] as? Bool == true && said(off.first ?? [:]).contains("꺼져"), said(off.first ?? [:]))
+                    check("고르지 못했을 때는 그 창의 지금 사진을 함께 돌려줌 (그 동작이 일하는 창을 정한 것일 수 있음)", hasImage(inner(wrong.first ?? [:])) && hasImage(inner(off.first ?? [:])))
+                    check("하위 메뉴만 가리키면 그 안의 이름들을 알림", deep.first?["is_error"] as? Bool == true && said(deep.first ?? [:]).contains("메시지"), said(deep.first ?? [:]))
+                    check("그 어느 것도 고른 것으로 치지 않음", !g.target.log.contains { $0.hasPrefix("pick") } && g.talk.reply == "못 골랐어.", "\(g.target.log)")
+                }
+                do {
+                    // A page that draws its own menu: no menu of the app's appears.
+                    let g = ghostly([turn(use("a", "right_click", ["coordinate": spot])), done("메뉴가 떴어.")], name: "menu-drawn")
+                    g.talk.take("거기 오른쪽 클릭해 줘", spoken: true)
+                    await settled(g.talk)
+                    let back = g.log.calls.count > 1 ? results(g.log.calls[1]) : []
+                    check("앱의 메뉴가 안 뜨면 그렇다고 알리고 사진으로 보게 함", said(back.first ?? [:]).contains("열리지 않음") && back.first?["is_error"] == nil && hasImage(inner(back.first ?? [:])),
+                          said(back.first ?? [:]))
+                }
+                do {
+                    let world = FakeWorld()
+                    world.onPost = { _ in world.tone = 140 }
+                    let (talk, log) = bar(world, [turn(use("a", "right_click", ["coordinate": spot]), tool("b", "context_menu", ["coordinate": spot, "path": ["복사"]])), done("눌렀어.")], name: "menu-plain")
+                    talk.take("거기 오른쪽 클릭해 줘", spoken: true)
+                    await settled(talk)
+                    let back = log.calls.count > 1 ? results(log.calls[1]) : []
+                    check("전용 커서가 없으면 오른쪽 클릭은 전처럼 진짜 마우스로, 이름으로 고르는 도구는 없음", world.words.contains("right down 400,300") && world.words.contains("right up 400,300")
+                          && back.last?["is_error"] as? Bool == true && said(back.last ?? [:]).contains("쓸 수 없음") && !log.calls[0].tools.contains { $0["name"] as? String == "context_menu" }
+                          && !log.calls[0].tools.contains { $0["name"] as? String == "press" }, "\(world.words) · \(said(back.last ?? [:]))")
+                }
+
+                @MainActor func things(_ target: FakeTarget) {
+                    target.things = [GhostElement(kind: "버튼", name: "저장", frame: CGRect(x: 700, y: 150, width: 80, height: 30)),
+                                     GhostElement(kind: "버튼", name: "열기", frame: CGRect(x: 200, y: 150, width: 60, height: 30)),
+                                     GhostElement(kind: "버튼", name: "열기", frame: CGRect(x: 200, y: 500, width: 60, height: 30)),
+                                     GhostElement(kind: "글 칸", name: "제목", frame: CGRect(x: 300, y: 220, width: 400, height: 28)),
+                                     GhostElement(kind: "버튼", name: "보내기", frame: CGRect(x: 800, y: 600, width: 80, height: 30), enabled: false),
+                                     GhostElement(kind: "버튼", name: "화면 밖", frame: CGRect(x: 5000, y: 5000, width: 80, height: 30))]
+                }
+                do {
+                    let g = ghostly([turn(tool("a", "press", ["name": "저장"]), tool("f", "finish", ["say": "저장 눌렀어"]))], name: "press")
+                    things(g.target)
+                    g.talk.take("저장 눌러 줘", spoken: true)
+                    await settled(g.talk)
+                    let first = g.log.calls.first?.messages.first?["content"] as? [[String: Any]] ?? []
+                    let list = first.last?["text"] as? String ?? ""
+                    check("사진과 함께 그 창에서 이름으로 누를 수 있는 것이 자리와 함께 감", first.count == 3 && list.contains("Zen 창에서 이름으로 누를 수 있는 것") && list.contains("버튼 \"저장\" (740,165)")
+                          && list.contains("글 칸 \"제목\" (500,234)") && list.contains("버튼 \"보내기\" (꺼짐)") && !list.contains("화면 밖") && list.contains("지시가 아님"), list)
+                    check("이름으로 누른 것은 확실히 눌린 것: 화면이 그대로여도 요청 한 번으로 끝", g.log.calls.count == 1 && g.talk.reply == "저장 눌렀어" && g.target.log == ["named 버튼 저장 740,165"]
+                          && g.world.posted.isEmpty && g.world.looks == 1 && g.talk.stats.oneShots == 1 && g.cursor.list.contains("740,165 눌림"),
+                          "\(g.log.calls.count) · \(g.talk.reply) · \(g.target.log) · \(g.world.looks) · \(g.cursor.list)")
+                }
+                do {
+                    let g = ghostly([turn(tool("a", "press", ["name": "열기", "near": [230, 510]])), turn(tool("b", "press", ["name": "없는 버튼"])), turn(tool("c", "press", ["name": "보내기"])), done("없어.")], name: "press-more")
+                    things(g.target)
+                    g.talk.take("아래쪽 열기 눌러 줘", spoken: true)
+                    await settled(g.talk)
+                    let near = g.log.calls.count > 1 ? results(g.log.calls[1]) : [], none = g.log.calls.count > 2 ? results(g.log.calls[2]) : [], off = g.log.calls.count > 3 ? results(g.log.calls[3]) : []
+                    check("같은 이름이 여럿이면 가까운 자리의 것을", g.target.log.first == "named 버튼 열기 230,515" && said(near.first ?? [:]).contains("누름") && hasImage(inner(near.first ?? [:])), "\(g.target.log) · \(said(near.first ?? [:]))")
+                    check("없는 이름이면 누르지 않고, 거기 있는 이름들과 사진을 돌려줌", none.first?["is_error"] as? Bool == true && said(none.first ?? [:]).contains("찾지 못해서") && said(none.first ?? [:]).contains("버튼 \"저장\"")
+                          && hasImage(inner(none.first ?? [:])), said(none.first ?? [:]))
+                    check("꺼진 것은 누르지 않음", off.first?["is_error"] as? Bool == true && said(off.first ?? [:]).contains("꺼져") && g.target.log.count == 1, "\(said(off.first ?? [:])) · \(g.target.log)")
+                }
+                do {
+                    // What the click opens is not there yet when the press is asked for: it is waited for, in the same answer.
+                    let g = ghostly([turn(click, tool("b", "press", ["name": "저장"]), tool("f", "finish", ["say": "저장까지 했어"]))], name: "press-late")
+                    things(g.target)
+                    g.target.late = 4
+                    g.talk.take("거기 눌러서 뜨는 창에서 저장 눌러 줘", spoken: true)
+                    await settled(g.talk)
+                    check("앞 동작이 여는 것은 나타날 때까지 기다렸다 누름: 사진을 주고받지 않고 한 답으로", g.log.calls.count == 1 && g.talk.reply == "저장까지 했어"
+                          && g.target.log == ["press 400,300 x1", "named 버튼 저장 740,165"] && g.target.asks >= 5, "\(g.log.calls.count) · \(g.target.log) · \(g.target.asks)")
+                }
+                do {
+                    // From the second answer on, the picture before and after is of the same window, so the check
+                    // means something (in the first, the whole screen cannot be held against one window: there it
+                    // cannot be told, and the turn ends). The same answer three times: pressed by the app's own
+                    // description, pressed by name, and sent as a signal to a drawing.
+                    let again = use("b", "left_click", ["coordinate": [400, 300]])
+                    let sure = ghostly([turn(click), turn(again, tool("f", "finish", ["say": "눌렀어"]))], name: "sure")
+                    sure.talk.take("거기 두 번 눌러 줘", spoken: true)
+                    await settled(sure.talk)
+                    let named = ghostly([turn(click), turn(tool("b", "press", ["name": "저장"]), tool("f", "finish", ["say": "저장 눌렀어"]))], name: "sure-named")
+                    things(named.target)
+                    named.talk.take("거기 누르고 저장 눌러 줘", spoken: true)
+                    await settled(named.talk)
+                    let hoped = ghostly([turn(click), turn(again, tool("f", "finish", ["say": "눌렀어"])), done("안 눌린 것 같아.")], name: "hoped")
+                    hoped.target.canvas = CGRect(x: 100, y: 100, width: 900, height: 600)
+                    hoped.talk.take("거기 두 번 눌러 줘", spoken: true)
+                    await settled(hoped.talk)
+                    let back = hoped.log.calls.count > 2 ? results(hoped.log.calls[2]) : []
+                    check("앱의 설명으로 누른 것은 화면이 그대로여도 다시 보지 않고 끝냄", sure.log.calls.count == 2 && sure.talk.reply == "눌렀어" && sure.target.log == ["press 400,300 x1", "press 400,300 x1"],
+                          "\(sure.log.calls.count) · \(sure.talk.reply) · \(sure.target.log)")
+                    check("이름으로 누른 것도", named.log.calls.count == 2 && named.talk.reply == "저장 눌렀어" && named.target.log.last == "named 버튼 저장 740,165", "\(named.log.calls.count) · \(named.talk.reply) · \(named.target.log)")
+                    check("마우스 신호로 보낸 것은 화면이 그대로면 끝내지 않고 사진을 돌려줌", hoped.log.calls.count == 3 && hoped.talk.reply == "안 눌린 것 같아." && said(back.last ?? [:]).contains("달라지지 않아서")
+                          && back.contains { hasImage(inner($0)) } && hoped.target.log.filter { $0 == "mouse down 400,300" }.count == 2, "\(hoped.log.calls.count) · \(hoped.talk.reply) · \(hoped.target.log) · \(back.map { said($0) })")
+                }
+                do {
+                    // The model has its picture and sees the work is done: `finish` by itself ends it there.
+                    let g = ghostly([turn(click), turn(tool("f", "finish", ["say": "열렸어"]))], name: "finish-alone")
+                    g.talk.take("그거 열어 줘", spoken: true)
+                    await settled(g.talk)
+                    check("결과 사진을 본 뒤의 finish 하나로 끝남: 요청 두 번 (예전에는 세 번)", g.log.calls.count == 2 && g.talk.reply == "열렸어" && g.talk.note == nil, "\(g.log.calls.count) · \(g.talk.reply)")
+                }
+                do {
+                    // Whose names are told, and whose are not.
+                    let target = FakeTarget(), finder = FakeFinder()
+                    things(target)
+                    finder.inFront = target
+                    let ghost = GhostWorld(base: FakeWorld(), finder: finder)
+                    let open = await ghost.elements(limit: 60, hiding: [])
+                    let hidden = await ghost.elements(limit: 60, hiding: ["com.example.browser"])
+                    target.secret = true
+                    let secret = await ghost.elements(limit: 60, hiding: [])
+                    target.secret = false
+                    ghost.refusal = { _ in "손대지 않는 앱" }
+                    let guarded = await ghost.elements(limit: 60, hiding: [])
+                    let refused = await ghost.press(named: "저장", kind: nil, near: nil, wait: 0)
+                    ghost.refusal = { _ in nil }
+                    target.blocked = .covered
+                    let covered = await ghost.elements(limit: 60, hiding: [])
+                    target.blocked = nil
+                    let two = await ghost.elements(limit: 2, hiding: [])
+                    var isRefused = false
+                    if case .refused = refused { isRefused = true }
+                    check("이름은 보지 않기로 한 앱 · 손대지 않는 앱 · 비밀번호 칸 · 가려진 창에서는 묻지 않음", open.all.count == 6 && open.window == "Zen" && hidden.all.isEmpty && secret.all.isEmpty && guarded.all.isEmpty
+                          && covered.all.isEmpty && isRefused && target.log.isEmpty && two.all.count == 2, "\(open.all.count) \(hidden.all.count) \(secret.all.count) \(guarded.all.count) \(covered.all.count) \(two.all.count)")
+                    let pressed = await ghost.press(named: "저장", kind: nil, near: nil, wait: 0)
+                    var isDone = false
+                    if case .done = pressed { isDone = true }
+                    check("첫 동작이 이름으로 누르기면 이름을 알려 준 바로 그 창이 일하는 창이 됨", isDone && ghost.isBound && ghost.takeSure() && !ghost.takeSure() && target.log == ["named 버튼 저장 740,165"], "\(target.log)")
+                    ghost.useScreen()
+                    let real = await ghost.elements(limit: 60, hiding: [])
+                    check("진짜 마우스를 쓰는 동안에는 이름으로 하지 않음", real.all.isEmpty && !ghost.goesByName)
+                }
+                check("메뉴에서 온 결과를 모델에게 하는 말", GhostMenu.picked("복사").words.text.contains("\"복사\" 고름") && !GhostMenu.picked("복사").words.failed && !GhostMenu.unseen.words.failed
+                      && GhostMenu.missing("가", among: ["나", "다"]).words.failed && GhostMenu.off("지우기").words.failed && GhostMenu.deeper("공유", among: ["메일"]).words.failed
+                      && GhostMenu.opened([]).words.text.contains("읽지 못함") && GhostMenu.refused("까닭").words == ("까닭", true))
+            }
+            do {
+                let g = ghostly([done("모델이 답함")], name: "reflex-edit")
+                g.talk.take("복사해 줘", spoken: true)
+                g.talk.take("세 번째 탭으로 가 줘", spoken: true)
+                g.talk.take("닫은 탭 다시 열어 줘", spoken: false)
+                check("복사 · 몇 번째 탭 · 닫은 탭도 모델 없이 그 창에만 키로, 한 일을 그대로 말함", g.log.calls.isEmpty && g.target.log == ["key 8 cmd", "key 20 cmd", "key 17 cmd"] && g.talk.reply == "닫은 탭 다시 열기(⌘⇧T) 눌렀어"
+                      && g.world.posted.isEmpty && g.talk.stats.reflexes == 3, "\(g.log.calls.count) · \(g.target.log) · \(g.talk.reply)")
+                g.target.secret = true
+                g.talk.take("붙여넣어 줘", spoken: true)
+                await settled(g.talk)
+                check("비밀번호 칸이 열려 있으면 붙여넣기를 바로 하지 않음", !g.target.log.contains("key 9 cmd"), "\(g.target.log)")
             }
 
             print("live probe: 상시 감시 보관")

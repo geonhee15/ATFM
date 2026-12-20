@@ -813,6 +813,9 @@ final class LiveTalk {
         var failed = false
         /// Computer calls carried out or refused in this answer.
         var seen = 0
+        /// Those of them that went out as a key or a mouse signal: only the screen can tell whether they took.
+        /// (What was pressed by what the app says of itself, or picked by name, is known to be done.)
+        var unsure = 0
         var lastAction: AssistantMessage.ToolCall?
         var stop: Error?
         var next: AssistantModel?
@@ -910,6 +913,8 @@ final class LiveTalk {
         }
         var first: [[String: Any]] = [["type": "text", "text": opening]]
         if let picture { first.append(picture.block) }
+        // What the window in front lets be pressed by its name, as the app itself tells it.
+        if picture != nil, handsOff == nil, let named = hands.named { first.append(["type": "text", "text": named]) }
         var messages: [[String: Any]] = [["role": "user", "content": first]]
 
         var setup = speed
@@ -1083,23 +1088,26 @@ final class LiveTalk {
                 trace?("live: repeat not started")
                 round.results[asked.id] = ["type": "tool_result", "tool_use_id": asked.id, "is_error": true, "content": why]
             }
-            // The answer ended with `finish`: when everything before it was carried out and the screen shows
-            // that something happened, the turn is over here — no picture, no second request.
+            // The answer ended with `finish`: when everything before it was carried out, the turn is over here —
+            // no picture, no second request. What went out as a key or a mouse signal has to show on the screen
+            // first; what was pressed or picked by name is known to be done, and is not looked at again. And a
+            // `finish` by itself is simply the end: the model has seen what it needed (it used to be sent
+            // back for one more answer that said the same in words).
             if let finish = round.finish {
                 var why: String?
                 if calls.last?.id != finish.id {
                     why = "finish가 그 답의 맨 마지막이 아니어서 끝내지 않음"
-                } else if handsOff != nil || round.failed {
+                } else if round.failed || (handsOff != nil && calls.count > 1) {
                     why = "앞의 동작 가운데 실행되지 않은 것이 있어서 끝내지 않음. 결과와 사진을 보고 이어서 할 것"
-                } else if round.seen == 0 {
-                    why = "이 답에 실행된 동작이 없어서 finish로 끝낼 것이 없음. 동작 없이 답할 때는 글로만 답할 것"
-                } else if try await !hands.showsChange() {
+                } else if round.unsure > 0, try await !hands.showsChange() {
                     why = "동작 뒤에 화면이 전혀 달라지지 않아서 끝내지 않음. 사진에서 동작이 먹혔는지 확인할 것"
                 }
                 guard let why else {
-                    stats.oneShots += 1
-                    if clocking?.id == id { clocking?.oneShot = true }
-                    trace?("live: ended on the last action, without another request")
+                    if round.seen > 0 {
+                        stats.oneShots += 1
+                        if clocking?.id == id { clocking?.oneShot = true }
+                    }
+                    trace?(round.seen == 0 ? "live: ended on a finish by itself" : round.unsure == 0 ? "live: ended on the last action, known to be done" : "live: ended on the last action, without another request")
                     return finish.say.isEmpty ? reply.text : finish.say
                 }
                 trace?("live: finish not honoured")
@@ -1137,7 +1145,10 @@ final class LiveTalk {
         func text(_ key: String) -> String { (call.input[key] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
         defer { round.results[call.id] = result }
 
-        if call.toolset == "computer" || call.name == "switch_display" {
+        // The own cursor's tools that go by name are the hands' as much as a click is.
+        let byName = call.name == "context_menu" || call.name == "press"
+        if byName, ghost == nil { return refuse("여기서는 쓸 수 없음. 좌표로 누를 것") }
+        if call.toolset == "computer" || call.name == "switch_display" || byName {
             if let handsOff { return refuse(handsOff) }
             do {
                 if !hands.isHolding {
@@ -1161,6 +1172,7 @@ final class LiveTalk {
                 round.failed = failed
                 round.seen += 1
                 round.lastAction = call
+                if !failed, !AssistantHands.lookers.contains(call.name), call.name != "wait", !hands.tookForSure { round.unsure += 1 }
             } catch {
                 round.stop = error
                 refuse("Stopped.")

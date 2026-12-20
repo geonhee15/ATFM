@@ -55,6 +55,11 @@ final class GhostWorld: HandsWorld {
     private(set) var pointer: CGPoint?
     private var trouble: String?
     private var note: String?
+    /// What was just done is known to have been done (see `HandsWorld.takeSure`).
+    private var sure = false
+    /// The window in front as it was when its names were last told, before any action chose one: a press by one
+    /// of those names goes there.
+    private var peeked: GhostTarget?
     /// The button is down as far as the hands know. Nothing has gone to the app yet (`sent`) until it is known
     /// whether this is a click — which may be pressed by name — or the start of a drag.
     private var down: (point: CGPoint, at: Date, button: Int, clicks: Int, flags: UInt64, sent: Bool)?
@@ -118,6 +123,7 @@ final class GhostWorld: HandsWorld {
 
     private func adopt(_ found: GhostTarget, at point: CGPoint?) {
         target = found
+        peeked = nil
         checked = nil
         // What the user did before the work came to this window is not a touch of it.
         weighed = base.lastTouch
@@ -163,6 +169,8 @@ final class GhostWorld: HandsWorld {
         usesScreen = false
         trouble = nil
         note = nil
+        sure = false
+        peeked = nil
         down = nil
         checked = nil
         onCursor?(nil, false)
@@ -241,6 +249,13 @@ final class GhostWorld: HandsWorld {
         guard !usesScreen else { return nil }
         return [note, target?.takeNote()].compactMap { $0 }.first
     }
+
+    func takeSure() -> Bool {
+        defer { sure = false }
+        return sure
+    }
+
+    var goesByName: Bool { !usesScreen }
 
     var pictureNote: String? {
         guard isBound, let target else { return nil }
@@ -326,6 +341,7 @@ final class GhostWorld: HandsWorld {
                 showCursor(pressed: false)
                 _ = target.mouse(.move, at: at, button: 0, clicks: 0, flags: held)
             case .down:
+                sure = false
                 down = (at, Date(), button, clicks, flags, false)
             case .drag:
                 guard var press = down else { return }
@@ -368,7 +384,9 @@ final class GhostWorld: HandsWorld {
                     // What the app describes of itself is pressed by that description: it works in any app, in
                     // front or not.
                     switch target.press(at: at, clicks: clicks, right: button == 1) {
-                    case .done: return
+                    case .done:
+                        sure = true
+                        return
                     case .refused(let why): return fail(why)
                     case .partly: partly = true
                     case .nothing: break
@@ -390,6 +408,58 @@ final class GhostWorld: HandsWorld {
             guard let at = pointer ?? target.frame.map({ CGPoint(x: $0.midX, y: $0.midY) }) else { return fail("스크롤할 자리를 모름") }
             if let why = target.scroll(at: at, down: Double(-vertical), right: Double(-horizontal)) { fail(why) }
         }
+    }
+
+    // MARK: By name
+
+    /// A right click, seen through: its menu is left open and its items are told, or — with a path — the item is
+    /// picked and the menu is gone again before anything the user does elsewhere can close it.
+    func contextMenu(at point: CGPoint, pick path: [String]) async -> GhostMenu {
+        guard !usesScreen else { return .refused("지금은 진짜 마우스를 쓰는 중이라 화면에서 right_click으로 열고 보이는 항목을 누를 것") }
+        if target == nil { bind(for: .mouse(.down, at: point, button: 1, clicks: 1, flags: 0)) }
+        guard let target else { return .refused(takeTrouble() ?? "전용 커서가 일할 창을 거기서 찾지 못함") }
+        guard target.reaches(point) else { return .refused("그 자리는 지금 일하는 창(\(target.name)) 밖임. 다른 앱의 창에서 일하려면 open으로 그 앱을 열 것") }
+        pointer = point
+        showCursor(pressed: true)
+        let came = await target.contextMenu(at: point, pick: path)
+        showCursor(pressed: false)
+        if case .picked = came { sure = true }
+        trace?("ghost: a right click, looked after")
+        return came
+    }
+
+    func elements(limit: Int, hiding: Set<String>) async -> (window: String, all: [GhostElement]) {
+        guard !usesScreen else { return ("", []) }
+        var from = target
+        if from == nil {
+            // Before the first action: the window in front, which is where a press by name goes.
+            peeked = finder.front()
+            from = peeked
+        }
+        guard let from, refusal(from.bundleID) == nil, !hiding.contains(from.bundleID), !from.isTypingSecret, from.obstacle() == nil else { return ("", []) }
+        return (from.name, await from.elements(limit: limit))
+    }
+
+    func press(named name: String, kind: String?, near: CGPoint?, wait: Double) async -> GhostNamed {
+        guard !usesScreen else { return .refused("지금은 진짜 마우스를 쓰는 중이라 화면에서 left_click으로 누를 것") }
+        if target == nil {
+            guard let found = peeked ?? finder.front() else { return .refused("전용 커서가 일할 창을 찾지 못함. 창 안의 자리를 한 번 누르거나 open으로 앱을 열 것") }
+            if let why = refusal(found.bundleID) { return .refused(why) }
+            adopt(found, at: nil)
+        }
+        guard let target else { return .refused("전용 커서가 일할 창을 찾지 못함") }
+        let came = await target.press(named: name, kind: kind, near: near, wait: wait)
+        switch came {
+        case .done(_, let at):
+            sure = true
+            pointer = at
+            showCursor(pressed: true)
+        case .signalled(_, let at):
+            pointer = at
+            showCursor(pressed: true)
+        case .refused, .missing: break
+        }
+        return came
     }
 
     private func fail(_ why: String) {

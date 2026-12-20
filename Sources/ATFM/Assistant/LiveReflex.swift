@@ -48,11 +48,75 @@ enum LiveReflex: Equatable {
         (.key(45, command, did: "새 창 열었어"), ["새창", "새창열어", "새창띄워", "창새로열어", "새로운창", "새로운창열어", "newwindow", "openanewwindow"]),
     ]
 
+    /// One key each, on what is selected or on the tab in front. What the bar says afterwards is what it did —
+    /// the key it pressed — and not what came of it: with nothing selected, "복사" copies nothing. Closing
+    /// (a tab, a window), saving and Return are not here: what they do cannot be told without looking.
+    private static let edits: [(LiveReflex, [String])] = [
+        (.key(6, command, did: "실행 취소(⌘Z) 눌렀어"), ["실행취소", "되돌려", "되돌리기", "방금거되돌려", "방금한거되돌려", "방금거취소", "방금한거취소", "undo", "undothat"]),
+        (.key(6, command | shift, did: "다시 실행(⌘⇧Z) 눌렀어"), ["다시실행", "redo"]),
+        (.key(8, command, did: "복사(⌘C) 눌렀어"), ["복사", "이거복사", "선택한거복사", "copy", "copythis", "copythat"]),
+        (.key(9, command, did: "붙여넣기(⌘V) 눌렀어"), ["붙여넣어", "붙여넣기", "붙여", "여기붙여넣어", "여기에붙여넣어", "여기붙여", "여기에붙여", "paste", "pastehere", "pasteit"]),
+        (.key(7, command, did: "잘라내기(⌘X) 눌렀어"), ["잘라내", "잘라내기", "이거잘라내", "cut", "cutthis"]),
+        (.key(0, command, did: "전체 선택(⌘A) 눌렀어"), ["전체선택", "모두선택", "전부선택", "다선택", "전부다선택", "selectall"]),
+        (.key(17, command | shift, did: "닫은 탭 다시 열기(⌘⇧T) 눌렀어"),
+         ["닫은탭다시열어", "닫은탭열어", "방금닫은탭열어", "방금닫은탭다시열어", "탭다시열어", "닫은탭되살려", "reopentab", "reopenclosedtab", "reopenthetab"]),
+        (.key(37, command, did: "주소창(⌘L)으로 갔어"), ["주소창", "주소창으로", "주소창으로가", "주소창눌러", "주소창선택", "주소창클릭"]),
+    ]
+
+    /// "세 번째 탭으로 가 줘": ⌘1 to ⌘8, and ⌘9 for the last one, as browsers have it.
+    private static let numbered: [(LiveReflex, [String])] = {
+        let ordinals = [["첫번째", "1번", "일번", "1번째"], ["두번째", "2번", "2번째"], ["세번째", "3번", "삼번", "3번째"], ["네번째", "4번", "사번", "4번째"],
+                        ["다섯번째", "5번", "오번", "5번째"], ["여섯번째", "6번", "육번", "6번째"], ["일곱번째", "7번", "칠번", "7번째"], ["여덟번째", "8번", "팔번", "8번째"], ["마지막", "맨끝", "맨마지막"]]
+        let codes: [CGKeyCode] = [18, 19, 20, 21, 23, 22, 26, 28, 25]
+        let tails = ["탭", "탭으로", "탭으로가", "탭으로넘어가", "탭으로넘겨", "탭보여", "탭눌러", "탭열어", "탭클릭"]
+        return ordinals.enumerated().map { index, names in
+            (.key(codes[index], command, did: index == 8 ? "마지막 탭(⌘9)으로 갔어" : "\(index + 1)번째 탭(⌘\(index + 1))으로 갔어"),
+             names.flatMap { name in tails.map { name + $0 } })
+        }
+    }()
+
     private static let table: [String: LiveReflex] = {
         var table: [String: LiveReflex] = [:]
-        for (reflex, ways) in phrases { for way in ways { table[way] = reflex } }
+        for (reflex, ways) in phrases + edits + numbered { for way in ways { table[way] = reflex } }
         return table
     }()
+
+    /// Sites that take what to look for in their address.
+    private static let searches: [(names: [String], title: String, url: String)] = [
+        (["유튜브", "유투브", "youtube"], "유튜브", "https://www.youtube.com/results?search_query="),
+        (["네이버", "naver"], "네이버", "https://search.naver.com/search.naver?query="),
+        (["위키백과", "위키피디아", "wikipedia"], "위키백과", "https://ko.wikipedia.org/w/index.php?search="),
+        (["깃허브", "깃헙", "github"], "GitHub", "https://github.com/search?q="),
+        (["구글지도", "구글맵", "구글맵스", "googlemaps"], "구글 지도", "https://www.google.com/maps/search/?api=1&query="),
+    ]
+
+    /// "유튜브에서 고양이 영상 검색해 줘": the site and the words to look for there, when the sentence is nothing
+    /// but that. Not what is to be played or opened there ("틀어 줘"), and nothing about what is on screen.
+    static func siteQuery(_ text: String) -> (title: String, url: String, query: String)? {
+        var words = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        while let last = words.last, ".!?~ ".contains(last) { words.removeLast() }
+        for name in ["클로드야", "클로드", "끌로드", "Claude", "claude"] where words.hasPrefix(name) {
+            words = String(words.dropFirst(name.count)).trimmingCharacters(in: CharacterSet(charactersIn: " ,"))
+            break
+        }
+        guard let place = words.range(of: "에서 ") else { return nil }
+        let site = words[words.startIndex..<place.lowerBound].lowercased().filter { !$0.isWhitespace }
+        guard let found = searches.first(where: { $0.names.contains(site) }) else { return nil }
+        let rest = String(words[place.upperBound...])
+        guard let verb = rest.range(of: #"\s*(검색|찾아)\s*(좀\s*)?(해\s*주세요|해\s*줄래요?|해\s*줘\s*봐|해\s*줘요?|해\s*봐|해|봐\s*줘|주세요|줄래요?|줘\s*봐|줘요?|봐)?$"#, options: .regularExpression),
+              verb.lowerBound > rest.startIndex else { return nil }
+        var query = String(rest[rest.startIndex..<verb.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        // "고양이 영상을 검색": the particle belongs to the sentence, not to what is looked for.
+        for particle in ["을", "를", "좀"] where query.hasSuffix(particle) && query.count > 2 {
+            query = String(query.dropLast(particle.count)).trimmingCharacters(in: .whitespaces)
+            break
+        }
+        guard query.count >= 2, query.count <= 30, !pointing.contains(where: query.contains) else { return nil }
+        return (found.title, found.url, query)
+    }
+
+    /// Words that point at something on the screen or earlier in the talk: what they mean takes a model.
+    private static let pointing = ["이거", "이것", "이걸", "저거", "저것", "그거", "그것", "그걸", "여기", "저기", "화면", "에서", "선택", "드래그", "방금", "아까"]
 
     /// Sites everybody knows by a name, as they are said (without spaces). An app of the same name comes first.
     private static let sites: [String: (title: String, url: String)] = {
@@ -86,7 +150,8 @@ enum LiveReflex: Equatable {
     }()
 
     /// "서울 날씨 검색해 줘": the words to look for, when the sentence is nothing but that. Not what is about
-    /// something on screen ("이거 검색해 줘") or about a search inside a site ("유튜브에서 …"): those need a model.
+    /// something on screen ("이거 검색해 줘"): that needs a model. (A search inside a site that takes the words in
+    /// its address is `siteQuery`.)
     static func query(_ text: String) -> String? {
         var words = text.trimmingCharacters(in: .whitespacesAndNewlines)
         while let last = words.last, ".!?~ ".contains(last) { words.removeLast() }
@@ -102,7 +167,6 @@ enum LiveReflex: Equatable {
             break
         }
         guard query.count >= 2, query.count <= 30 else { return nil }
-        let pointing = ["이거", "이것", "이걸", "저거", "저것", "그거", "그것", "그걸", "여기", "저기", "화면", "에서", "선택", "드래그", "방금", "아까"]
         guard !pointing.contains(where: query.contains) else { return nil }
         return query
     }
@@ -144,6 +208,10 @@ enum LiveReflex: Equatable {
         let plainOnes = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
         if let query = query(text), let escaped = query.addingPercentEncoding(withAllowedCharacters: plainOnes) {
             return .visit("https://www.google.com/search?q=\(escaped)", did: "\"\(query)\" 검색했어")
+        }
+        // "유튜브에서 고양이 영상 검색해 줘": straight to that site's own search.
+        if let found = siteQuery(text), let escaped = found.query.addingPercentEncoding(withAllowedCharacters: plainOnes) {
+            return .visit(found.url + escaped, did: "\(found.title)에서 \"\(found.query)\" 검색했어")
         }
         return nil
     }

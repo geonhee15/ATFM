@@ -88,6 +88,17 @@ protocol HandsWorld: AnyObject {
     func takeNote() -> String?
     /// What the pictures show, where that is not simply the screen.
     var pictureNote: String? { get }
+    /// What was just posted is known to have been done as asked — pressed through what the app says of itself —
+    /// rather than sent and hoped for. Asked once.
+    func takeSure() -> Bool
+    /// This world presses things by their names, and looks after the menu a right click opens.
+    var goesByName: Bool { get }
+    /// A right click that is looked after until it is known what came of it (see `GhostTarget.contextMenu`).
+    func contextMenu(at point: CGPoint, pick path: [String]) async -> GhostMenu
+    /// What can be pressed by its name in the window the work is in (before the first action: the one in front),
+    /// and that window's name. Empty where that cannot be told, or must not be.
+    func elements(limit: Int, hiding: Set<String>) async -> (window: String, all: [GhostElement])
+    func press(named name: String, kind: String?, near: CGPoint?, wait: Double) async -> GhostNamed
 }
 
 extension HandsWorld {
@@ -98,6 +109,11 @@ extension HandsWorld {
     func takeTrouble() -> String? { nil }
     func takeNote() -> String? { nil }
     var pictureNote: String? { nil }
+    func takeSure() -> Bool { false }
+    var goesByName: Bool { false }
+    func contextMenu(at point: CGPoint, pick path: [String]) async -> GhostMenu { .refused("여기서는 쓸 수 없음") }
+    func elements(limit: Int, hiding: Set<String>) async -> (window: String, all: [GhostElement]) { ("", []) }
+    func press(named name: String, kind: String?, near: CGPoint?, wait: Double) async -> GhostNamed { .refused("여기서는 쓸 수 없음") }
 }
 
 /// The real Mac — or, in a run on made-up data, the made-up screen `ScreenEye` draws: such a run goes

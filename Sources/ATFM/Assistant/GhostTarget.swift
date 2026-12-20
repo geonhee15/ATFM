@@ -34,6 +34,44 @@ enum GhostPress: Equatable {
     case nothing(String)
 }
 
+/// What came of a right click: the menu it opened, or the item of it that was picked.
+enum GhostMenu: Equatable {
+    /// A menu is open now; its items as they read ("복사", "공유 ▸", "(꺼짐) 지우기").
+    case opened([String])
+    /// The item was pressed (its titles, down the submenus), and the menu is gone again.
+    case picked(String)
+    /// A right click went out, and no menu of the app's own appeared: nothing happened, or the page draws its menu itself.
+    case unseen
+    /// No item of that name. The menu was closed again; `among` is what was there.
+    case missing(String, among: [String])
+    /// The item only opens a further menu; `among` is what is in that.
+    case deeper(String, among: [String])
+    /// The item cannot be picked right now. The menu was closed again.
+    case off(String)
+    case refused(String)
+}
+
+/// Something of a window that can be pressed, as the app describes it.
+struct GhostElement: Equatable {
+    /// 버튼, 링크, 글 칸, 탭, 체크, 선택, 메뉴 항목
+    var kind: String
+    var name: String
+    var frame: CGRect
+    var enabled = true
+}
+
+/// What came of pressing something by its name.
+enum GhostNamed: Equatable {
+    /// Pressed through the accessibility interface: it is done. The words say what ("버튼 \"저장\" 누름"), the
+    /// point is its middle.
+    case done(String, at: CGPoint)
+    /// Nothing there says how to press it, so a mouse signal went to its middle: the next picture tells.
+    case signalled(String, at: CGPoint)
+    case refused(String)
+    /// Nothing of that name; `among` is what is there.
+    case missing(among: [String])
+}
+
 /// One window of another app, worked in from outside: without the pointer, without the user's keyboard, and
 /// without bringing the app forward.
 @MainActor
@@ -55,6 +93,15 @@ protocol GhostTarget: AnyObject {
     /// Picks an item of the app's menu bar by its titles, e.g. ["File", "New Tab"].
     func menu(_ path: [String]) -> String?
     func press(at point: CGPoint, clicks: Int, right: Bool) -> GhostPress
+    /// A right click at a spot, looked after until it is known what came of it: with no `path` the menu is left
+    /// open and its items are told; with one, that item is picked by its titles (down the submenus) and the menu
+    /// is gone again — in one go, so that nothing the user does in between can close it.
+    func contextMenu(at point: CGPoint, pick path: [String]) async -> GhostMenu
+    /// What can be pressed in the window (and in what it has open over it), in reading order.
+    func elements(limit: Int) async -> [GhostElement]
+    /// Presses what has that name: the one nearest `near`, where several have it. `wait`: how long it may take
+    /// to appear (what the action before it opens).
+    func press(named name: String, kind: String?, near: CGPoint?, wait: Double) async -> GhostNamed
     /// The work may go to this spot: it is in the window, or in something the app opened over it since (a
     /// menu, a sheet, a dialog) — not in a window of the app that the user already had.
     func reaches(_ point: CGPoint) -> Bool
@@ -84,6 +131,27 @@ extension GhostTarget {
     func extras(pixelsPerPoint: CGFloat) async -> [(image: CGImage, frame: CGRect)] { [] }
     func takeNote() -> String? { nil }
     func leave() {}
+    func contextMenu(at point: CGPoint, pick path: [String]) async -> GhostMenu { .refused("이 앱에서는 메뉴를 이름으로 고를 수 없음") }
+    func elements(limit: Int) async -> [GhostElement] { [] }
+    func press(named name: String, kind: String?, near: CGPoint?, wait: Double) async -> GhostNamed { .missing(among: []) }
+}
+
+extension GhostMenu {
+    /// What the model is told.
+    var words: (text: String, failed: Bool) {
+        func list(_ titles: [String]) -> String { titles.isEmpty ? "(읽지 못함)" : titles.prefix(40).joined(separator: ", ") }
+        switch self {
+        case .opened(let titles):
+            return ("오른쪽 클릭으로 메뉴가 열림. 항목: \(list(titles)). 고르려면 context_menu를 같은 coordinate와 그 이름으로 부를 것(▸는 하위 메뉴: path에 이어서 적음)", false)
+        case .picked(let title): return ("메뉴에서 \"\(title)\" 고름", false)
+        case .unseen:
+            return ("오른쪽 클릭을 보냈지만 그 앱의 메뉴 창은 열리지 않음. 페이지가 직접 그리는 메뉴일 수 있으니 사진에서 확인하고, 보이면 그 항목을 left_click으로 누를 것", false)
+        case .missing(let wanted, let among): return ("메뉴에 \"\(wanted)\"이(가) 없어서 메뉴를 닫음. 거기 있던 것: \(list(among))", true)
+        case .deeper(let title, let among): return ("\"\(title)\"은(는) 하위 메뉴라서 고르지 않고 닫음. path에 그 안의 항목을 이어서 적을 것. 그 안의 것: \(list(among))", true)
+        case .off(let title): return ("\"\(title)\"은(는) 지금 고를 수 없어서(꺼져 있음) 메뉴를 닫음", true)
+        case .refused(let why): return (why, true)
+        }
+    }
 }
 
 /// A real window, worked in three ways, none of which moves the pointer or uses the user's keyboard:
@@ -127,6 +195,8 @@ final class AXTarget: GhostTarget {
     private var engaged: (window: CGWindowID, at: Date)?
     private var clickNumber = Int64(Date().timeIntervalSince1970.truncatingRemainder(dividingBy: 100_000)) * 10
     private var said: String?
+    /// What a menu was last asked to open on: where the app does not say what is at a spot, its menu hangs under this.
+    private var shown: AXUIElement?
 
     private static let textRoles: Set<String> = [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole, "AXSearchField"]
     private static let rowRoles: Set<String> = [kAXRowRole, kAXCellRole, "AXOutlineRow"]
@@ -266,6 +336,9 @@ final class AXTarget: GhostTarget {
     // MARK: Pressing
 
     func press(at point: CGPoint, clicks: Int, right: Bool) -> GhostPress {
+        // A menu of the app's is open and the press is beside it: the menu goes first, as it would at a click.
+        let open = popups()
+        if !open.isEmpty, !open.contains(where: { $0.frame.contains(point) }), let menu = openMenu() { AXUIElementPerformAction(menu, kAXCancelAction as CFString) }
         guard var element = element(at: point) else { return .nothing("그 자리에서 누를 것을 찾지 못함") }
         // Something of the app's lies there that is not the window and not what it opened since: a window the user had.
         if let owner = Self.element(element, kAXWindowAttribute), !CFEqual(owner, window), spot(point)?.id == windowID { return .refused("그 자리에는 그 앱의 다른 창이 있음") }
@@ -286,6 +359,9 @@ final class AXTarget: GhostTarget {
                 if role == (kAXTextAreaRole as String) { return .partly }
                 if clicks >= 2 { selectAll(element) }
                 return .done
+            } else if role == (kAXMenuItemRole as String), let enabled: Bool = Self.value(element, kAXEnabledAttribute), !enabled {
+                // Pressing an item that is off answers "done" and does nothing.
+                return .refused("그 메뉴 항목은 지금 고를 수 없음 (꺼져 있음)")
             } else if clicks >= 2, can.contains("AXOpen") {
                 return outcome(perform(element, "AXOpen"))
             } else if can.contains(kAXPressAction as String) {
@@ -318,6 +394,328 @@ final class AXTarget: GhostTarget {
         var range = CFRange(location: 0, length: count)
         guard let value = AXValueCreate(.cfRange, &range) else { return }
         AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, value)
+    }
+
+    // MARK: Menus that open at a spot
+
+    /// What the app opened above its ordinary windows since the work came to it: its menus (and a tooltip or two).
+    private func popups() -> [Listed] {
+        listing = nil
+        return own().filter { $0.layer > 0 }
+    }
+
+    private struct Item {
+        var element: AXUIElement
+        var title: String
+        var enabled: Bool
+    }
+
+    /// The menu an element belongs to — the outermost one: an item of a submenu belongs to the menu that hangs in.
+    private static func menu(around element: AXUIElement) -> AXUIElement? {
+        var top: AXUIElement?, now: AXUIElement? = element
+        for _ in 0..<10 {
+            guard let current = now else { break }
+            let role: String = value(current, kAXRoleAttribute) ?? ""
+            if role == (kAXMenuRole as String) { top = current } else if role != (kAXMenuItemRole as String) { break }
+            now = Self.element(current, kAXParentAttribute)
+        }
+        return top
+    }
+
+    /// The menu that is open, found from its window: whatever the app has at a spot of it belongs to it.
+    private func openMenu() -> AXUIElement? {
+        let open = popups()
+        guard !open.isEmpty else { return nil }
+        // The one furthest back was opened first: that is the menu itself, the others are its submenus.
+        for popup in open.reversed() {
+            for spot in [CGPoint(x: popup.frame.midX, y: popup.frame.minY + min(14, popup.frame.height / 2)), CGPoint(x: popup.frame.midX, y: popup.frame.midY)] {
+                var found: AXUIElement?
+                guard AXUIElementCopyElementAtPosition(app, Float(spot.x), Float(spot.y), &found) == .success, let found, let menu = Self.menu(around: found) else { continue }
+                return menu
+            }
+        }
+        // An app that does not say what is at a spot: its menu hangs under what it was opened on.
+        if let shown, let children: [AXUIElement] = Self.value(shown, kAXChildrenAttribute) {
+            return children.first { (Self.value($0, kAXRoleAttribute) ?? "") == (kAXMenuRole as String) }
+        }
+        return nil
+    }
+
+    private static func items(of menu: AXUIElement) -> [Item] {
+        let children: [AXUIElement] = value(menu, kAXChildrenAttribute) ?? []
+        return children.prefix(200).map { Item(element: $0, title: (value($0, kAXTitleAttribute) ?? "") as String, enabled: (value($0, kAXEnabledAttribute) ?? true) as Bool) }
+    }
+
+    /// What hangs under an item: the items of its submenu.
+    private static func items(under item: AXUIElement) -> [Item] {
+        let children: [AXUIElement] = value(item, kAXChildrenAttribute) ?? []
+        guard let menu = children.first(where: { (value($0, kAXRoleAttribute) ?? "") == (kAXMenuRole as String) }) else { return [] }
+        return items(of: menu)
+    }
+
+    /// The items as they read: no dividers, and a mark on what is off and on what opens a further menu.
+    private static func titles(_ items: [Item]) -> [String] {
+        items.filter { !$0.title.isEmpty }.prefix(40).map { item in
+            (item.enabled ? "" : "(꺼짐) ") + item.title + (item.enabled && !Self.items(under: item.element).isEmpty ? " ▸" : "")
+        }
+    }
+
+    private func menuGone(within seconds: Double) async -> Bool {
+        let until = Date().addingTimeInterval(seconds)
+        while !popups().isEmpty, openMenu() != nil {
+            guard Date() < until, !Task.isCancelled else { return false }
+            try? await Task.sleep(nanoseconds: 15_000_000)
+        }
+        return true
+    }
+
+    private func menuAppears(besides before: Set<CGWindowID>, within seconds: Double) async -> AXUIElement? {
+        let until = Date().addingTimeInterval(seconds)
+        while Date() < until, !Task.isCancelled {
+            if popups().contains(where: { !before.contains($0.id) }), let menu = openMenu() { return menu }
+            try? await Task.sleep(nanoseconds: 12_000_000)
+        }
+        return nil
+    }
+
+    private func closeMenu(_ menu: AXUIElement) async {
+        AXUIElementPerformAction(menu, kAXCancelAction as CFString)
+        if await menuGone(within: 0.4) { return }
+        // Not by that: Escape, to the app alone — and only while a menu is really still there.
+        tap(53)
+        _ = await menuGone(within: 0.3)
+    }
+
+    /// Tried on macOS 26.3 against an AppKit app in the background: the action that shows a menu answers at once,
+    /// the menu is there some 50 ms later (a window of the app's, above the ordinary ones), a right click by
+    /// signal opens it as well, an item pressed by name acts and closes the menu — also one inside a submenu
+    /// that was never opened — and the app in front stays the one in front throughout. An item that is off
+    /// answers "done" to a press and does nothing, so that is asked first.
+    func contextMenu(at point: CGPoint, pick path: [String]) async -> GhostMenu {
+        var menu = openMenu()
+        // A right click with nothing to pick starts anew: what was open goes first.
+        if let open = menu, path.isEmpty {
+            await closeMenu(open)
+            menu = nil
+        }
+        if menu == nil {
+            guard let hit = spot(point) else { return .refused("그 자리에는 이 앱의 창이 없음") }
+            let before = Set(popups().map(\.id))
+            var asked = false
+            if let found = element(at: point) {
+                if let owner = Self.element(found, kAXWindowAttribute), !CFEqual(owner, window), hit.id == windowID { return .refused("그 자리에는 그 앱의 다른 창이 있음") }
+                // The thing itself, or what it is a part of (the words of a row, the picture in a link) — not the
+                // page or the pane around it: that has a menu too, and it is another one.
+                var candidate: AXUIElement? = found
+                for depth in 0..<4 {
+                    guard let now = candidate else { break }
+                    let role: String = Self.value(now, kAXRoleAttribute) ?? ""
+                    if depth > 0, Self.areaRoles.contains(role) { break }
+                    if Self.actions(now).contains(kAXShowMenuAction as String) {
+                        let error = AXUIElementPerformAction(now, kAXShowMenuAction as CFString)
+                        asked = error == .success || error == .cannotComplete
+                        if asked { shown = now }
+                        break
+                    }
+                    candidate = Self.element(now, kAXParentAttribute)
+                }
+            }
+            if asked { menu = await menuAppears(besides: before, within: 0.4) }
+            if menu == nil {
+                // By a right click at the very spot, as a signal to the app alone.
+                if let why = mouse(.down, at: point, button: 1, clicks: 1, flags: []) { return asked ? .unseen : .refused(why) }
+                try? await Task.sleep(nanoseconds: 14_000_000)
+                _ = mouse(.up, at: point, button: 1, clicks: 1, flags: [])
+                menu = await menuAppears(besides: before, within: 0.5)
+            }
+        }
+        guard let menu else { return .unseen }
+        var level = Self.items(of: menu), trail: [String] = []
+        guard !path.isEmpty else { return .opened(Self.titles(level)) }
+        for (index, wanted) in path.enumerated() {
+            guard let found = Self.match(wanted, in: level.map(\.title)) else {
+                let there = Self.titles(level)
+                await closeMenu(menu)
+                return .missing(wanted, among: there)
+            }
+            let item = level[found]
+            trail.append(item.title)
+            guard item.enabled else {
+                await closeMenu(menu)
+                return .off(item.title)
+            }
+            let under = Self.items(under: item.element)
+            if index == path.count - 1 {
+                guard under.isEmpty else {
+                    let there = Self.titles(under)
+                    await closeMenu(menu)
+                    return .deeper(item.title, among: there)
+                }
+                let error = AXUIElementPerformAction(item.element, kAXPressAction as CFString)
+                guard error == .success || error == .cannotComplete else {
+                    await closeMenu(menu)
+                    return .refused("그 메뉴 항목을 누르지 못함 (\(error.rawValue))")
+                }
+                // The menu blinks and closes by itself; what the item does comes after that.
+                if await !menuGone(within: 0.7) { await closeMenu(menu) }
+                return .picked(trail.joined(separator: " → "))
+            }
+            guard !under.isEmpty else {
+                await closeMenu(menu)
+                return .missing(path[index + 1], among: [])
+            }
+            level = under
+        }
+        return .unseen
+    }
+
+    // MARK: What can be pressed, by its name
+
+    private final class Found: @unchecked Sendable {
+        var all: [(element: AXUIElement, info: GhostElement)] = []
+    }
+
+    nonisolated private static let kinds: [String: String] = [
+        kAXButtonRole: "버튼", "AXLink": "링크", kAXTextFieldRole: "글 칸", kAXComboBoxRole: "글 칸", kAXTextAreaRole: "글 상자", kAXCheckBoxRole: "체크", "AXSwitch": "체크",
+        kAXRadioButtonRole: "선택", kAXPopUpButtonRole: "고르기", kAXMenuButtonRole: "고르기", kAXMenuItemRole: "메뉴 항목", "AXTab": "탭",
+    ]
+
+    /// Goes down from `roots`, level by level, and keeps what can be pressed and has a name. Off the main thread:
+    /// every step is a question to the other app. Ends at `limit` things or when the time is up — by then what
+    /// lies nearest the top (the window's bars and buttons) has been seen.
+    nonisolated private static func collect(from roots: [AXUIElement], within bounds: CGRect, limit: Int, budget: Double) -> [(element: AXUIElement, info: GhostElement)] {
+        let began = Date()
+        var queue = roots, next = 0, lookups = 0
+        var out: [(element: AXUIElement, info: GhostElement)] = []
+        let wanted = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXEnabledAttribute, kAXChildrenAttribute,
+                      kAXPlaceholderValueAttribute] as CFArray
+        func boxed(_ any: Any) -> AXValue? {
+            let reference = any as CFTypeRef
+            return CFGetTypeID(reference) == AXValueGetTypeID() ? (reference as! AXValue) : nil
+        }
+        func tidy(_ text: String?) -> String {
+            String((text ?? "").split(whereSeparator: { $0.isWhitespace || $0.isNewline }).joined(separator: " ").prefix(40))
+        }
+        while next < queue.count, out.count < limit, next < 4000, Date().timeIntervalSince(began) < budget {
+            let element = queue[next]
+            next += 1
+            var values: CFArray?
+            guard AXUIElementCopyMultipleAttributeValues(element, wanted, AXCopyMultipleAttributeOptions(rawValue: 0), &values) == .success, let got = values as? [Any], got.count == 9 else { continue }
+            let role = got[0] as? String ?? "", subrole = got[1] as? String ?? ""
+            var origin = CGPoint.zero, size = CGSize.zero
+            var frame: CGRect?
+            if let position = boxed(got[4]), let extent = boxed(got[5]), AXValueGetValue(position, .cgPoint, &origin), AXValueGetValue(extent, .cgSize, &size) { frame = CGRect(origin: origin, size: size) }
+            // What lies wholly outside (the part of a page that is scrolled away) is not gone into.
+            if next > roots.count, let frame, frame.width > 0, frame.height > 0, !frame.intersects(bounds) { continue }
+            let children = got[7] as? [AXUIElement] ?? []
+            if role != (kAXScrollBarRole as String), role != (kAXMenuBarRole as String) { queue.append(contentsOf: children.prefix(400)) }
+            guard let frame, frame.width >= 6, frame.height >= 6, frame.intersects(bounds), subrole != (kAXSecureTextFieldSubrole as String) else { continue }
+            var kind = kinds[role]
+            if subrole == "AXTabButton" { kind = "탭" }
+            if subrole == "AXSearchField" { kind = "글 칸" }
+            guard let kind else { continue }
+            var name = tidy(got[2] as? String)
+            if name.isEmpty { name = tidy(got[3] as? String) }
+            if name.isEmpty { name = tidy(got[8] as? String) }
+            if name.isEmpty, lookups < 60 {
+                // A field named by the words beside it; a link or a button named by the words in it.
+                lookups += 1
+                if let label = Self.element(element, kAXTitleUIElementAttribute) { name = tidy(Self.value(label, kAXValueAttribute) ?? Self.value(label, kAXTitleAttribute)) }
+                if name.isEmpty {
+                    for child in children.prefix(3) where (Self.value(child, kAXRoleAttribute) ?? "") == (kAXStaticTextRole as String) {
+                        name = tidy(Self.value(child, kAXValueAttribute))
+                        if !name.isEmpty { break }
+                    }
+                }
+            }
+            guard !name.isEmpty else { continue }
+            out.append((element, GhostElement(kind: kind, name: name, frame: frame, enabled: got[6] as? Bool ?? true)))
+        }
+        var seen = Set<String>()
+        out = out.filter { seen.insert("\($0.info.kind)|\($0.info.name)|\(Int($0.info.frame.midX / 4))|\(Int($0.info.frame.midY / 4))").inserted }
+        // As one reads: line by line, left to right.
+        return out.sorted { one, other in
+            let (above, below) = ((one.info.frame.midY / 12).rounded(), (other.info.frame.midY / 12).rounded())
+            return above != below ? above < below : one.info.frame.minX < other.info.frame.minX
+        }
+    }
+
+    /// The window, what it has open over it (a menu first), and what of it can be pressed.
+    private func gather(limit: Int, budget: Double) async -> [(element: AXUIElement, info: GhostElement)] {
+        guard let frame else { return [] }
+        var bounds = frame, roots = [window]
+        let mine = own().filter { $0.id != windowID }
+        if !mine.isEmpty {
+            // A dialog the app opened since is a window of its own.
+            let windows: [AXUIElement] = Self.value(app, kAXWindowsAttribute) ?? []
+            for entry in mine {
+                bounds = bounds.union(entry.frame)
+                guard entry.layer == 0 else { continue }
+                if let dialog = windows.first(where: { candidate in
+                    guard !CFEqual(candidate, window), let box = Self.frame(of: candidate) else { return false }
+                    return abs(box.minX - entry.frame.minX) < 3 && abs(box.minY - entry.frame.minY) < 3 && abs(box.width - entry.frame.width) < 3
+                }) { roots.insert(dialog, at: 0) }
+            }
+            if let menu = openMenu() { roots.insert(menu, at: 0) }
+        }
+        let box = Found()
+        nonisolated(unsafe) let from = roots
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                box.all = Self.collect(from: from, within: bounds, limit: limit, budget: budget)
+                done.resume()
+            }
+        }
+        return box.all
+    }
+
+    func elements(limit: Int) async -> [GhostElement] { await gather(limit: limit, budget: 0.12).map(\.info) }
+
+    func press(named name: String, kind: String?, near: CGPoint?, wait: Double) async -> GhostNamed {
+        func plain(_ text: String) -> String {
+            text.lowercased().replacingOccurrences(of: "…", with: "").replacingOccurrences(of: "...", with: "").filter { !$0.isWhitespace }
+        }
+        func told(_ all: [(element: AXUIElement, info: GhostElement)]) -> [String] { all.prefix(40).map { "\($0.info.kind) \"\($0.info.name)\"" } }
+        let key = plain(name)
+        guard !key.isEmpty else { return .refused("이름이 비어 있음") }
+        let until = Date().addingTimeInterval(min(max(0, wait), 6))
+        var all: [(element: AXUIElement, info: GhostElement)] = []
+        var chosen: (element: AXUIElement, info: GhostElement)?
+        while true {
+            all = await gather(limit: 400, budget: 0.3)
+            var fits = all.filter { plain($0.info.name) == key }
+            if fits.isEmpty { fits = all.filter { plain($0.info.name).hasPrefix(key) } }
+            if fits.isEmpty, key.count >= 2 { fits = all.filter { plain($0.info.name).contains(key) } }
+            if let kind, !kind.isEmpty {
+                let same = fits.filter { $0.info.kind == kind }
+                if !same.isEmpty { fits = same }
+            }
+            if let near {
+                chosen = fits.min { hypot($0.info.frame.midX - near.x, $0.info.frame.midY - near.y) < hypot($1.info.frame.midX - near.x, $1.info.frame.midY - near.y) }
+            } else {
+                chosen = fits.first
+            }
+            if chosen != nil || Date() >= until || Task.isCancelled { break }
+            try? await Task.sleep(nanoseconds: 120_000_000)
+        }
+        guard let chosen else { return .missing(among: told(all)) }
+        let what = "\(chosen.info.kind) \"\(chosen.info.name)\""
+        guard chosen.info.enabled else { return .refused("\(what)은(는) 지금 누를 수 없음 (꺼져 있음)") }
+        let element = chosen.element
+        let middle = CGPoint(x: chosen.info.frame.midX, y: chosen.info.frame.midY)
+        let role: String = Self.value(element, kAXRoleAttribute) ?? "", subrole: String = Self.value(element, kAXSubroleAttribute) ?? ""
+        if subrole == (kAXSecureTextFieldSubrole as String) { return .refused("비밀번호 칸이라 누르지 않음") }
+        if Self.textRoles.contains(role) || subrole == "AXSearchField" {
+            if Self.set(element, kAXFocusedAttribute, kCFBooleanTrue) { return .done("\(what)에 들어감", at: middle) }
+        } else if Self.actions(element).contains(kAXPressAction as String) {
+            let error = AXUIElementPerformAction(element, kAXPressAction as CFString)
+            if error == .success || error == .cannotComplete { return .done("\(what) 누름", at: middle) }
+        }
+        // It does not say how it is pressed: a click in its middle, as a signal to the app alone.
+        if let why = mouse(.down, at: middle, button: 0, clicks: 1, flags: []) { return .refused(why) }
+        try? await Task.sleep(nanoseconds: 14_000_000)
+        _ = mouse(.up, at: middle, button: 0, clicks: 1, flags: [])
+        return .signalled(what, at: middle)
     }
 
     // MARK: Scrolling
@@ -619,6 +1017,7 @@ final class AXTarget: GhostTarget {
         toldActive = false
         engaged = nil
         said = nil
+        shown = nil
     }
 
     // MARK: Seeing
@@ -680,19 +1079,19 @@ final class AXTarget: GhostTarget {
         }
     }
 
-    private static func value<T>(_ element: AXUIElement, _ name: String) -> T? {
+    nonisolated private static func value<T>(_ element: AXUIElement, _ name: String) -> T? {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success else { return nil }
         return value as? T
     }
 
-    private static func element(_ element: AXUIElement, _ name: String) -> AXUIElement? {
+    nonisolated private static func element(_ element: AXUIElement, _ name: String) -> AXUIElement? {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success, let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
         return (value as! AXUIElement)
     }
 
-    private static func frame(of element: AXUIElement) -> CGRect? {
+    nonisolated private static func frame(of element: AXUIElement) -> CGRect? {
         var position: CFTypeRef?, size: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &position) == .success,
               AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &size) == .success,
@@ -702,7 +1101,7 @@ final class AXTarget: GhostTarget {
         return CGRect(origin: point, size: extent)
     }
 
-    private static func actions(_ element: AXUIElement) -> [String] {
+    nonisolated private static func actions(_ element: AXUIElement) -> [String] {
         var names: CFArray?
         guard AXUIElementCopyActionNames(element, &names) == .success else { return [] }
         return names as? [String] ?? []
