@@ -25,6 +25,10 @@ extension Probe {
         check("without colours, never a colour", ["7", "49,charging", "80,plugged"].allSatisfy { look($0, lowPower: true, colorful: false).tint == nil })
         check("spoken: 충전 중", BatteryBar.words(look("49,charging")) == "배터리 49%, 충전 중", BatteryBar.words(look("49,charging")))
         check("spoken: 저전력 모드", BatteryBar.words(look("62", lowPower: true)) == "배터리 62%, 저전력 모드", BatteryBar.words(look("62", lowPower: true)))
+        check("its place: just right of Wi-Fi, left of the input source", BatteryBar.Place.native(battery: nil, wifi: 311, input: 70) == 310)
+        check("…where macOS's battery was dragged to, if it was", BatteryBar.Place.native(battery: 205, wifi: 311, input: 70) == 205)
+        check("…next to the input source without Wi-Fi, and macOS's choice without either",
+              BatteryBar.Place.native(battery: nil, wifi: nil, input: 70) == 71 && BatteryBar.Place.native(battery: nil, wifi: nil, input: nil) == nil)
         check("nothing without a battery", BatteryBar.madeUp("none") == nil && BatteryBar(scratch: true, sample: { nil }).look() == nil)
 
         print("battery — how it is drawn")

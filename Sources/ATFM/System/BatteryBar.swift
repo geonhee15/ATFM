@@ -70,11 +70,8 @@ final class BatteryBar: NSObject, NSMenuDelegate {
         apply()
     }
 
-    func shutdown() {
-        listen(false)
-        if let item { NSStatusBar.system.removeStatusItem(item) }
-        item = nil
-    }
+    /// The item itself goes with the app: taking it out here would make AppKit forget its place.
+    func shutdown() { listen(false) }
 
     private func save(_ value: Any, _ key: String) {
         if !scratch { UserDefaults.standard.set(value, forKey: key) }
@@ -127,8 +124,7 @@ final class BatteryBar: NSObject, NSMenuDelegate {
 
     private func apply() {
         guard isEnabled, let look = look(), !scratch || shot != nil else {
-            // Hidden rather than removed: it comes back to the place the user dragged it to.
-            item?.isVisible = false
+            hide()
             return
         }
         let item = item ?? makeItem()
@@ -147,8 +143,12 @@ final class BatteryBar: NSObject, NSMenuDelegate {
     }
 
     private func makeItem() -> NSStatusItem {
+        // Never placed before: next to Wi-Fi, where macOS keeps its own battery. After that the user's place counts.
+        if !scratch, UserDefaults.standard.object(forKey: Place.key) == nil, let place = Place.native() {
+            UserDefaults.standard.set(place, forKey: Place.key)
+        }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        if !scratch { item.autosaveName = "ATFM.battery" }
+        if !scratch { item.autosaveName = Place.name }
         item.button?.imagePosition = .imageOnly
         let menu = NSMenu()
         menu.delegate = self
@@ -160,6 +160,46 @@ final class BatteryBar: NSObject, NSMenuDelegate {
         }
         self.item = item
         return item
+    }
+
+    /// Hidden rather than removed. Either way AppKit throws the saved place away, so it is put back.
+    private func hide() {
+        guard let item, item.isVisible else { return }
+        let place = UserDefaults.standard.object(forKey: Place.key)
+        item.isVisible = false
+        if !scratch, let place { UserDefaults.standard.set(place, forKey: Place.key) }
+    }
+
+    /// Back to where macOS's own battery stands. A place is only read when an item is made, so it is made again.
+    func moveHome() {
+        guard !scratch, let place = Place.native() else { return }
+        appearance = nil
+        if let item { NSStatusBar.system.removeStatusItem(item) }
+        item = nil
+        drawn = nil
+        UserDefaults.standard.set(place, forKey: Place.key)
+        apply()
+    }
+
+    /// AppKit keeps the place of a menu bar item as a number that grows from right to left; macOS's own icons use the same scale.
+    enum Place {
+        static let name = "ATFM.battery"
+        static let key = prefix + name
+        private static let prefix = "NSStatusItem Preferred Position "
+
+        /// nil: nothing to go by, and macOS picks the place.
+        static func native() -> Double? {
+            func saved(_ item: String, _ app: String) -> Double? {
+                (CFPreferencesCopyAppValue((prefix + item) as CFString, app as CFString) as? NSNumber)?.doubleValue
+            }
+            return native(battery: saved("Battery", "com.apple.controlcenter"), wifi: saved("WiFi", "com.apple.controlcenter"),
+                          input: saved("Item-0", "com.apple.TextInputMenuAgent"))
+        }
+
+        /// Where macOS's battery was dragged to, else just right of Wi-Fi, else just left of the input source.
+        static func native(battery: Double?, wifi: Double?, input: Double?) -> Double? {
+            battery ?? wifi.map { $0 - 1 } ?? input.map { $0 + 1 }
+        }
     }
 
     // MARK: Its menu
@@ -197,6 +237,7 @@ final class BatteryBar: NSObject, NSMenuDelegate {
             menu.addItem(item)
         }
         menu.addItem(.separator())
+        button("Wi-Fi 옆으로 옮기기", #selector(menuMoveHome), "wifi")
         button("메뉴 막대에서 숨기기", #selector(menuHide), "eye.slash")
     }
 
@@ -207,6 +248,10 @@ final class BatteryBar: NSObject, NSMenuDelegate {
     @objc private func menuOpenSettings() { open("x-apple.systempreferences:com.apple.Battery-Settings.extension") }
     @objc private func menuPickStyle(_ sender: NSMenuItem) {
         if let style = (sender.representedObject as? String).flatMap(BatteryStyle.init) { setStyle(style) }
+    }
+    @objc private func menuMoveHome() {
+        // The item is made again, so its menu has to be gone first.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in MainActor.assumeIsolated { self?.moveHome() } }
     }
     @objc private func menuHide() { setEnabled(false) }
 

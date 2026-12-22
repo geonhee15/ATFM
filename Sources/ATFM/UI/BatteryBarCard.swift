@@ -45,10 +45,12 @@ struct BatteryBarCard: View {
                     Button("설정 열기") { bar.openMenuBarSettings() }
                         .controlSize(.small)
                 }
-                Text("누르면 남은 시간이 나와요. 자리는 ⌘를 누른 채 끌어서 옮겨요.")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.tertiary)
-                    .fixedSize(horizontal: false, vertical: true)
+                HStack(alignment: .center, spacing: 10) {
+                    note("⌘를 누른 채 끌면 자리가 옮겨져요. 처음 자리는 Wi-Fi 바로 옆이에요.")
+                    Spacer(minLength: 0)
+                    Button("Wi-Fi 옆으로") { bar.moveHome() }
+                        .controlSize(.small)
+                }
             }
         }
         .padding(.horizontal, 14)
