@@ -224,6 +224,7 @@ extension PaletteAction: CustomStringConvertible {
         case .stopwatchToggle: return "stopwatchToggle"
         case .stopwatchReset: return "stopwatchReset"
         case .keepAwake(let on): return "keepAwake(\(on))"
+        case .batteryBar(let on): return "batteryBar(\(on))"
         case .captureText: return "captureText"
         case .pickColor: return "pickColor"
         case .assistantHelp: return "assistantHelp"

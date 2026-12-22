@@ -132,13 +132,16 @@ extension Probe {
 
         print("command palette — state")
         check("절전 방지 is offered as 켜기 while it is off", { palette.query = "절전"; return palette.results.contains { $0.title == "절전 방지 켜기" && $0.action == .keepAwake(true) } }(), titles())
+        check("메뉴 막대 배터리 is not offered without a battery", { palette.query = "배터리"; return !palette.results.contains { if case .batteryBar = $0.action { return true } else { return false } } }(), titles())
         var busy = world
         busy.awake = true
+        busy.batteryBarOn = true
         busy.timerRunning = true
         busy.watching = true
         busy.muted = true
         busy.appearance = .dark
         palette.debugOpen(with: busy)
+        check("메뉴 막대 배터리 is offered as 숨기기 while it shows", { palette.query = "배터리 퍼센트"; return palette.results.contains { $0.action == .batteryBar(false) } }(), titles())
         check("…and as 끄기 while it is on", { palette.query = "절전"; return palette.results.contains { $0.title == "절전 방지 끄기" && $0.action == .keepAwake(false) } }(), titles())
         check("a running timer offers 일시 정지, 1분 더 and 지우기, not 시작", {
             palette.query = "타이머"

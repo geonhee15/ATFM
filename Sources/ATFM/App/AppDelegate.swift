@@ -24,6 +24,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var classMute: ClassMute?
     private var notchProgress: NotchProgress?
     private var notchTitle: NotchTitle?
+    private var batteryBar: BatteryBar?
     private var statusTicker: StatusTicker?
     private var cleaner: AppCleaner?
     private let keepAwake = KeepAwake()
@@ -211,10 +212,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // "노치 곡 제목": the notch grows sideways for a moment when another song starts.
         let notchTitle = NotchTitle.make(nowPlaying: nowPlaying, notch: miniPlayer.notch)
         self.notchTitle = notchTitle
+        // "메뉴 막대 배터리": a battery with its number, beside the star.
+        let batteryBar = BatteryBar()
+        self.batteryBar = batteryBar
+        batteryBar.openTab = { [weak self] in
+            guard let self else { return }
+            self.appState.select(.system)
+            if self.bubble?.isVisible != true { self.bubble?.show() }
+        }
         mark("gemini + mini player")
         nowPlaying.start()
 
-        let root = RootView(appState: appState, viewModel: vm, systemMonitor: systemMonitor,
+        let root = RootView(appState: appState, viewModel: vm, systemMonitor: systemMonitor, batteryBar: batteryBar,
                             networkMonitor: networkMonitor, speedTester: speedTester,
                             quickActions: quickActions, cleaner: cleaner, checklist: checklist, notes: notes, storyboards: storyboards, dates: dates, externalCalendar: externalCalendar, holidays: holidays, school: school, classMute: classMute, notchProgress: notchProgress, notchTitle: notchTitle, dictionary: dictionary,
                             calculator: calculator, translator: translator, timers: timers,
@@ -223,6 +232,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                             fileTags: fileTags, fileTagHover: fileTagHover, editFileTags: { [weak fileTagEditor] in fileTagEditor?.open($0) },
                             phone: phone,
                             quit: { NSApp.terminate(nil) })
+        batteryBar.start()
         mark("root view")
         let heightOverride = Double(ProcessInfo.processInfo.environment["ATFM_PANEL_HEIGHT"] ?? "")
         let bubble = BubblePanelController(
@@ -781,6 +791,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         miniPlayer?.notch.shutdown()
         notchProgress?.shutdown()
         notchTitle?.shutdown()
+        batteryBar?.shutdown()
         ideas?.shutdown()
         assistant?.shutdown()
         phone?.shutDown()
@@ -1021,6 +1032,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         world.stopwatchRunning = timers.stopwatchRunning
         world.stopwatchHasTime = timers.stopwatchElapsed() > 0
         world.awake = keepAwake.isActive
+        if let batteryBar, batteryBar.stats != nil { world.batteryBarOn = batteryBar.isEnabled }
         world.watching = assistant?.isWatching ?? false
         world.watchArchived = assistant?.watchArchived ?? false
         world.phoneOn = phone?.isOn ?? false
@@ -1105,6 +1117,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .keepAwake(let on):
             keepAwake.setActive(on)
             say(on ? "절전 방지 켬" : "절전 방지 끔", on ? "moon.zzz.fill" : "moon.zzz")
+        case .batteryBar(let on):
+            batteryBar?.setEnabled(on)
+            say(on ? "메뉴 막대에 배터리를 보여 줘요" : "메뉴 막대 배터리를 숨겼어요", on ? "battery.75percent" : "eye.slash")
         case .captureText:
             screenTools.captureText()
         case .pickColor:

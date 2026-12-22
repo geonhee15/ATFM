@@ -199,6 +199,10 @@ enum Probe {
             MainActor.assumeIsolated { mode == "live" ? probeAssistantLive() : mode == "hands" ? probeAssistantHands() : mode == "windows" ? probeAssistantWindows() : mode == "ghost" ? probeAssistantGhost() : mode == "ghost-window" ? ghostProbeWindow() : mode.hasPrefix("marks:") ? probeAssistantMarks(to: String(mode.dropFirst(6))) : mode == "eye" ? probeAssistantEye() : mode == "feed" ? probeAssistantFeed() : mode == "stream" ? probeAssistantStream() : probeAssistant() }
             return
         }
+        if let mode = ProcessInfo.processInfo.environment["ATFM_PROBE_BATTERY"] {   // "1" · <file.png> — the battery of the menu bar on made-up levels; the file gets a sheet of both styles
+            MainActor.assumeIsolated { probeBattery(mode) }
+            return
+        }
         if let mode = ProcessInfo.processInfo.environment["ATFM_PROBE_NOTCHTITLE"] {   // "1" · <file.png> — the song title beside the notch: which changes are announced, how wide the strip gets; the file gets a sheet of the strip with made-up songs
             MainActor.assumeIsolated { probeNotchTitle(mode) }
             return

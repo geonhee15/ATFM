@@ -100,6 +100,7 @@ struct RootView: View {
     @Bindable var appState: AppState
     @Bindable var viewModel: ClipboardViewModel
     var systemMonitor: SystemMonitor
+    var batteryBar: BatteryBar
     var networkMonitor: NetworkMonitor
     var speedTester: SpeedTester
     var quickActions: QuickActions
@@ -176,7 +177,7 @@ struct RootView: View {
                 case .awake:
                     KeepAwakeView(awake: keepAwake)
                 case .system:
-                    SystemView(monitor: systemMonitor)
+                    SystemView(monitor: systemMonitor, batteryBar: batteryBar)
                 case .network:
                     NetworkView(monitor: networkMonitor, tester: speedTester)
                 case .actions:

@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SystemView: View {
     @Bindable var monitor: SystemMonitor
+    var batteryBar: BatteryBar
     @State private var showAllApps = false
     @State private var showCores = false
     @Environment(\.colorScheme) private var scheme
@@ -16,6 +17,7 @@ struct SystemView: View {
                 header
                 if hasTemperature { temperatureCard }
                 usageCard
+                BatteryBarCard(bar: batteryBar)
                 appsCard
                 memoryCard
                 uptimeRow

@@ -9,6 +9,7 @@ enum PaletteAction: Equatable {
     case timerStart, timerPause, timerReset, timerAddMinute
     case stopwatchToggle, stopwatchReset
     case keepAwake(Bool)
+    case batteryBar(Bool)
     case captureText, pickColor
     case assistantHelp
     case assistantWatch(Bool)
@@ -83,6 +84,8 @@ struct PaletteWorld {
     var stopwatchRunning = false
     var stopwatchHasTime = false
     var awake = false
+    /// nil when this Mac has no battery.
+    var batteryBarOn: Bool?
     var watching = false
     /// The always-on watcher is put away: it is not offered.
     var watchArchived = false
@@ -173,6 +176,10 @@ enum PaletteCatalog {
         // 켜고 끄는 것
         add("awake", world.awake ? "절전 방지 끄기" : "절전 방지 켜기", world.awake ? "moon.zzz.fill" : "moon.zzz", .keepAwake(!world.awake),
             ["잠자기 방지", "잠들지 않게", "awake", "caffeine", "카페인", "keep awake"])
+        if let on = world.batteryBarOn {
+            add("batterybar", on ? "메뉴 막대 배터리 숨기기" : "메뉴 막대 배터리 보이기", on ? "eye.slash" : "battery.75percent", .batteryBar(!on),
+                ["배터리 퍼센트", "배터리 표시", "battery percentage", "menu bar battery", "켜기", "끄기"])
+        }
         add("privacy", world.privacyOn ? "채팅 프라이버시 끄기" : "채팅 프라이버시 켜기", world.privacyOn ? "eye" : "eye.slash", .chatPrivacy(!world.privacyOn),
             ["chat privacy", "대화 가리기", "블러"])
         if !world.watchArchived {
